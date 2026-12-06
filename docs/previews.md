@@ -1,7 +1,9 @@
 # Previews
 
 Double-click a file (or select it and press Space or Enter) to open it in quick
-look, and see thumbnails in the grid. A single click only selects; to download,
+look, a large viewer over the window, and see thumbnails in the grid. Left and
+Right step through the folder's files, and Space or Escape closes it. Its (i)
+button shows the file's details beside the content. A single click only selects; to download,
 use quick look's download button, the toolbar's Download, the file's actions menu
 or Cmd/Ctrl+Enter. The hub makes every preview: it fetches the bytes
 from the agent, converts them with external tools where the browser can't show the

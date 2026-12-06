@@ -125,6 +125,16 @@ phones, Macs and Windows machines. Working today:
 - **+ New**: new folder, new file (opened in the editor, Cmd/Ctrl+S saves),
   upload files and upload a folder; type-to-select in the file list; and **Go to
   folder…** (Cmd/Ctrl+Shift+G) with completion
+- Quick look is a large viewer over the window, like Drive's: the file's name,
+  machine and folder on top with Download, Details and the actions menu; Left and
+  Right (or the side arrows) step through the folder's files; Space or Escape
+  closes it. Files opened from Home, Recent, search or **New file** open in it
+- A Details pane beside the list (the toolbar's (i) button, remembered on the
+  hub): a thumbnail, type, size, duration and codec, location, modified and
+  created times, owner and permissions, a folder's item count, and an Activity tab
+  with the audit log for that item. Several selected items show their count and
+  total size; with nothing selected it describes the folder. On a phone, Details
+  is in the actions menu
 
 ## Known limits
 
