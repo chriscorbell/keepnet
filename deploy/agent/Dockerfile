@@ -10,7 +10,8 @@
 # for the machine it runs on. With buildx the same file works for
 # `--platform linux/amd64,linux/arm64` (that compiles under QEMU, so slowly).
 #
-# The image holds the binary, the CA bundle and two empty folders:
+# The image holds the binary, the CA bundle, the license text and two empty
+# folders:
 #   /config  the agent's config file and credential (a volume; mode 1777 so a
 #            named volume works for whatever user the container runs as)
 #   /data    where you mount the folders to serve (/data/<name>)
@@ -38,16 +39,20 @@ COPY crates crates
 # from several checkouts pass a per-checkout CARGO_CACHE_ID (see
 # scripts/lib/checkout.sh). A plain `docker build` uses the default one.
 ARG CARGO_CACHE_ID=default
+# Passed to the build as KEEPNET_SOURCE_URL, the same as for the hub (the agent
+# doesn't read it); empty means none.
+ARG SOURCE=
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,id=keepnet-agent-target-${CARGO_CACHE_ID},target=/src/target,sharing=locked \
-    cargo build --release -p keepnet-agent --locked && \
+    KEEPNET_SOURCE_URL="${SOURCE}" cargo build --release -p keepnet-agent --locked && \
     install -D target/release/keepnet-agent /out/keepnet-agent && \
     if readelf -l /out/keepnet-agent | grep -q INTERP || readelf -d /out/keepnet-agent 2>/dev/null | grep -q NEEDED; then \
       echo "keepnet-agent is not statically linked:" >&2; readelf -d /out/keepnet-agent >&2; exit 1; \
     fi && \
     mkdir -p /out/config /out/data /out/etc/ssl/certs && chmod 1777 /out/config && chmod 0755 /out/data && \
     cp /etc/ssl/certs/ca-certificates.crt /out/etc/ssl/certs/
+COPY LICENSE /out/usr/share/licenses/keepnet/LICENSE
 
 # ----------------------------------------------------------------- final
 FROM scratch
@@ -57,8 +62,9 @@ ARG SOURCE=
 LABEL org.opencontainers.image.title="Keepnet agent" \
       org.opencontainers.image.description="Keepnet agent: serves a machine's files to a Keepnet hub" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.source="${SOURCE}"
-# /out is the whole file system: the binary, the CA bundle, and /config
+      org.opencontainers.image.source="${SOURCE}" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
+# /out is the whole file system: the binary, the CA bundle, the license, and /config
 # (mode 1777) and /data, which a COPY of the folder itself would recreate with
 # default permissions.
 COPY --from=build /out/ /

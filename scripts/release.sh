@@ -7,14 +7,21 @@
 #   keepnet-agent-<version>-windows-x86_64.exe
 #   keepnet-hub-<version>-linux-x86_64          dynamic glibc 2.28+ (so the hub
 #   keepnet-hub-<version>-linux-aarch64         can dlopen libpdfium)
-#   keepnet-web-<version>.tar.gz                the web UI (web/dist)
-#   keepnet-deploy-<version>.tar.gz             the deploy/ folder: Compose files,
-#                                               systemd, launchd and Windows files
+#   keepnet-web-<version>.tar.gz                the web UI (web/dist) and LICENSE
+#   keepnet-deploy-<version>.tar.gz             the deploy/ folder (Compose files,
+#                                               systemd, launchd and Windows
+#                                               files) and LICENSE
+#   LICENSE                                     the AGPL-3.0 text, next to the
+#                                               bare binaries
 #   SHA256SUMS
 #
 # macOS binaries need the Apple SDKs, so CI builds them (see
 # .github/workflows/release.yml). The container images are built by CI too, or
 # by hand (deploy/README.md).
+#
+# Set KEEPNET_SOURCE_URL to the repository's URL to bake it into the hub as
+# the source link its web UI shows (AGPL-3.0); without it the hub has none
+# unless its config sets `source_url`.
 #
 #   scripts/release.sh                    version from Cargo.toml
 #   scripts/release.sh --version 0.2.0    name the files for another version
@@ -33,7 +40,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --version) version=${2:?--version needs a value}; shift 2 ;;
     --skip-web) skip_web=1; shift ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
     *) echo "release: unknown argument '$1' (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -88,15 +95,19 @@ if [ "$skip_web" = 0 ]; then
   pnpm -C web build
   # The folder inside the archive is `web/`, so `tar -xzf ... -C <dir>` gives
   # <dir>/web, the hub's ui_dir.
+  # LICENSE sits at the archive root, next to web/.
   tar -czf "$dist/keepnet-web-$version.tar.gz" --owner=0 --group=0 --numeric-owner \
-    --transform 's,^web/dist,web,' -C "$root" web/dist
+    --transform 's,^web/dist,web,' -C "$root" web/dist LICENSE
 fi
 
 # The deployment files for setups without a checkout of the repository: the
 # Compose examples and the service files. The folder inside the archive is
-# `deploy/`.
+# `deploy/`, with LICENSE beside it.
 tar -czf "$dist/keepnet-deploy-$version.tar.gz" --owner=0 --group=0 --numeric-owner \
-  --sort=name -C "$root" deploy
+  --sort=name -C "$root" deploy LICENSE
+
+# The license text on its own, next to the bare binaries.
+install -m 0644 "$root/LICENSE" "$dist/LICENSE"
 
 (cd "$dist" && sha256sum -- * >SHA256SUMS)
 

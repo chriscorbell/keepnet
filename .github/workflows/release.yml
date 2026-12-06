@@ -58,8 +58,8 @@ jobs:
           } >>"$GITHUB_OUTPUT"
 
   # Linux and Windows binaries, the web bundle and the deploy bundle
-  # (keepnet-deploy-<version>.tar.gz: compose files, service units), built by
-  # the same script you can run by hand.
+  # (keepnet-deploy-<version>.tar.gz: compose files, service units) and the
+  # LICENSE, built by the same script you can run by hand.
   binaries:
     name: Linux and Windows binaries
     needs: version
@@ -88,6 +88,9 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
       - run: scripts/release.sh --version "${{ needs.version.outputs.version }}"
+        env:
+          # The hub links to its source from the web UI (AGPL-3.0).
+          KEEPNET_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
       - uses: actions/upload-artifact@v4
         with:
           name: dist-linux-windows
@@ -120,6 +123,8 @@ jobs:
         with:
           key: release-${{ matrix.target }}
       - run: cargo build --release --locked -p keepnet-agent --target ${{ matrix.target }}
+        env:
+          KEEPNET_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
       - name: Collect
         run: |
           mkdir -p dist

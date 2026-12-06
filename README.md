@@ -270,3 +270,10 @@ See [docs/configuration.md](docs/configuration.md) for every setting,
 [docs/protocol.md](docs/protocol.md) for the agent protocol and the HTTP API, and
 [docs/performance.md](docs/performance.md) for the performance targets and how they're
 measured.
+
+## License
+
+Keepnet is licensed under the [GNU Affero General Public License, version 3 only](LICENSE)
+(`AGPL-3.0-only`). If you run a modified hub for other people, you must offer those
+users the source of your version. The hub's web UI shows a source link for this,
+set by `source_url` (see [docs/configuration.md](docs/configuration.md)).

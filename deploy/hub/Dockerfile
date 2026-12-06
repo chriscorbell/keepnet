@@ -124,10 +124,13 @@ COPY crates crates
 # from several checkouts pass a per-checkout CARGO_CACHE_ID (see
 # scripts/lib/checkout.sh). A plain `docker build` uses the default one.
 ARG CARGO_CACHE_ID=default
+# The repository URL the hub's web UI links to as its source (AGPL-3.0). The
+# hub reads KEEPNET_SOURCE_URL when it is compiled; empty means none.
+ARG SOURCE=
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,id=keepnet-hub-target-${CARGO_CACHE_ID},target=/src/target,sharing=locked \
-    cargo build --release -p keepnet-hub --locked && \
+    KEEPNET_SOURCE_URL="${SOURCE}" cargo build --release -p keepnet-hub --locked && \
     install -D target/release/keepnet-hub /out/keepnet-hub
 
 # ------------------------------------------------------------- hub-base
@@ -140,7 +143,8 @@ ARG SOURCE=
 LABEL org.opencontainers.image.title="Keepnet hub" \
       org.opencontainers.image.description="Keepnet hub: one web interface for the files on all your machines" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.source="${SOURCE}"
+      org.opencontainers.image.source="${SOURCE}" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 # uid/gid 10001, no login shell. `USER keepnet` (without a group) below also
 # loads its supplementary groups, so the video group (the card* nodes under
 # /dev/dri) works; the render nodes belong to a host-specific GID, so add that
@@ -151,6 +155,7 @@ RUN addgroup -g 10001 keepnet && \
     mkdir -p /data /usr/share/keepnet && chown keepnet:keepnet /data
 COPY --from=build /out/keepnet-hub /usr/local/bin/keepnet-hub
 COPY --from=web /src/web/dist /usr/share/keepnet/web
+COPY LICENSE /usr/share/licenses/keepnet/LICENSE
 ENV KEEPNET_DATA_DIR=/data \
     KEEPNET_LISTEN=0.0.0.0:7340 \
     KEEPNET_UI_DIR=/usr/share/keepnet/web \

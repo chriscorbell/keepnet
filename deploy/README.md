@@ -169,6 +169,31 @@ runners when a release is tagged (`.github/workflows/release.yml`) and published
 as one multi-architecture tag each: `<registry>/<owner>/<repo>/hub` (with `-full`
 tags for the Office-capable hub) and `.../agent`.
 
+## Third-party software in the images
+
+Keepnet itself is AGPL-3.0-only; the image carries the text at
+`/usr/share/licenses/keepnet/LICENSE`. The hub image also installs other
+software, which runs as separate programs or shared libraries under its own
+license. Licenses are as declared by Alpine 3.23's packages and each project:
+
+- ffmpeg: GPL-2.0-or-later and LGPL-2.1-or-later (Alpine builds it with GPL
+  components, so treat it as GPL-2.0-or-later)
+- libvips: LGPL-2.1-or-later
+- ImageMagick: the ImageMagick License (Apache-2.0 style)
+- pdfium (a prebuilt library from the pdfium-binaries project): BSD-3-Clause
+  and Apache-2.0
+- LibreOffice, in the `full` image only: MPL-2.0
+- the Alpine base system, tini, fonts and the other libraries those packages
+  pull in, each under its own license
+
+Where a package ships its license texts, they are under `/usr/share/licenses`
+in the image; the rest are in Alpine's package metadata. The agent image holds
+only the Keepnet agent, the CA bundle and the license text.
+
+The Rust and web dependencies are all under permissive or weak-copyleft
+licenses that work with the AGPL: MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0,
+Unicode-3.0, CDLA-Permissive-2.0 (the webpki root data) and IJG (the JPEG code).
+
 ## Running without containers
 
 - **Agent:** download the binary from a release, then `keepnet-agent join <hub-url>
