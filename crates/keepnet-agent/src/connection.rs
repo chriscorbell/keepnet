@@ -6,6 +6,7 @@ use crate::dispatch::{self, Ctx, Out};
 use crate::index::Indexer;
 use crate::inflight::Inflight;
 use crate::ops;
+use crate::status::{ConnState, StatusReporter};
 use crate::tls;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -132,6 +133,15 @@ pub async fn run_with_timings(
     let index_stop = shutdown.child_token();
     let _index_guard = index_stop.clone().drop_guard();
     let indexer = Indexer::spawn(config_path, config.index.clone(), index_stop);
+    // `agent-status.json` for `doctor` and `healthcheck`; the guard writes its
+    // final "stopped" state however this function returns.
+    let reporter = StatusReporter::spawn(
+        config_path,
+        &config.hub_url,
+        indexer.clone(),
+        shutdown.child_token(),
+    );
+    let _reporter_stop = reporter.finish_on_drop();
     let mut backoff = Backoff::new(timings.backoff_min, timings.backoff_max);
     let mut first = true;
     loop {
@@ -144,6 +154,7 @@ pub async fn run_with_timings(
             match AgentConfig::load(config_path) {
                 Ok(c) => config = c,
                 Err(e) => {
+                    reporter.set(ConnState::Disconnected, Some(format!("{e:#}")));
                     let delay = backoff.next_delay(jitter());
                     tracing::error!(
                         "{e:#}; trying again in {:.0}s",
@@ -158,13 +169,18 @@ pub async fn run_with_timings(
         }
         first = false;
 
-        let outcome = run_session(&config, &shutdown, &timings, &indexer).await;
+        reporter.set_hub_url(&config.hub_url);
+        let outcome = run_session(&config, &shutdown, &timings, &indexer, &reporter).await;
         if outcome.up_for.is_some_and(|d| d >= timings.stable_after) {
             backoff.reset();
         }
         let delay = match outcome.end {
             End::Shutdown => return Ok(()),
             End::Rejected => {
+                reporter.set(
+                    ConnState::Rejected,
+                    Some("the hub rejected the credential".into()),
+                );
                 tracing::error!(
                     "credential rejected; re-enroll with keepnet-agent join (retrying every {} minutes)",
                     timings.rejected_retry.as_secs() / 60
@@ -173,6 +189,10 @@ pub async fn run_with_timings(
                 timings.rejected_retry
             }
             End::Incompatible => {
+                reporter.set(
+                    ConnState::Incompatible,
+                    Some("the hub can't work with this agent version".into()),
+                );
                 tracing::error!(
                     "the hub can't work with this agent version ({}); update the agent or the hub",
                     env!("CARGO_PKG_VERSION")
@@ -181,10 +201,15 @@ pub async fn run_with_timings(
                 timings.backoff_max
             }
             End::Replaced => {
+                reporter.set(
+                    ConnState::Disconnected,
+                    Some("another connection for this node replaced this one".into()),
+                );
                 tracing::warn!("another connection for this node replaced this one; reconnecting");
                 backoff.next_delay(jitter())
             }
             End::Closed(why) => {
+                reporter.set(ConnState::Disconnected, Some(why.clone()));
                 let d = backoff.next_delay(jitter());
                 tracing::warn!(
                     "disconnected from the hub ({why}); reconnecting in {:.1}s",
@@ -193,6 +218,7 @@ pub async fn run_with_timings(
                 d
             }
             End::Failed(e) => {
+                reporter.set(ConnState::Disconnected, Some(format!("{e:#}")));
                 let d = backoff.next_delay(jitter());
                 tracing::warn!(
                     "hub connection failed: {e:#}; retrying in {:.1}s",
@@ -224,9 +250,10 @@ async fn run_session(
     shutdown: &CancellationToken,
     t: &Timings,
     indexer: &Indexer,
+    reporter: &StatusReporter,
 ) -> Outcome {
     let mut up_since = None;
-    let end = match session(config, shutdown, t, indexer, &mut up_since).await {
+    let end = match session(config, shutdown, t, indexer, reporter, &mut up_since).await {
         Ok(end) => end,
         Err(e) => End::Failed(e),
     };
@@ -244,6 +271,7 @@ async fn session(
     shutdown: &CancellationToken,
     t: &Timings,
     indexer: &Indexer,
+    reporter: &StatusReporter,
     up_since: &mut Option<Instant>,
 ) -> Result<End> {
     let endpoints = config.endpoints()?;
@@ -292,6 +320,7 @@ async fn session(
         },
     };
     *up_since = Some(Instant::now());
+    reporter.set(ConnState::Connected, None);
     tracing::info!(
         "connected to {} as node {:?}",
         endpoints.base_string(),

@@ -1,0 +1,267 @@
+//! First-start enrollment from the environment (container images), against
+//! the fake hub.
+
+mod support;
+
+use keepnet_agent::AgentConfig;
+use keepnet_agent::container::{
+    Bootstrap, ENV_ALLOW_INSECURE_HTTP, ENV_CA_CERT, ENV_HUB_URL, ENV_JOIN_TOKEN, bootstrap,
+};
+use std::collections::HashMap;
+use support::{FakeHub, JOIN_TOKEN, Sandbox, self_signed, within};
+
+/// An environment lookup over a fixed set of variables.
+fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let map: HashMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    move |k| map.get(k).cloned()
+}
+
+fn joins(hub: &FakeHub) -> usize {
+    hub.shared.joins.lock().unwrap().len()
+}
+
+#[tokio::test]
+async fn enrolls_from_the_environment_once() {
+    let hub = FakeHub::start().await;
+    let sb = Sandbox::new();
+    let config = sb.config_path();
+    let url = hub.url();
+    let vars = [
+        (ENV_HUB_URL, url.as_str()),
+        (ENV_JOIN_TOKEN, JOIN_TOKEN),
+        (ENV_ALLOW_INSECURE_HTTP, "true"),
+    ];
+
+    let first = within(30, "the first bootstrap", bootstrap(&config, env(&vars)))
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        Bootstrap::Enrolled {
+            node_name: "node-a".into()
+        }
+    );
+    let cfg = AgentConfig::load(&config).unwrap();
+    assert_eq!(cfg.hub_url, url);
+    assert_eq!(cfg.node_name, "node-a");
+    assert!(cfg.allow_insecure_http);
+    assert_eq!(joins(&hub), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&config), 0o600);
+        assert_eq!(mode(config.parent().unwrap()), 0o700);
+    }
+    let saved = std::fs::read(&config).unwrap();
+
+    // The second start never re-enrolls, and says the token was ignored.
+    let second = within(30, "the second bootstrap", bootstrap(&config, env(&vars)))
+        .await
+        .unwrap();
+    assert_eq!(
+        second,
+        Bootstrap::AlreadyEnrolled {
+            token_ignored: true
+        }
+    );
+    assert_eq!(joins(&hub), 1, "the token must not be used again");
+    assert_eq!(std::fs::read(&config).unwrap(), saved);
+
+    // Without the token variable there is nothing to ignore.
+    let only_url = [(ENV_HUB_URL, url.as_str())];
+    let third = bootstrap(&config, env(&only_url)).await.unwrap();
+    assert_eq!(
+        third,
+        Bootstrap::AlreadyEnrolled {
+            token_ignored: false
+        }
+    );
+    let blank_token = [(ENV_JOIN_TOKEN, "  ")];
+    assert_eq!(
+        bootstrap(&config, env(&blank_token)).await.unwrap(),
+        Bootstrap::AlreadyEnrolled {
+            token_ignored: false
+        }
+    );
+    assert_eq!(joins(&hub), 1);
+}
+
+#[tokio::test]
+async fn nothing_set_is_not_requested() {
+    let sb = Sandbox::new();
+    let config = sb.config_path();
+    assert_eq!(
+        bootstrap(&config, env(&[])).await.unwrap(),
+        Bootstrap::NotRequested
+    );
+    // Empty values count as unset.
+    let blanks = [(ENV_HUB_URL, ""), (ENV_JOIN_TOKEN, "")];
+    assert_eq!(
+        bootstrap(&config, env(&blanks)).await.unwrap(),
+        Bootstrap::NotRequested
+    );
+    // The CA and insecure-http variables alone request nothing either.
+    let others = [
+        (ENV_CA_CERT, "/certs/hub.pem"),
+        (ENV_ALLOW_INSECURE_HTTP, "true"),
+    ];
+    assert_eq!(
+        bootstrap(&config, env(&others)).await.unwrap(),
+        Bootstrap::NotRequested
+    );
+    assert!(!config.exists());
+}
+
+#[tokio::test]
+async fn half_a_request_names_the_missing_variable() {
+    let hub = FakeHub::start().await;
+    let sb = Sandbox::new();
+    let config = sb.config_path();
+    let url = hub.url();
+
+    let err = bootstrap(&config, env(&[(ENV_HUB_URL, &url)]))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(ENV_JOIN_TOKEN), "{err:#}");
+    let err = bootstrap(&config, env(&[(ENV_JOIN_TOKEN, JOIN_TOKEN)]))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(ENV_HUB_URL), "{err:#}");
+    // An empty value is as good as none.
+    let err = bootstrap(&config, env(&[(ENV_HUB_URL, &url), (ENV_JOIN_TOKEN, "")]))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(ENV_JOIN_TOKEN), "{err:#}");
+    assert_eq!(joins(&hub), 0);
+    assert!(!config.exists());
+}
+
+#[tokio::test]
+async fn an_existing_config_is_left_alone_even_when_broken() {
+    let hub = FakeHub::start().await;
+    let sb = Sandbox::new();
+    let config = sb.config_path();
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "this is not toml = = =").unwrap();
+    let url = hub.url();
+    let vars = [
+        (ENV_HUB_URL, url.as_str()),
+        (ENV_JOIN_TOKEN, JOIN_TOKEN),
+        (ENV_ALLOW_INSECURE_HTTP, "true"),
+    ];
+    let got = bootstrap(&config, env(&vars)).await.unwrap();
+    assert_eq!(
+        got,
+        Bootstrap::AlreadyEnrolled {
+            token_ignored: true
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "this is not toml = = ="
+    );
+    assert_eq!(joins(&hub), 0);
+    // `run` then reports what is wrong with the file.
+    assert!(AgentConfig::load(&config).is_err());
+}
+
+#[tokio::test]
+async fn refusals_leave_no_config_behind() {
+    let hub = FakeHub::start().await;
+    let sb = Sandbox::new();
+    let config = sb.config_path();
+    let url = hub.url();
+
+    // A wrong token: the hub's answer is the error.
+    let vars = [
+        (ENV_HUB_URL, url.as_str()),
+        (ENV_JOIN_TOKEN, "kjt_wrong"),
+        (ENV_ALLOW_INSECURE_HTTP, "1"),
+    ];
+    let err = bootstrap(&config, env(&vars)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("refused"), "{err:#}");
+    assert!(!config.exists());
+
+    // Plain http needs the flag.
+    let vars = [(ENV_HUB_URL, url.as_str()), (ENV_JOIN_TOKEN, JOIN_TOKEN)];
+    let err = bootstrap(&config, env(&vars)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("plain http"), "{err:#}");
+    let vars = [
+        (ENV_HUB_URL, url.as_str()),
+        (ENV_JOIN_TOKEN, JOIN_TOKEN),
+        (ENV_ALLOW_INSECURE_HTTP, "no"),
+    ];
+    let err = bootstrap(&config, env(&vars)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("plain http"), "{err:#}");
+
+    // A flag that isn't a boolean is an error, not a silent default.
+    let vars = [
+        (ENV_HUB_URL, url.as_str()),
+        (ENV_JOIN_TOKEN, JOIN_TOKEN),
+        (ENV_ALLOW_INSECURE_HTTP, "maybe"),
+    ];
+    let err = bootstrap(&config, env(&vars)).await.unwrap_err();
+    assert!(err.to_string().contains(ENV_ALLOW_INSECURE_HTTP), "{err:#}");
+    assert!(!config.exists());
+    assert_eq!(joins(&hub), 0, "no request reached the hub");
+}
+
+#[tokio::test]
+async fn the_ca_certificate_variable_pins_the_hub() {
+    let (acceptor, pem) = self_signed();
+    let hub = FakeHub::start_with(Some(acceptor)).await;
+    let sb = Sandbox::new();
+    let config = sb.config_path();
+    let ca = sb.dir.path().join("hub-ca.pem");
+    std::fs::write(&ca, pem).unwrap();
+    let url = hub.url();
+    let ca_path = ca.to_str().unwrap();
+
+    // Without the CA the self-signed certificate is refused.
+    let vars = [(ENV_HUB_URL, url.as_str()), (ENV_JOIN_TOKEN, JOIN_TOKEN)];
+    assert!(bootstrap(&config, env(&vars)).await.is_err());
+    assert!(!config.exists());
+
+    let vars = [
+        (ENV_HUB_URL, url.as_str()),
+        (ENV_JOIN_TOKEN, JOIN_TOKEN),
+        (ENV_CA_CERT, ca_path),
+    ];
+    let got = within(30, "the TLS bootstrap", bootstrap(&config, env(&vars)))
+        .await
+        .unwrap();
+    assert!(matches!(got, Bootstrap::Enrolled { .. }), "{got:?}");
+    let cfg = AgentConfig::load(&config).unwrap();
+    assert_eq!(cfg.ca_cert.as_deref(), Some(ca.as_path()));
+    assert!(!cfg.allow_insecure_http);
+}
+
+#[tokio::test]
+async fn environment_overrides_are_not_written_into_the_file() {
+    let hub = FakeHub::start().await;
+    let sb = Sandbox::new();
+    let config = sb.config_path();
+    let url = hub.url();
+    let vars = [
+        (ENV_HUB_URL, url.as_str()),
+        (ENV_JOIN_TOKEN, JOIN_TOKEN),
+        (ENV_ALLOW_INSECURE_HTTP, "true"),
+    ];
+    bootstrap(&config, env(&vars)).await.unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(!text.contains(JOIN_TOKEN), "the join token is not stored");
+    // The overlay applies on load but never lands in the file.
+    let overlay = env(&[("KEEPNET_READ_ONLY_PATHS", "/srv/data/backup")]);
+    let cfg = AgentConfig::load_with(&config, overlay).unwrap();
+    assert_eq!(cfg.read_only_paths, ["/srv/data/backup"]);
+    assert!(
+        AgentConfig::load_file(&config)
+            .unwrap()
+            .read_only_paths
+            .is_empty()
+    );
+}

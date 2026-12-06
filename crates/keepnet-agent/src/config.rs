@@ -98,8 +98,10 @@ impl IndexConfig {
 }
 
 impl AgentConfig {
-    /// Reads and validates a config file.
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Reads and validates the config file only, without the environment
+    /// overlay. This is what `join` uses, so environment values are never
+    /// written into the file.
+    pub fn load_file(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| {
             format!(
                 "cannot read the agent config {} (run `keepnet-agent join` first)",
@@ -111,6 +113,43 @@ impl AgentConfig {
         cfg.validate()
             .with_context(|| format!("the agent config {} is not usable", path.display()))?;
         Ok(cfg)
+    }
+
+    /// Reads the config file, applies the `KEEPNET_*` environment overlay
+    /// (see [`AgentConfig::apply_env`]) and validates the result.
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with(path, |k| std::env::var(k).ok())
+    }
+
+    /// [`AgentConfig::load`] with the environment supplied by `get`.
+    pub fn load_with(path: &Path, get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut cfg = Self::load_file(path)?;
+        cfg.apply_env(get)
+            .with_context(|| format!("the agent config {} is not usable", path.display()))?;
+        cfg.validate()
+            .with_context(|| format!("the agent config {} is not usable", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// Applies the environment overlay, for containers where editing the file
+    /// is awkward. Lists use the platform's `PATH` syntax (`:` on Unix, `;` on
+    /// Windows); empty entries are ignored; every entry must be absolute.
+    ///
+    /// - `KEEPNET_READ_ONLY_PATHS` is added to `read_only_paths` (the
+    ///   environment can only add protection).
+    /// - `KEEPNET_INDEX_ROOTS` replaces `[index] roots` when it names at least
+    ///   one path.
+    pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+        for path in env_path_list(&get, ENV_READ_ONLY_PATHS)? {
+            if !self.read_only_paths.contains(&path) {
+                self.read_only_paths.push(path);
+            }
+        }
+        let roots = env_path_list(&get, ENV_INDEX_ROOTS)?;
+        if !roots.is_empty() {
+            self.index.roots = roots;
+        }
+        Ok(())
     }
 
     /// Checks every field the agent relies on.
@@ -147,9 +186,10 @@ impl AgentConfig {
         }
     }
 
-    /// Writes the config atomically (temp file + rename), mode 0600 in a 0700
-    /// directory on Unix. On Windows the file lives under the per-user
-    /// `%APPDATA%`; tightening its ACL is a later item.
+    /// Writes the config atomically (temp file + rename), owner-only: mode 0600
+    /// in a 0700 folder on Unix, and on Windows a protected ACL that grants
+    /// only the current user, on the file and on the folder when this call
+    /// creates it (see [`crate::private`]).
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self).context("cannot encode the agent config")?;
         let dir = match path.parent() {
@@ -177,40 +217,35 @@ impl AgentConfig {
     }
 }
 
-#[cfg(unix)]
-pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    if dir.is_dir() {
-        return Ok(());
+pub(crate) use crate::private::{create_private_dir, open_private};
+
+/// Environment variable: paths added to `read_only_paths`.
+pub const ENV_READ_ONLY_PATHS: &str = "KEEPNET_READ_ONLY_PATHS";
+/// Environment variable: paths that replace `[index] roots`.
+pub const ENV_INDEX_ROOTS: &str = "KEEPNET_INDEX_ROOTS";
+
+/// The absolute paths listed in the environment variable `name`, in
+/// `PATH` syntax. Unset or empty gives an empty list.
+fn env_path_list(get: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Vec<String>> {
+    let Some(value) = get(name) else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<String> = Vec::new();
+    for entry in std::env::split_paths(&value) {
+        if entry.as_os_str().is_empty() {
+            continue;
+        }
+        if !entry.is_absolute() {
+            bail!("{name}: {} is not an absolute path", entry.display());
+        }
+        let Some(text) = entry.to_str() else {
+            bail!("{name}: {} is not valid UTF-8", entry.display());
+        };
+        if !out.iter().any(|p| p == text) {
+            out.push(text.to_string());
+        }
     }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("cannot create {}", dir.display()))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))
-}
-
-#[cfg(unix)]
-pub(crate) fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    Ok(out)
 }
 
 /// `keepnet/agent.toml` in the OS's per-user config folder: `~/.config` on
@@ -376,6 +411,84 @@ mod tests {
         let cfg = sample();
         assert!(cfg.is_read_only("/srv/data/backup/x"));
         assert!(!cfg.is_read_only("/srv/data/other"));
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    /// Joins paths with the platform's list separator.
+    fn list(parts: &[&str]) -> String {
+        std::env::join_paths(parts).unwrap().into_string().unwrap()
+    }
+
+    #[test]
+    fn env_adds_read_only_paths_and_never_removes() {
+        let mut c = sample();
+        let value = list(&["/srv/data/media", "", "/srv/data/backup", "/srv/data/media"]);
+        c.apply_env(env(&[(ENV_READ_ONLY_PATHS, &value)])).unwrap();
+        assert_eq!(c.read_only_paths, ["/srv/data/backup", "/srv/data/media"]);
+        c.validate().unwrap();
+        // Unset or empty changes nothing.
+        let before = c.clone();
+        c.apply_env(env(&[])).unwrap();
+        c.apply_env(env(&[(ENV_READ_ONLY_PATHS, ""), (ENV_INDEX_ROOTS, "")]))
+            .unwrap();
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn env_replaces_index_roots_when_set() {
+        let mut c = sample();
+        c.index.roots = vec!["/old".into()];
+        let value = list(&["/srv/data", "/mnt/extra"]);
+        c.apply_env(env(&[(ENV_INDEX_ROOTS, &value)])).unwrap();
+        assert_eq!(c.index.roots, ["/srv/data", "/mnt/extra"]);
+        // An entry-less value (only separators) keeps the file's roots.
+        let sep = list(&["", ""]);
+        c.apply_env(env(&[(ENV_INDEX_ROOTS, &sep)])).unwrap();
+        assert_eq!(c.index.roots, ["/srv/data", "/mnt/extra"]);
+    }
+
+    #[test]
+    fn env_entries_must_be_absolute_and_the_error_names_the_variable() {
+        let mut c = sample();
+        let value = list(&["/srv/data", "relative/dir"]);
+        let err = c
+            .apply_env(env(&[(ENV_READ_ONLY_PATHS, &value)]))
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains(ENV_READ_ONLY_PATHS), "{text}");
+        assert!(text.contains("relative/dir"), "{text}");
+        let err = c.apply_env(env(&[(ENV_INDEX_ROOTS, "data")])).unwrap_err();
+        assert!(format!("{err:#}").contains(ENV_INDEX_ROOTS));
+    }
+
+    #[test]
+    fn load_file_ignores_the_environment_and_load_applies_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        sample().save(&path).unwrap();
+        let value = list(&["/srv/data/extra"]);
+        let get = env(&[(ENV_READ_ONLY_PATHS, &value)]);
+        let merged = AgentConfig::load_with(&path, get).unwrap();
+        assert_eq!(
+            merged.read_only_paths,
+            ["/srv/data/backup", "/srv/data/extra"]
+        );
+        // The file itself is untouched, and load_file never reads the overlay.
+        assert_eq!(AgentConfig::load_file(&path).unwrap(), sample());
+        // A bad value is an error that names the config and the variable.
+        let err = AgentConfig::load_with(&path, env(&[(ENV_INDEX_ROOTS, "nope")])).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("agent.toml") && text.contains(ENV_INDEX_ROOTS),
+            "{text}"
+        );
     }
 
     #[test]
