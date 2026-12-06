@@ -5,7 +5,6 @@ pub mod admin;
 pub mod agent;
 pub mod agent_pull;
 pub mod audit;
-pub mod dev;
 pub mod download;
 pub mod extract;
 pub mod fileops;
@@ -31,7 +30,7 @@ use tower_http::compression::CompressionLayer;
 /// The complete application router.
 pub fn router(state: Shared) -> Router {
     // JSON endpoints: gzip-compressed.
-    let mut json = Router::new()
+    let json = Router::new()
         .merge(session::routes())
         .merge(nodes::routes())
         .merge(admin::routes())
@@ -42,9 +41,6 @@ pub fn router(state: Shared) -> Router {
         .merge(trash::routes())
         .merge(audit::routes())
         .merge(library::routes());
-    if state.config.dev_mode {
-        json = json.merge(dev::routes());
-    }
     let json = json.layer(CompressionLayer::new());
 
     // Raw bytes and zips: never compressed.

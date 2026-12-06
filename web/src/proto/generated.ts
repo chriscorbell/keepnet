@@ -216,14 +216,6 @@ result: string,
  */
 detail: string, };
 
-export type UploadProbeResponse = { files: Array<UploadProbeFile>, };
-
-export type UploadProbeFile = { 
-/**
- * Relative path as sent, e.g. `photos/2024/a.jpg`.
- */
-relative_path: string, size: number, };
-
 export type PreviewKind = "image" | "converted_image" | "video" | "audio" | "pdf" | "office" | "markdown" | "text" | "none";
 
 export type PreviewInfo = { node: string, entry: FileEntry, kind: PreviewKind, 
@@ -677,7 +669,6 @@ export const ROUTES = {
   adminNode: "/api/v1/admin/nodes/{id}",
   adminNodeRevoke: "/api/v1/admin/nodes/{id}/revoke",
   adminAudit: "/api/v1/admin/audit",
-  devUploadProbe: "/api/v1/dev/upload-probe",
   previewCapabilities: "/api/v1/previews/capabilities",
   nodePreviewInfo: "/api/v1/nodes/{node}/preview/info",
   nodeThumb: "/api/v1/nodes/{node}/thumb/{*path}",

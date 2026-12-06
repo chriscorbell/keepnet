@@ -97,7 +97,7 @@ pub async fn start(config: Config) -> Result<RunningHub> {
         );
     }
     if config.dev_mode {
-        tracing::warn!("dev_mode is on: /api/v1/dev/* is enabled");
+        tracing::warn!("dev_mode is on: development-only behavior is enabled");
     }
 
     // Load the certificate before binding anything: a bad pair is a startup error.

@@ -43,8 +43,6 @@ fn generate() -> String {
     decl::<api::RenameNodeRequest>(&cfg, &mut out);
     decl::<api::AuditList>(&cfg, &mut out);
     decl::<api::AuditEntry>(&cfg, &mut out);
-    decl::<api::UploadProbeResponse>(&cfg, &mut out);
-    decl::<api::UploadProbeFile>(&cfg, &mut out);
     decl::<api::PreviewKind>(&cfg, &mut out);
     decl::<api::PreviewInfo>(&cfg, &mut out);
     decl::<api::MediaInfo>(&cfg, &mut out);
@@ -149,7 +147,6 @@ fn generate() -> String {
         ("adminNode", routes::ADMIN_NODE),
         ("adminNodeRevoke", routes::ADMIN_NODE_REVOKE),
         ("adminAudit", routes::ADMIN_AUDIT),
-        ("devUploadProbe", routes::DEV_UPLOAD_PROBE),
         ("previewCapabilities", routes::PREVIEW_CAPABILITIES),
         ("nodePreviewInfo", routes::NODE_PREVIEW_INFO),
         ("nodeThumb", routes::NODE_THUMB),

@@ -1,9 +1,8 @@
 mod common;
 
 use common::*;
-use keepnet_proto::api::{SessionInfo, UploadProbeResponse};
+use keepnet_proto::api::SessionInfo;
 use keepnet_proto::routes;
-use reqwest::Method;
 use reqwest::header::HeaderMap;
 
 fn header(h: &HeaderMap, name: &str) -> String {
@@ -149,29 +148,10 @@ async fn placeholder_page_when_the_ui_is_not_built() {
     hub.shutdown().await;
 }
 
-fn probe_body(parts: &[(&str, &[u8])]) -> reqwest::multipart::Form {
-    let mut form = reqwest::multipart::Form::new();
-    for (path, data) in parts {
-        form = form.text("path", path.to_string()).part(
-            "file",
-            reqwest::multipart::Part::bytes(data.to_vec()).file_name("blob"),
-        );
-    }
-    form
-}
-
 #[tokio::test]
-async fn dev_upload_probe_is_dev_mode_only() {
-    // Off by default: 404, even for a signed-in user.
+async fn session_reports_dev_mode() {
     let hub = Hub::start().await;
     let cookie = hub.setup_owner().await;
-    let resp = hub
-        .req(Method::POST, routes::DEV_UPLOAD_PROBE, Some(&cookie))
-        .multipart(probe_body(&[("a.txt", b"x")]))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 404);
     let info: SessionInfo = hub
         .get(routes::SESSION, &cookie)
         .await
@@ -190,62 +170,5 @@ async fn dev_upload_probe_is_dev_mode_only() {
         .await
         .unwrap();
     assert!(info.dev_mode);
-
-    // Same guards as every other mutation: CSRF, then a session.
-    let resp = hub
-        .http
-        .post(hub.url(routes::DEV_UPLOAD_PROBE))
-        .header("cookie", &cookie)
-        .multipart(probe_body(&[("a.txt", b"x")]))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(error_code(resp).await, (403, "csrf_required".to_string()));
-    let resp = hub
-        .req(Method::POST, routes::DEV_UPLOAD_PROBE, None)
-        .multipart(probe_body(&[("a.txt", b"x")]))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 401);
-
-    // Pairs come back in order with their sizes; nesting is preserved.
-    let big = vec![7u8; 5 * 1024 * 1024];
-    let resp = hub
-        .req(Method::POST, routes::DEV_UPLOAD_PROBE, Some(&cookie))
-        .multipart(probe_body(&[
-            ("photos/2024/a.jpg", b"jpeg bytes"),
-            ("photos/b.txt", b""),
-            ("deep/er/and/deeper/\u{fc}ber.bin", &big),
-            ("top.txt", b"1"),
-        ]))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let out: UploadProbeResponse = resp.json().await.unwrap();
-    let got: Vec<_> = out
-        .files
-        .iter()
-        .map(|f| (f.relative_path.as_str(), f.size))
-        .collect();
-    assert_eq!(
-        got,
-        [
-            ("photos/2024/a.jpg", 10),
-            ("photos/b.txt", 0),
-            ("deep/er/and/deeper/\u{fc}ber.bin", big.len() as u64),
-            ("top.txt", 1),
-        ]
-    );
-    // Garbage bodies are 400s, not 500s.
-    let resp = hub
-        .req(Method::POST, routes::DEV_UPLOAD_PROBE, Some(&cookie))
-        .header("content-type", "text/plain")
-        .body("nope")
-        .send()
-        .await
-        .unwrap();
-    assert!(resp.status().is_client_error());
     hub.shutdown().await;
 }

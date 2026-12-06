@@ -6,7 +6,6 @@
 
 mod admin;
 mod auth;
-mod dev;
 mod enroll;
 mod files;
 mod files_write;
@@ -17,7 +16,6 @@ mod search;
 
 pub use admin::*;
 pub use auth::*;
-pub use dev::*;
 pub use enroll::*;
 pub use files::*;
 pub use files_write::*;

@@ -146,13 +146,6 @@ pub const ADMIN_NODE_REVOKE: &str = "/api/v1/admin/nodes/{id}/revoke";
 /// GET `?limit=<n>&before=<id>` -> `api::AuditList`.
 pub const ADMIN_AUDIT: &str = "/api/v1/admin/audit";
 
-/// Dev mode only (`dev_mode = true` in the hub config): POST
-/// `multipart/form-data` made of repeated pairs: a text field `path` holding
-/// the file's relative path (e.g. `photos/2024/a.jpg`), then a file field
-/// `file` with its bytes -> `api::UploadProbeResponse`. Proves dropped folders
-/// keep their structure; nothing is written to disk. 404 when not in dev mode.
-pub const DEV_UPLOAD_PROBE: &str = "/api/v1/dev/upload-probe";
-
 // --- Agent endpoints ------------------------------------------------------
 
 /// POST `api::JoinRequest` -> `api::JoinResponse`. Unauthenticated; the join

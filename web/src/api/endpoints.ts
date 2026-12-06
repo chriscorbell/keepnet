@@ -10,7 +10,6 @@ import type {
   PreviewInfo,
   SessionInfo,
   SetupRequest,
-  UploadProbeResponse,
 } from '../proto/generated'
 import { ROUTES } from '../proto/generated'
 import { request } from './client'
@@ -54,9 +53,6 @@ export const listAudit = (opts: { limit?: number; before?: number } = {}) => {
   const qs = q.toString()
   return request<AuditList>(qs ? `${ROUTES.adminAudit}?${qs}` : ROUTES.adminAudit)
 }
-
-export const uploadProbe = (form: FormData, signal?: AbortSignal) =>
-  request<UploadProbeResponse>(ROUTES.devUploadProbe, { method: 'POST', form, signal })
 
 export const getPreviewCapabilities = (signal?: AbortSignal) =>
   request<PreviewCapabilities>(ROUTES.previewCapabilities, { signal })
