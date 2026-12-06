@@ -196,7 +196,10 @@ impl AgentConfig {
         if !roots.is_empty() {
             self.index.roots = roots;
         }
-        if let Some(start) = get(ENV_START_PATH).filter(|v| !v.trim().is_empty()) {
+        if let Some(start) = get(ENV_START_PATH)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
             if !Path::new(&start).is_absolute() {
                 bail!("{ENV_START_PATH}: {start} is not an absolute path");
             }

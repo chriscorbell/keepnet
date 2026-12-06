@@ -20,8 +20,9 @@ use anyhow::{Result, bail};
 use keepnet_proto::fs::{Place, PlaceKind};
 use std::path::{Path, PathBuf};
 
-/// Most `[[places]]` entries a config may hold.
-pub const MAX_CONFIG_PLACES: usize = 64;
+/// Most `[[places]]` entries a config may hold. With Home and the six
+/// well-known folders this stays within the 64 places the hub keeps.
+pub const MAX_CONFIG_PLACES: usize = 56;
 /// Longest `[[places]]` name, in characters.
 pub const MAX_PLACE_NAME_CHARS: usize = 64;
 
@@ -50,7 +51,7 @@ impl UserFolders {
     /// Asks the OS. `dirs` reads `user-dirs.dirs` (XDG) on Linux, uses the
     /// known-folder API on Windows and `~/Desktop` and friends on macOS.
     pub fn detect() -> Self {
-        Self {
+        let folders = Self {
             home: dirs::home_dir(),
             desktop: dirs::desktop_dir(),
             documents: dirs::document_dir(),
@@ -58,15 +59,25 @@ impl UserFolders {
             pictures: dirs::picture_dir(),
             music: dirs::audio_dir(),
             videos: dirs::video_dir(),
+        };
+        // On Linux a folder `dirs` leaves out is either one the user turned
+        // off in `user-dirs.dirs` (set to `$HOME/`), which must stay off, or
+        // one never configured because there is no such file. Only the second
+        // gets a guess. macOS and Windows always answer.
+        let user_dirs = dirs::config_dir().map(|c| c.join("user-dirs.dirs"));
+        if cfg!(target_os = "linux") && !user_dirs.is_some_and(|f| f.exists()) {
+            folders.with_fallbacks()
+        } else {
+            folders
         }
-        .with_fallbacks()
     }
 
     /// Fills a missing well-known folder with `~/<English name>`: Linux
     /// machines without a `user-dirs.dirs` file still often have the folders.
     /// A folder that doesn't exist is dropped later, so a guess costs nothing.
+    /// No guesses without a real home (none, or `/`).
     fn with_fallbacks(mut self) -> Self {
-        let Some(home) = self.home.clone() else {
+        let Some(home) = self.home.clone().filter(|h| h.parent().is_some()) else {
             return self;
         };
         for (slot, name) in [
@@ -88,6 +99,23 @@ impl UserFolders {
 /// What this machine reports in its hello, given its config.
 pub fn report(config: &AgentConfig) -> PlacesReport {
     build(Flavor::CURRENT, &UserFolders::detect(), config, is_dir)
+}
+
+/// The report without touching the disk: only the configured `start_path`
+/// and `[[places]]`. For when the folder checks take too long (a home on a
+/// network share that doesn't answer).
+pub fn report_from_config(config: &AgentConfig) -> PlacesReport {
+    build(Flavor::CURRENT, &UserFolders::default(), config, |_| false)
+}
+
+/// Whether two wire paths name the same folder: case-insensitively where the
+/// filesystem usually is (Windows, macOS).
+fn same_path(flavor: Flavor, a: &str, b: &str) -> bool {
+    if flavor == Flavor::Windows || cfg!(target_os = "macos") {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
 }
 
 /// True when `path` is a folder (or a link to one). One `stat`, no listing:
@@ -119,7 +147,7 @@ fn build(
     };
 
     let push = |places: &mut Vec<Place>, name: &str, wire: String, kind: PlaceKind| {
-        if places.iter().all(|p| p.path != wire) {
+        if places.iter().all(|p| !same_path(flavor, &p.path, &wire)) {
             places.push(Place {
                 name: name.to_string(),
                 path: wire,
@@ -128,7 +156,9 @@ fn build(
         }
     };
 
-    if config.default_places {
+    // Without a real home there are no user folders either (a container
+    // with HOME=/ would otherwise report its `/Music` mount as Music).
+    if config.default_places && out.home_path.is_some() {
         if let Some(home) = &out.home_path {
             push(&mut out.places, "Home", home.clone(), PlaceKind::Home);
         }
@@ -315,6 +345,53 @@ mod tests {
             is_dir,
         );
         assert_eq!(r, PlacesReport::default());
+    }
+
+    #[test]
+    fn a_root_home_gets_no_guessed_or_reported_user_folders() {
+        // HOME=/ in a container with media mounted at /Music: not a place.
+        let root = UserFolders {
+            home: Some(PathBuf::from("/")),
+            ..UserFolders::default()
+        }
+        .with_fallbacks();
+        assert!(root.music.is_none(), "{root:?}");
+        let with_music = UserFolders {
+            home: Some(PathBuf::from("/")),
+            music: Some(PathBuf::from("/")),
+            ..UserFolders::default()
+        };
+        let r = build(Flavor::Unix, &with_music, &config(), |_| true);
+        assert!(r.home_path.is_none() && r.places.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn windows_paths_dedupe_ignoring_case() {
+        let folders = UserFolders {
+            home: Some(PathBuf::from(r"C:\Users\alice")),
+            documents: Some(PathBuf::from(r"C:\Users\alice\Documents")),
+            ..UserFolders::default()
+        };
+        let mut cfg = config();
+        cfg.places.push(crate::config::PlaceConfig {
+            name: "Docs".into(),
+            path: r"c:\users\alice\documents".into(),
+        });
+        let r = build(Flavor::Windows, &folders, &cfg, |_| true);
+        assert_eq!(names(&r), vec!["Home", "Documents"], "{r:?}");
+    }
+
+    #[test]
+    fn the_config_only_report_touches_nothing() {
+        let mut cfg = config();
+        cfg.start_path = Some(if cfg!(windows) {
+            r"C:\data".into()
+        } else {
+            "/data".into()
+        });
+        let r = report_from_config(&cfg);
+        assert!(r.home_path.is_none());
+        assert!(r.start_path.is_some());
     }
 
     #[test]
@@ -543,7 +620,7 @@ mod tests {
 
         let mut c = config();
         c.places = vec![ok; MAX_CONFIG_PLACES + 1];
-        assert!(err(c).contains("most is 64"));
+        assert!(err(c).contains("most is 56"));
     }
 
     #[test]

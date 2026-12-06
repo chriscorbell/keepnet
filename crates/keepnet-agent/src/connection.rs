@@ -381,7 +381,8 @@ async fn session(
     };
 
     // Handshake: Hello -> Welcome.
-    ws.send(dispatch::frame(&AgentMessage::Hello(hello(config))))
+    let places = places_report(config).await;
+    ws.send(dispatch::frame(&AgentMessage::Hello(hello(config, places))))
         .await
         .context("cannot send the hello")?;
     let welcome = tokio::select! {
@@ -418,8 +419,25 @@ async fn session(
     .await
 }
 
-fn hello(config: &AgentConfig) -> Hello {
-    let places = crate::places::report(config);
+/// The places for the hello, found off the async runtime: the folder checks
+/// are `stat` calls, and a home on a network share that doesn't answer could
+/// block for its timeout. After 2 s the hello goes without the home and the
+/// well-known folders (the configured ones need no disk access).
+async fn places_report(config: &AgentConfig) -> crate::places::PlacesReport {
+    let owned = config.clone();
+    let found = tokio::task::spawn_blocking(move || crate::places::report(&owned));
+    match tokio::time::timeout(Duration::from_secs(2), found).await {
+        Ok(Ok(report)) => report,
+        _ => {
+            tracing::warn!(
+                "finding the home and user folders took too long; reporting only the configured places"
+            );
+            crate::places::report_from_config(config)
+        }
+    }
+}
+
+fn hello(config: &AgentConfig, places: crate::places::PlacesReport) -> Hello {
     Hello {
         protocol_version: PROTOCOL_VERSION,
         agent_version: keepnet_proto::VERSION.to_string(),
@@ -720,7 +738,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let h = hello(&config);
+        let h = hello(&config, crate::places::report(&config));
         if cfg!(unix) {
             assert_eq!(h.start_path.as_deref(), Some("/srv/data"));
             assert_eq!(h.places.len(), 1);
@@ -730,7 +748,7 @@ mod tests {
         }
         config.start_path = None;
         config.places.clear();
-        let h = hello(&config);
+        let h = hello(&config, crate::places::report(&config));
         assert!(h.start_path.is_none() && h.places.is_empty());
     }
 

@@ -312,7 +312,7 @@ container image.
 | `trash_roots` | Extra folders that can hold a `.keepnet-trash`, used first for items on the same filesystem. Optional. |
 | `trash_roots_only` | `true` uses only `trash_roots` (no trash at volume roots or in the home folder). Meant for tests and development. |
 | `start_path` | The folder the UI opens this machine at: an absolute native path (`/srv/data`, `D:\Data`). See [Start folder and places](#start-folder-and-places). Optional. |
-| `places` | Extra sidebar shortcuts, one `[[places]]` table each with a `name` (1 to 64 characters) and an absolute native `path`. At most 64. Optional. |
+| `places` | Extra sidebar shortcuts, one `[[places]]` table each with a `name` (1 to 64 characters) and an absolute native `path`. At most 56. Optional. |
 | `default_places` | `false` leaves Home and the well-known user folders out of the machine's places. Default `true`. |
 | `[index]` | Indexing knobs for this machine (below). `join` keeps this table, and `start_path`, `places` and `default_places`, when it rewrites the file. |
 
@@ -354,10 +354,11 @@ while the agent is offline), so a change to `start_path`, `places` or
 
 1. **Home**, then the folders **Desktop**, **Documents**, **Downloads**,
    **Pictures**, **Music** and **Videos**, each only if it exists. On Linux these
-   come from the user's XDG folders (`user-dirs.dirs`), and a folder set to the
-   home folder itself is skipped; on macOS and Windows they are the system's
-   standard folders. There is no home folder to report for a service account
-   or a container whose `HOME` is `/`.
+   come from the user's XDG folders (`user-dirs.dirs`; a folder turned off there
+   stays off), or `~/Desktop` and so on when there is no such file; on macOS and
+   Windows they are the system's standard folders (on macOS, Videos is
+   `~/Movies`). There is no home folder, and so none of these, for a service
+   account or a container whose `HOME` is `/`.
 2. Your `[[places]]` entries, in file order. These are listed even if the folder
    is missing right now (an unmounted share, an unplugged drive), because the
    agent reports them once per connection. A place whose path is already listed
