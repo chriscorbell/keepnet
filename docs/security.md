@@ -103,17 +103,26 @@ The agent treats the hub as untrusted input for writes:
   the source of a move, rename or trash) the agent checks `read_only_paths` against
   the path as sent and against the path with symlinks in its parent folders
   resolved, and read-only paths that are themselves symlinks protect their target
-  too. Matching is by whole path segments, and case-insensitive on macOS and
-  Windows. Refusals are the error `read_only_path`.
+  too (as does one that doesn't exist yet, through its existing parents). Matching
+  is by whole path segments, and case-insensitive on macOS and Windows. On Linux
+  and macOS the agent also compares file identity (device and inode), so another
+  spelling of a read-only folder (a case-insensitive mount, Unicode normalization),
+  a bind mount of it, or a hard link to a read-only file is refused as well. On
+  Windows it relies on case-insensitive spelling plus the system's resolved name for
+  an existing final component (short 8.3 names). Refusals are the error
+  `read_only_path`.
 - **Paths.** `..` and `.` segments, empty segments, the filesystem root and drive
-  roots are refused. Names are checked for the node's OS (no `/`, control
-  characters, Windows-reserved characters or device names).
+  roots are refused. Names the agent creates (new folders, uploads and the folders
+  they need, quick edits that create a file) are checked for the node's OS (no `/`,
+  control characters, Windows-reserved characters or device names); names of items
+  that already exist are never judged.
 - **Nothing is overwritten silently.** Creating a name that exists is a conflict
   unless the request says to keep both or to replace, and "replace" moves the old
-  item to the trash first. Uploads and edits are written to a partial file, fsynced
-  and renamed into place, so a crash or a dropped connection never leaves a
-  truncated file under the real name. Uploads and copies are renamed into place
-  without overwriting; a quick edit replaces its file only if the file still
+  item to the trash just before the new one is put in its place (so a failed copy
+  or upload never costs the old item). Uploads and edits are written to a partial
+  file, fsynced and renamed into place, so a crash or a dropped connection never
+  leaves a truncated file under the real name. Uploads and copies are renamed into
+  place without overwriting; a quick edit replaces its file only if the file still
   matches what the editor opened (unless the owner chooses to overwrite).
 - **Keepnet's own names** (`.keepnet-trash`, `.keepnet-partial*`) can't be created,
   renamed to or targeted, and never show up in listings or the index.

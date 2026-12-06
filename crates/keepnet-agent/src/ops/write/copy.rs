@@ -15,11 +15,24 @@
 //! as symlinks on Unix and never followed. On Windows creating a link needs
 //! privileges and following one could loop, so a tree containing a link is
 //! refused with `unsupported` and a link source is too. Sockets, FIFOs and
-//! devices inside a tree are skipped; as the source they are refused.
+//! devices inside a tree are skipped by a plain copy (the source stays, so
+//! nothing is lost); as the source they are refused. A *move* by copying
+//! (across drives) deletes the source afterwards, so it first walks the tree
+//! and refuses with `unsupported`, changing nothing, if the copy would leave
+//! anything behind (special files, Keepnet's own folders). Every copied file
+//! and folder is fsynced before the final rename and before the source goes.
+//!
+//! What a copy carries: contents, permission bits and modification times,
+//! and (on Unix) symlinks. Extended attributes, ACLs and ownership are not
+//! carried across drives (a rename within a drive keeps everything).
+//!
+//! `replace` copies the item to its partial name first and trashes the
+//! existing destination only right before the final rename, so a failed or
+//! cancelled copy never costs the user the old item.
 
 use super::fsutil;
 use super::guard::Checked;
-use super::{Work, WriteCtx, conflict};
+use super::{Work, WriteCtx, conflict, trash};
 use crate::ops::{fs as opfs, io_error};
 use crate::paths::{self, Flavor};
 use keepnet_proto::agent::write::{TransferOp, WriteResponse};
@@ -125,7 +138,8 @@ pub(crate) fn transfer_with(
     }
     // Replacing the item with itself, or with a folder that holds it, would
     // trash the source before it is read.
-    if mode == ConflictMode::Replace && fs::symlink_metadata(&dest.native).is_ok() {
+    let replacing = mode == ConflictMode::Replace && fs::symlink_metadata(&dest.native).is_ok();
+    if replacing {
         if same_place && fsutil::same_entry(&src.native, &dest.native) {
             return Err(invalid("can't replace an item with itself"));
         }
@@ -134,37 +148,36 @@ pub(crate) fn transfer_with(
         }
     }
 
-    let target = match conflict::resolve(ctx, &dest, mode, src_is_dir, work)? {
-        conflict::Target::Free { wire, native } => (wire, native),
-        conflict::Target::Conflict(existing) => return Ok(WriteResponse::Conflict { existing }),
-        conflict::Target::Skip(existing) => return Ok(WriteResponse::Skipped { existing }),
+    // `replace` leaves the existing item alone for now: it goes to the trash
+    // right before the new one is renamed into its place (see `Job`).
+    let target = if replacing {
+        (dest.wire.clone(), dest.native.clone())
+    } else {
+        match conflict::resolve(ctx, &dest, mode, src_is_dir, work)? {
+            conflict::Target::Free { wire, native } => (wire, native),
+            conflict::Target::Conflict(existing) => {
+                return Ok(WriteResponse::Conflict { existing });
+            }
+            conflict::Target::Skip(existing) => return Ok(WriteResponse::Skipped { existing }),
+        }
     };
 
+    let job = Job {
+        ctx,
+        src: &src,
+        src_meta: &src_meta,
+        name: &name,
+        dest_parent: &dest_parent,
+        dest_dir_wire: &dest_dir_wire,
+        mode,
+        is_dir: src_is_dir,
+        replacing: replacing.then_some(&dest),
+        work,
+        clone,
+    };
     let placed = match op {
-        TransferOp::Move => move_item(
-            &src,
-            &src_meta,
-            &name,
-            &dest_parent,
-            &dest_dir_wire,
-            target,
-            mode,
-            src_is_dir,
-            work,
-            clone,
-        )?,
-        TransferOp::Copy => copy_item(
-            &src,
-            &src_meta,
-            &name,
-            &dest_parent,
-            &dest_dir_wire,
-            target,
-            mode,
-            src_is_dir,
-            work,
-            clone,
-        )?,
+        TransferOp::Move => move_item(&job, target)?,
+        TransferOp::Copy => copy_item(&job, target, false)?,
     };
     match placed {
         Placed::Done { wire, native } => Ok(WriteResponse::Done {
@@ -183,59 +196,79 @@ enum Placed {
     Conflict(FileEntry),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn move_item(
-    src: &Checked,
-    src_meta: &Metadata,
-    name: &str,
-    dest_parent: &Path,
-    dest_dir_wire: &str,
-    target: (String, PathBuf),
+/// Everything one transfer needs, so the steps don't take a dozen arguments.
+#[derive(Clone, Copy)]
+struct Job<'a> {
+    ctx: &'a WriteCtx,
+    src: &'a Checked,
+    src_meta: &'a Metadata,
+    name: &'a str,
+    dest_parent: &'a Path,
+    dest_dir_wire: &'a str,
     mode: ConflictMode,
     is_dir: bool,
-    work: &Work,
+    /// With `replace`: the existing destination, trashed only when the new
+    /// item is ready to be renamed into its place.
+    replacing: Option<&'a Checked>,
+    work: &'a Work,
     clone: CloneFn,
-) -> Result<Placed, ErrorBody> {
+}
+
+impl Job<'_> {
+    /// Puts the item `replace` is replacing into the trash (a no-op for any
+    /// other mode). Not cancellable: once it starts it finishes. Fails with
+    /// `cannot_trash` when there is no trash for it; the caller then keeps
+    /// the old item and drops the new one.
+    fn trash_replaced(&self) -> Result<(), ErrorBody> {
+        let Some(dest) = self.replacing else {
+            return Ok(());
+        };
+        match trash::trash_checked(self.ctx, dest, &Work::new()) {
+            Ok(_) => Ok(()),
+            // Gone since we looked: nothing to replace.
+            Err(e) if e.code == ErrorCode::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn move_item(job: &Job, target: (String, PathBuf)) -> Result<Placed, ErrorBody> {
+    let src = job.src;
     let (wire, native) = target;
-    match fsutil::rename_noreplace(&src.native, &native) {
-        Ok(()) => {
-            sync_parent(&native);
-            sync_parent(&src.native);
-            return Ok(Placed::Done { wire, native });
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return race(
-                mode,
-                name,
-                dest_parent,
-                dest_dir_wire,
-                is_dir,
-                &native,
-                |to| {
+    // With `replace` across filesystems the rename can't work: skip straight
+    // to copying, which trashes the old item only once the new one is built.
+    let crosses = job.replacing.is_some() && different_filesystems(&src.native, job.dest_parent);
+    if !crosses {
+        job.work.check()?;
+        job.trash_replaced()?;
+        match fsutil::rename_noreplace(&src.native, &native) {
+            Ok(()) => {
+                sync_parent(&native);
+                sync_parent(&src.native);
+                return Ok(Placed::Done { wire, native });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return race(job, &native, |to| {
                     fsutil::rename_noreplace(&src.native, to).inspect(|_| sync_parent(&src.native))
-                },
-            );
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+            Err(e) => return Err(io_error(&e, &src.wire)),
         }
-        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
-        Err(e) => return Err(io_error(&e, &src.wire)),
     }
 
-    // Another filesystem: copy, then remove the source.
-    let placed = copy_item(
-        src,
-        src_meta,
-        name,
-        dest_parent,
-        dest_dir_wire,
-        (wire, native),
-        mode,
-        is_dir,
-        work,
-        clone,
-    )?;
+    // Another filesystem: copy (durably), then remove the source. A replaced
+    // destination was already trashed above unless the filesystems were
+    // known to differ.
+    let copy_job = Job {
+        replacing: job.replacing.filter(|_| crosses),
+        ..*job
+    };
+    let placed = copy_item(&copy_job, (wire, native), true)?;
     if matches!(placed, Placed::Done { .. }) {
-        // The copy is in place; finish the move even if the request was
-        // cancelled meanwhile, so the item isn't left in both places.
+        // The copy is in place and synced; finish the move even if the
+        // request was cancelled meanwhile, so the item isn't left in both
+        // places.
         fsutil::remove_tree(&src.native, &Work::new()).map_err(|e| {
             ErrorBody::new(
                 ErrorCode::Io,
@@ -247,26 +280,50 @@ fn move_item(
     Ok(placed)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn copy_item(
-    src: &Checked,
-    src_meta: &Metadata,
-    name: &str,
-    dest_parent: &Path,
-    dest_dir_wire: &str,
-    target: (String, PathBuf),
-    mode: ConflictMode,
-    is_dir: bool,
-    work: &Work,
-    clone: CloneFn,
-) -> Result<Placed, ErrorBody> {
+/// Whether the item at `item` and the folder `dest` are on different
+/// filesystems (when that can be told).
+#[cfg(unix)]
+fn different_filesystems(item: &Path, dest: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(item), fs::metadata(dest)) {
+        (Ok(a), Ok(b)) => a.dev() != b.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn different_filesystems(item: &Path, dest: &Path) -> bool {
+    let parent = item.parent().unwrap_or(item);
+    matches!((trash::dev_of(parent), trash::dev_of(dest)), (Some(x), Some(y)) if x != y)
+}
+
+/// Copies the item to a partial name and renames it into place. `durable`
+/// (a move: the source is deleted afterwards) fsyncs everything first and
+/// refuses trees the copy would leave pieces of behind.
+fn copy_item(job: &Job, target: (String, PathBuf), durable: bool) -> Result<Placed, ErrorBody> {
+    let (src, work) = (job.src, job.work);
     let (wire, native) = target;
-    let partial = dest_parent.join(fsutil::partial_name());
+    let partial = job.dest_parent.join(fsutil::partial_name());
     let result = (|| {
-        let total = tree_size(&src.native, src_meta, work)?;
-        work.set_total(total);
-        copy_entry(&src.native, &partial, src_meta, true, work, clone)?;
+        let scan = scan_tree(&src.native, job.src_meta, work)?;
+        if durable && scan.skipped {
+            return Err(unmovable(&src.wire));
+        }
+        work.set_total(scan.bytes);
+        copy_entry(
+            &src.native,
+            &partial,
+            job.src_meta,
+            true,
+            durable,
+            work,
+            job.clone,
+        )?;
         work.check()?;
+        // The old item goes to the trash only now that its replacement is
+        // complete; if that fails, the partial is dropped (by the caller)
+        // and the old item stays.
+        job.trash_replaced()?;
         match fsutil::rename_noreplace(&partial, &native) {
             Ok(()) => {
                 sync_parent(&native);
@@ -275,15 +332,9 @@ fn copy_item(
                     native: native.clone(),
                 })
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => race(
-                mode,
-                name,
-                dest_parent,
-                dest_dir_wire,
-                is_dir,
-                &native,
-                |to| fsutil::rename_noreplace(&partial, to).inspect(|_| sync_parent(to)),
-            ),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => race(job, &native, |to| {
+                fsutil::rename_noreplace(&partial, to).inspect(|_| sync_parent(to))
+            }),
             Err(e) => Err(io_error(&e, &wire)),
         }
     })();
@@ -297,41 +348,50 @@ fn copy_item(
     result
 }
 
+fn unmovable(wire: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Unsupported,
+        format!(
+            "{wire} contains special files or Keepnet's own folders, which can't be moved to another drive"
+        ),
+    )
+}
+
 /// The destination name was taken between checking and renaming. `ask` and
 /// `replace` report a conflict, `skip` skips, `keep_both` takes the next free
-/// numbered name (`attempt` tries one).
+/// numbered name (`attempt` tries one). Every numbered name goes through the
+/// guard like any other path.
 fn race(
-    mode: ConflictMode,
-    name: &str,
-    dest_parent: &Path,
-    dest_dir_wire: &str,
-    is_dir: bool,
+    job: &Job,
     taken: &Path,
     attempt: impl Fn(&Path) -> io::Result<()>,
 ) -> Result<Placed, ErrorBody> {
-    if mode != ConflictMode::KeepBoth {
+    if job.mode != ConflictMode::KeepBoth {
         return Ok(Placed::Conflict(fsutil::entry_for(
             taken,
-            &path::join(dest_dir_wire, name),
+            &path::join(job.dest_dir_wire, job.name),
         )?));
     }
     for n in 1..=MAX_NUMBERED {
-        let numbered = names::numbered_name(name, n, is_dir);
-        let native = dest_parent.join(&numbered);
-        match attempt(&native) {
+        let numbered = names::numbered_name(job.name, n, job.is_dir);
+        let checked = job
+            .ctx
+            .guard
+            .check(&path::join(job.dest_dir_wire, &numbered))?;
+        match attempt(&checked.native) {
             Ok(()) => {
                 return Ok(Placed::Done {
-                    wire: path::join(dest_dir_wire, &numbered),
-                    native,
+                    wire: checked.wire,
+                    native: checked.native,
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(io_error(&e, &path::join(dest_dir_wire, &numbered))),
+            Err(e) => return Err(io_error(&e, &checked.wire)),
         }
     }
     Err(ErrorBody::new(
         ErrorCode::Conflict,
-        format!("no free name for {name} in {dest_dir_wire}"),
+        format!("no free name for {} in {}", job.name, job.dest_dir_wire),
     ))
 }
 
@@ -339,16 +399,29 @@ fn race(
 // Copying
 // ---------------------------------------------------------------------------
 
-/// Sum of the file sizes under `root` (the file's own size for a file).
-/// Symlinks count as nothing.
-fn tree_size(root: &Path, meta: &Metadata, work: &Work) -> Result<u64, ErrorBody> {
+/// What a walk of a tree found.
+struct Scan {
+    /// Sum of the file sizes (the file's own size for a file). Symlinks
+    /// count as nothing.
+    bytes: u64,
+    /// Something a copy leaves behind: a special file (FIFO, socket,
+    /// device) or one of Keepnet's own names, anywhere in the tree.
+    skipped: bool,
+}
+
+/// Walks `root` once for its size and for anything a copy would skip.
+fn scan_tree(root: &Path, meta: &Metadata, work: &Work) -> Result<Scan, ErrorBody> {
+    let mut scan = Scan {
+        bytes: 0,
+        skipped: false,
+    };
     if meta.file_type().is_file() {
-        return Ok(meta.len());
+        scan.bytes = meta.len();
+        return Ok(scan);
     }
     if !meta.file_type().is_dir() {
-        return Ok(0);
+        return Ok(scan);
     }
-    let mut total = 0u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         work.check()?;
@@ -356,27 +429,33 @@ fn tree_size(root: &Path, meta: &Metadata, work: &Work) -> Result<u64, ErrorBody
         for ent in rd {
             let ent = ent.map_err(|e| ioe(&e, &dir))?;
             if names::is_internal_name(&ent.file_name().to_string_lossy()) {
+                scan.skipped = true;
                 continue;
             }
             let Ok(m) = ent.metadata() else { continue };
-            if m.file_type().is_dir() {
+            let ft = m.file_type();
+            if ft.is_dir() {
                 stack.push(ent.path());
-            } else if m.file_type().is_file() {
-                total += m.len();
+            } else if ft.is_file() {
+                scan.bytes += m.len();
+            } else if !ft.is_symlink() {
+                scan.skipped = true;
             }
         }
     }
-    Ok(total)
+    Ok(scan)
 }
 
 /// Copies `src` (described by `meta`, from `symlink_metadata`) to the new
 /// path `dst`. `top` marks the item the user asked for: special files are
-/// refused there and skipped inside trees.
+/// refused there and skipped inside trees. `durable` fsyncs every file and
+/// folder written (the caller is about to delete the source).
 fn copy_entry(
     src: &Path,
     dst: &Path,
     meta: &Metadata,
     top: bool,
+    durable: bool,
     work: &Work,
     clone: CloneFn,
 ) -> Result<(), ErrorBody> {
@@ -395,7 +474,18 @@ fn copy_entry(
                 continue;
             }
             let m = ent.metadata().map_err(|e| ioe(&e, &ent.path()))?;
-            copy_entry(&ent.path(), &dst.join(&fname), &m, false, work, clone)?;
+            copy_entry(
+                &ent.path(),
+                &dst.join(&fname),
+                &m,
+                false,
+                durable,
+                work,
+                clone,
+            )?;
+        }
+        if durable {
+            fsutil::sync_dir(dst).map_err(|e| ioe(&e, dst))?;
         }
         // Permissions and times last: a read-only folder must be filled
         // first, and filling a folder changes its mtime.
@@ -407,10 +497,15 @@ fn copy_entry(
     }
     if ft.is_file() {
         copy_file(src, dst, meta, work, clone)?;
-        let _ = fs::set_permissions(dst, meta.permissions());
         if let Some(ms) = opfs::mtime_ms(meta) {
             let _ = fsutil::set_mtime(dst, ms);
         }
+        // Flushed before the permissions go on: a read-only file can't be
+        // opened for flushing everywhere.
+        if durable {
+            sync_file(dst).map_err(|e| ioe(&e, dst))?;
+        }
+        let _ = fs::set_permissions(dst, meta.permissions());
         return Ok(());
     }
     if top {
@@ -437,6 +532,25 @@ fn copy_symlink(src: &Path, _dst: &Path) -> Result<(), ErrorBody> {
         ErrorCode::Unsupported,
         format!("can't copy the link {} on Windows", src.display()),
     ))
+}
+
+/// Flushes a finished file to disk.
+fn sync_file(p: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        // fsync works on a descriptor opened for reading.
+        File::open(p)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        match OpenOptions::new().write(true).open(p) {
+            Ok(f) => f.sync_all(),
+            // A read-only attribute copied along: it can't be opened for
+            // flushing, and the data was written by the copy call itself.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// One file: try the clone, then the chunked copy.
@@ -527,9 +641,10 @@ pub(crate) fn clone_file(_src: &Path, _dst: &Path) -> io::Result<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// A `path` that moves `from` to `to` by copying (for restore from the
-/// trash when the original place is on another filesystem): copy to a
-/// partial name next to `to`, rename into place, remove `from`.
+/// Moves `from` to `to` by copying (for restore from the trash when the
+/// original place is on another filesystem): copy durably to a partial name
+/// next to `to`, rename into place, remove `from`. Refuses (`unsupported`,
+/// nothing changed) a tree the copy would leave pieces of behind.
 /// `Ok(false)` means `to` is taken.
 pub(super) fn move_by_copy(from: &Path, to: &Path, work: &Work) -> Result<bool, ErrorBody> {
     let meta = fs::symlink_metadata(from).map_err(|e| ioe(&e, from))?;
@@ -538,8 +653,14 @@ pub(super) fn move_by_copy(from: &Path, to: &Path, work: &Work) -> Result<bool, 
         .ok_or_else(|| invalid("the destination has no folder"))?;
     let partial = parent.join(fsutil::partial_name());
     let result = (|| {
-        work.set_total(tree_size(from, &meta, work)?);
-        copy_entry(from, &partial, &meta, true, work, clone_file)?;
+        let scan = scan_tree(from, &meta, work)?;
+        if scan.skipped {
+            let shown = paths::native_to_wire(Flavor::CURRENT, &from.to_string_lossy())
+                .unwrap_or_else(|| from.display().to_string());
+            return Err(unmovable(&shown));
+        }
+        work.set_total(scan.bytes);
+        copy_entry(from, &partial, &meta, true, true, work, clone_file)?;
         work.check()?;
         match fsutil::rename_noreplace(&partial, to) {
             Ok(()) => Ok(true),
@@ -1299,5 +1420,267 @@ mod tests {
         ));
         assert_eq!(kept.name, "tree (1)");
         assert!(!again.exists());
+    }
+
+    fn mkfifo(p: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    fn is_root() -> bool {
+        // SAFETY: no arguments, no side effects.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// A context whose trash may sit in any of `roots`.
+    fn ctx_roots(roots: Vec<PathBuf>) -> WriteCtx {
+        WriteCtx {
+            guard: WriteGuard::new(&[]).unwrap(),
+            trash: TrashConfig {
+                roots,
+                home: None,
+                roots_only: true,
+            },
+            uploads: UploadLocks::default(),
+        }
+    }
+
+    #[test]
+    fn replace_keeps_the_old_item_when_the_copy_fails() {
+        if is_root() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let a = area();
+        let ctx = ctx_for(&a, &[]);
+        let src = a.root.join("a/tree");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("ok.txt"), b"ok").unwrap();
+        fs::write(src.join("locked.txt"), b"secret").unwrap();
+        fs::set_permissions(src.join("locked.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+        let existing = a.root.join("b/tree");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("old.txt"), b"old").unwrap();
+
+        let r = go(
+            &ctx,
+            TransferOp::Copy,
+            &src,
+            &a.root.join("b"),
+            ConflictMode::Replace,
+        );
+        fs::set_permissions(src.join("locked.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(r.is_err());
+        // The old folder is exactly where it was, nothing was trashed.
+        assert_eq!(fs::read(existing.join("old.txt")).unwrap(), b"old");
+        assert!(trash::list(&ctx, &Work::new()).unwrap().0.is_empty());
+        assert!(!a.root.join(".keepnet-trash").exists());
+        no_partials(&a.root.join("b"));
+    }
+
+    #[test]
+    fn a_move_with_replace_trashes_the_old_item_and_brings_the_new_one() {
+        let a = area();
+        let ctx = ctx_for(&a, &[]);
+        let src = a.root.join("a/doc.txt");
+        let existing = a.root.join("b/doc.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&existing, b"old").unwrap();
+        let e = done(go(
+            &ctx,
+            TransferOp::Move,
+            &src,
+            &a.root.join("b"),
+            ConflictMode::Replace,
+        ));
+        assert_eq!(e.name, "doc.txt");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"new");
+        let (items, _) = trash::list(&ctx, &Work::new()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].original_path, w(&existing));
+        // A move that can't trash keeps both items.
+        fs::write(&src, b"newer").unwrap();
+        let mut no_trash = ctx_for(&a, &[]);
+        no_trash.trash.roots.clear();
+        let err = go(
+            &no_trash,
+            TransferOp::Move,
+            &src,
+            &a.root.join("b"),
+            ConflictMode::Replace,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CannotTrash);
+        assert_eq!(fs::read(&src).unwrap(), b"newer");
+        assert_eq!(fs::read(&existing).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_move_across_filesystems_with_replace_trashes_only_after_the_copy() {
+        let a = area();
+        let Some(other) = other_fs_dir(&a.root) else {
+            eprintln!("skipped: no second filesystem to write to");
+            return;
+        };
+        let dest = fs::canonicalize(other.path()).unwrap();
+        let ctx = ctx_roots(vec![a.root.clone(), dest.clone()]);
+        let src = a.root.join("a/doc.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(dest.join("doc.txt"), b"old").unwrap();
+        let e = done(go(
+            &ctx,
+            TransferOp::Move,
+            &src,
+            &dest,
+            ConflictMode::Replace,
+        ));
+        assert_eq!(e.path, w(&dest.join("doc.txt")));
+        assert!(!src.exists());
+        assert_eq!(fs::read(dest.join("doc.txt")).unwrap(), b"new");
+        let (items, _) = trash::list(&ctx, &Work::new()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].original_path, w(&dest.join("doc.txt")));
+        no_partials(&dest);
+    }
+
+    #[test]
+    fn a_move_across_filesystems_refuses_trees_the_copy_would_leave_pieces_of() {
+        let a = area();
+        let Some(other) = other_fs_dir(&a.root) else {
+            eprintln!("skipped: no second filesystem to write to");
+            return;
+        };
+        let dest = fs::canonicalize(other.path()).unwrap();
+        let ctx = ctx_for(&a, &[]);
+
+        // A FIFO in the tree.
+        let with_fifo = a.root.join("a/with-fifo");
+        fs::create_dir(&with_fifo).unwrap();
+        fs::write(with_fifo.join("f.txt"), b"data").unwrap();
+        mkfifo(&with_fifo.join("pipe"));
+        let err = go(&ctx, TransferOp::Move, &with_fifo, &dest, ConflictMode::Ask).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unsupported);
+        assert!(
+            err.message
+                .contains("special files or Keepnet's own folders"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains(&w(&with_fifo)), "{}", err.message);
+        // The source is untouched and nothing reached the other drive.
+        assert_eq!(fs::read(with_fifo.join("f.txt")).unwrap(), b"data");
+        assert!(with_fifo.join("pipe").exists());
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+
+        // Keepnet's own folders count too.
+        let with_trash = a.root.join("a/with-trash");
+        fs::create_dir_all(with_trash.join("deep/.keepnet-trash")).unwrap();
+        let err = go(
+            &ctx,
+            TransferOp::Move,
+            &with_trash,
+            &dest,
+            ConflictMode::Ask,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unsupported);
+        assert!(with_trash.join("deep/.keepnet-trash").is_dir());
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+
+        // A plain copy still skips them and leaves the source whole.
+        let copied = done(go(
+            &ctx,
+            TransferOp::Copy,
+            &with_fifo,
+            &dest,
+            ConflictMode::Ask,
+        ));
+        assert_eq!(copied.name, "with-fifo");
+        assert_eq!(fs::read(dest.join("with-fifo/f.txt")).unwrap(), b"data");
+        assert!(!dest.join("with-fifo/pipe").exists());
+        assert!(with_fifo.join("pipe").exists());
+    }
+
+    #[test]
+    fn a_durable_move_keeps_permissions_and_times_of_read_only_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = area();
+        let Some(other) = other_fs_dir(&a.root) else {
+            eprintln!("skipped: no second filesystem to write to");
+            return;
+        };
+        let dest = fs::canonicalize(other.path()).unwrap();
+        let ctx = ctx_for(&a, &[]);
+        let src = a.root.join("a/ro-tree");
+        fs::create_dir_all(src.join("locked")).unwrap();
+        fs::write(src.join("locked/f.txt"), b"fixed").unwrap();
+        set_mtime(&src.join("locked/f.txt"), 1_200_000_000);
+        fs::set_permissions(src.join("locked/f.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+        done(go(&ctx, TransferOp::Move, &src, &dest, ConflictMode::Ask));
+        let moved = dest.join("ro-tree");
+        let f = moved.join("locked/f.txt");
+        assert_eq!(fs::read(&f).unwrap(), b"fixed");
+        assert_eq!(mtime_secs(&f), 1_200_000_000);
+        assert_eq!(
+            fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert!(!src.exists());
+    }
+
+    #[test]
+    fn numbered_names_after_a_lost_race_go_through_the_guard() {
+        let a = area();
+        let b = a.root.join("b");
+        let blocked = b.join("doc (1).txt");
+        let ctx = ctx_for(&a, &[w(&blocked)]);
+        let src = a.root.join("a/doc.txt");
+        fs::write(&src, b"x").unwrap();
+        let checked = Checked {
+            wire: w(&src),
+            native: src.clone(),
+        };
+        let meta = fs::symlink_metadata(&src).unwrap();
+        let (b_wire, work) = (w(&b), Work::new());
+        let job = Job {
+            ctx: &ctx,
+            src: &checked,
+            src_meta: &meta,
+            name: "doc.txt",
+            dest_parent: &b,
+            dest_dir_wire: &b_wire,
+            mode: ConflictMode::KeepBoth,
+            is_dir: false,
+            replacing: None,
+            work: &work,
+            clone: clone_file,
+        };
+        // "doc (1).txt" is read-only: the race gives up instead of using it.
+        let err = race(&job, &b.join("doc.txt"), |_| {
+            panic!("a guarded name was tried")
+        })
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ReadOnlyPath);
+        // Free names are tried in order, taken ones skipped.
+        let ctx = ctx_for(&a, &[]);
+        let job = Job { ctx: &ctx, ..job };
+        let tried = std::cell::RefCell::new(Vec::new());
+        let placed = race(&job, &b.join("doc.txt"), |to| {
+            tried.borrow_mut().push(to.to_path_buf());
+            if tried.borrow().len() == 1 {
+                Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        match placed {
+            Placed::Done { native, .. } => assert_eq!(native, b.join("doc (2).txt")),
+            Placed::Conflict(_) => panic!("expected a name"),
+        }
     }
 }

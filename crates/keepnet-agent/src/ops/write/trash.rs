@@ -14,7 +14,7 @@
 //! shows up in the list, and purge, empty and the automatic purge clean it.
 
 use super::copy::{ioe, move_by_copy};
-use super::guard::Checked;
+use super::guard::{self, Checked};
 use super::{Work, WriteCtx, conflict, fsutil};
 use crate::ops::io_error;
 use crate::paths::{self, Flavor};
@@ -171,7 +171,11 @@ pub fn restore(ctx: &WriteCtx, id: &str, work: &Work) -> Result<FileEntry, Error
         .native
         .parent()
         .ok_or_else(|| invalid("the original path has no folder"))?;
-    // Missing parent folders come back too.
+    // Missing parent folders come back too (their names are checked: they
+    // come from a record on disk). The restored item keeps its own name.
+    for missing in guard::missing_parents(&original) {
+        guard::validate_new_name(&missing)?;
+    }
     fs::create_dir_all(parent).map_err(|e| ioe(&e, parent))?;
 
     let is_dir = meta.kind == EntryKind::Dir;
@@ -208,9 +212,9 @@ pub fn restore(ctx: &WriteCtx, id: &str, work: &Work) -> Result<FileEntry, Error
                 "no free name to restore to",
             ));
         }
-        let name = names::numbered_name(&meta.name, n, is_dir);
-        native = parent.join(&name);
-        wire = path::join(path::parent(&original.wire).unwrap_or("/"), &name);
+        let checked = numbered_target(ctx, &original.wire, &meta.name, n, is_dir)?;
+        native = checked.native;
+        wire = checked.wire;
     }
     let _ = fsutil::sync_dir(parent);
     // The item is back; drop the entry folder even if cancelled meanwhile.
@@ -219,6 +223,22 @@ pub fn restore(ctx: &WriteCtx, id: &str, work: &Work) -> Result<FileEntry, Error
         let _ = fsutil::sync_dir(trash_dir);
     }
     fsutil::entry_for(&native, &wire)
+}
+
+/// The `n`th "keep both" name next to `original_wire`. Like any other path
+/// it goes through the guard.
+fn numbered_target(
+    ctx: &WriteCtx,
+    original_wire: &str,
+    name: &str,
+    n: u32,
+    is_dir: bool,
+) -> Result<Checked, ErrorBody> {
+    let numbered = names::numbered_name(name, n, is_dir);
+    ctx.guard.check(&path::join(
+        path::parent(original_wire).unwrap_or("/"),
+        &numbered,
+    ))
 }
 
 /// Deletes one trashed item permanently.
@@ -245,18 +265,38 @@ pub fn empty(ctx: &WriteCtx, work: &Work) -> Result<u64, ErrorBody> {
     purge_where(ctx, work, |_| true)
 }
 
+/// An entry folder without its item is debris from a crash, or an item being
+/// trashed right now (the folder is made first). Debris younger than this is
+/// left alone, so an empty can't delete an item that is just being moved in.
+const GARBAGE_GRACE_MS: i64 = 60_000;
+
+/// Deletes the entries `pick` chooses, in every trash folder that isn't
+/// read-only by the agent's config. Returns how many items went. When some
+/// entries couldn't be deleted, the failures are logged and the count of
+/// those that were is returned; when none could be, the first failure is the
+/// error (so a purge never reports success for nothing).
 fn purge_where(
     ctx: &WriteCtx,
     work: &Work,
     pick: impl Fn(&Scanned) -> bool,
 ) -> Result<u64, ErrorBody> {
+    let now = now_ms();
     let mut count = 0u64;
+    let mut failures = 0u64;
     let mut first_err = None;
     for dir in trash_dirs(ctx) {
+        // A trash folder inside a read-only path stays as it is.
+        if ctx.guard.is_read_only_native(&dir) {
+            continue;
+        }
         let Ok(entries) = scan(&dir) else { continue };
         for e in entries {
             work.check()?;
             if !pick(&e) {
+                continue;
+            }
+            if !e.is_item() && now.saturating_sub(e.deleted_at_ms().unwrap_or(0)) < GARBAGE_GRACE_MS
+            {
                 continue;
             }
             match fsutil::remove_tree(&e.dir, work) {
@@ -267,6 +307,8 @@ fn purge_where(
                 }
                 Err(err) => {
                     work.check()?;
+                    failures += 1;
+                    tracing::warn!("couldn't purge {}: {err}", e.dir.display());
                     first_err.get_or_insert_with(|| ioe(&err, &e.dir));
                 }
             }
@@ -275,7 +317,11 @@ fn purge_where(
     }
     match first_err {
         Some(err) if count == 0 => Err(err),
-        _ => Ok(count),
+        Some(_) => {
+            tracing::warn!("purged {count} items; {failures} entries couldn't be deleted");
+            Ok(count)
+        }
+        None => Ok(count),
     }
 }
 
@@ -1135,5 +1181,129 @@ mod tests {
         trash(&ctx, &w(&link), &work()).unwrap();
         assert!(fs::symlink_metadata(&link).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"t");
+    }
+
+    /// A context whose only trash root is `root` and which treats `ro` as
+    /// read-only.
+    fn ctx_with(root: &Path, ro: &[&Path]) -> WriteCtx {
+        let ro: Vec<String> = ro.iter().map(|p| w(p)).collect();
+        WriteCtx {
+            guard: WriteGuard::new(&ro).unwrap(),
+            trash: TrashConfig {
+                roots: vec![root.to_path_buf()],
+                home: None,
+                roots_only: true,
+            },
+            uploads: UploadLocks::default(),
+        }
+    }
+
+    #[test]
+    fn empty_and_purge_expired_leave_trash_folders_inside_read_only_paths_alone() {
+        let a = area();
+        let ro = a.root.join("ro");
+        fs::create_dir(&ro).unwrap();
+        // The item goes to the trash while nothing is read-only...
+        let open = ctx_with(&ro, &[]);
+        let f = ro.join("keep.txt");
+        fs::write(&f, b"x").unwrap();
+        let item = trash(&open, &w(&f), &work()).unwrap();
+        assert!(ro.join(".keepnet-trash").is_dir());
+        // ...and then the folder becomes read-only.
+        let locked = ctx_with(&ro, &[&ro]);
+        assert_eq!(empty(&locked, &work()).unwrap(), 0);
+        assert_eq!(purge_expired(&locked, i64::MAX, &work()).unwrap(), 0);
+        assert!(Path::new(&format!("{}/keep.txt", item.id)).exists());
+        // Without the config it would have gone.
+        assert_eq!(empty(&open, &work()).unwrap(), 1);
+    }
+
+    #[test]
+    fn young_garbage_survives_an_empty_but_old_garbage_goes() {
+        let a = area();
+        let ctx = ctx_for(&a, &[]);
+        let f = a.data.join("f");
+        fs::write(&f, b"x").unwrap();
+        trash(&ctx, &w(&f), &work()).unwrap();
+        let dir = a.root.join(".keepnet-trash");
+        // An entry folder an in-flight trash just made: no item yet.
+        let young = dir.join(format!("{}-0badf00d", now_ms()));
+        fs::create_dir(&young).unwrap();
+        let old = dir.join(format!("{}-0ddba11a", now_ms() - 2 * GARBAGE_GRACE_MS));
+        fs::create_dir(&old).unwrap();
+
+        assert_eq!(purge_expired(&ctx, i64::MAX, &work()).unwrap(), 1);
+        assert!(young.exists(), "young garbage must be left alone");
+        assert!(!old.exists());
+        assert_eq!(empty(&ctx, &work()).unwrap(), 0);
+        assert!(young.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_reports_what_it_couldnt_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        // Permissions don't stop root.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let a = area();
+        let ctx = ctx_for(&a, &[]);
+        let mut items = Vec::new();
+        for n in 0..2 {
+            let f = a.data.join(format!("f{n}"));
+            fs::write(&f, b"x").unwrap();
+            items.push(trash(&ctx, &w(&f), &work()).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        let stuck = PathBuf::from(&items[0].id);
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
+        // One goes, one stays: the count is what was deleted.
+        assert_eq!(empty(&ctx, &work()).unwrap(), 1);
+        assert!(stuck.exists());
+        // Nothing could be deleted: that is an error, not "0 purged".
+        let err = empty(&ctx, &work()).unwrap_err();
+        assert!(
+            matches!(err.code, ErrorCode::PermissionDenied | ErrorCode::Io),
+            "{err:?}"
+        );
+        assert!(stuck.exists());
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(empty(&ctx, &work()).unwrap(), 1);
+    }
+
+    #[test]
+    fn numbered_restore_names_go_through_the_guard() {
+        let a = area();
+        let taken = a.data.join("a (1).txt");
+        let ctx = ctx_for(&a, &[w(&taken)]);
+        let original = w(&a.data.join("a.txt"));
+        let e = numbered_target(&ctx, &original, "a.txt", 1, false).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ReadOnlyPath);
+        let ok = numbered_target(&ctx, &original, "a.txt", 2, false).unwrap();
+        assert_eq!(ok.native, a.data.join("a (2).txt"));
+    }
+
+    #[test]
+    fn restore_checks_the_names_of_the_folders_it_creates() {
+        let a = area();
+        let ctx = ctx_for(&a, &[]);
+        let f = a.data.join("x.txt");
+        fs::write(&f, b"x").unwrap();
+        let item = trash(&ctx, &w(&f), &work()).unwrap();
+        let meta_path = PathBuf::from(&item.id).join(TRASH_META_FILE);
+        let mut meta: TrashMeta = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        meta.original_path = w(&a.data.join("bad\u{1}dir/x.txt"));
+        fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        let err = restore(&ctx, &item.id, &work()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert_eq!(fs::read_dir(&a.data).unwrap().count(), 0);
+        // The item is still in the trash.
+        assert_eq!(list(&ctx, &work()).unwrap().0.len(), 1);
+        // A normal missing folder comes back.
+        meta.original_path = w(&a.data.join("new/deeper/x.txt"));
+        fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        restore(&ctx, &item.id, &work()).unwrap();
+        assert_eq!(fs::read(a.data.join("new/deeper/x.txt")).unwrap(), b"x");
     }
 }

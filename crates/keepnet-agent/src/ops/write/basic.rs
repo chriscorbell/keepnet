@@ -1,6 +1,7 @@
 //! mkdir, rename and permanent delete (owner: A1).
 
 use super::fsutil::{entry_for, remove_tree, rename_noreplace, same_entry};
+use super::guard;
 use super::{Work, WriteCtx};
 use crate::ops::io_error;
 use keepnet_proto::agent::write::WriteResponse;
@@ -15,6 +16,7 @@ fn conflict(wire: &str) -> ErrorBody {
 pub fn mkdir(ctx: &WriteCtx, wire: &str, work: &Work) -> Result<WriteResponse, ErrorBody> {
     work.check()?;
     let target = ctx.guard.check(wire)?;
+    guard::validate_new_name(&target.wire)?;
     match std::fs::create_dir(&target.native) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(conflict(&target.wire)),
@@ -166,6 +168,17 @@ mod tests {
         assert!(std::fs::read_dir(&ro).unwrap().next().is_none());
         let e = mkdir(&c, &w(&root.join(".keepnet-trash")), &Work::new()).unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn mkdir_validates_the_new_name() {
+        let (_d, root) = base();
+        let c = ctx(&[]);
+        for bad in ["bad\u{1}name".to_string(), "x".repeat(300)] {
+            let e = mkdir(&c, &w(&root.join(&bad)), &Work::new()).unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidRequest, "{bad:?}");
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[test]

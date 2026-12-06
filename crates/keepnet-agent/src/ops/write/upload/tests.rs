@@ -1175,3 +1175,113 @@ async fn entries_of_uploads_describe_files() {
     assert_eq!(e.kind, EntryKind::File);
     assert_eq!(e.path, env.wire("sub/x.txt"));
 }
+
+#[tokio::test]
+async fn names_the_agent_creates_are_validated() {
+    let env = Env::new().await;
+    std::fs::create_dir(env.root.join("have")).unwrap();
+    // The final name.
+    for bad in [
+        "have/bad\u{1}name.txt".to_string(),
+        format!("have/{}", "x".repeat(300)),
+    ] {
+        let err = env.open(&bad, 1, ConflictMode::Ask).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{bad}");
+    }
+    // A folder the upload would create.
+    let err = env
+        .open("have/bad\u{2}dir/f.txt", 1, ConflictMode::Ask)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(std::fs::read_dir(env.root.join("have")).unwrap().count(), 0);
+    // An existing odd name isn't judged: it is replaced like any other.
+    let odd = env.root.join("have/odd\u{3}name.txt");
+    std::fs::write(&odd, b"x").unwrap();
+    assert_eq!(
+        env.open("have/odd\u{3}name.txt", 1, ConflictMode::Ask)
+            .await
+            .unwrap(),
+        {
+            let existing = fsutil::entry_for(&odd, &env.wire("have/odd\u{3}name.txt")).unwrap();
+            WriteResponse::Conflict { existing }
+        }
+    );
+    // Finishing checks the name again.
+    let err = finish(
+        &env.ctx,
+        UP,
+        &env.wire("have/bad\u{1}name.txt"),
+        0,
+        None,
+        ConflictMode::Ask,
+        &Work::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    // A quick edit that would create a file.
+    env.hub.offer("n", Offer::Bytes(b"abc".to_vec()));
+    let err = write_file(
+        &env.ctx,
+        &env.puller(),
+        &env.wire("have/bad\u{1}file"),
+        "n",
+        3,
+        None,
+        &Work::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(env.partials_in(&env.root.join("have")).is_empty());
+    assert!(!env.root.join("have/bad\u{1}file").exists());
+}
+
+#[tokio::test]
+async fn a_quick_edit_of_a_file_with_other_hard_links_is_refused() {
+    let env = Env::new().await;
+    let f = env.root.join("notes.txt");
+    std::fs::write(&f, b"shared").unwrap();
+    std::fs::hard_link(&f, env.root.join("alias.txt")).unwrap();
+    env.hub.offer("h", Offer::Bytes(b"changed".to_vec()));
+    let err = write_file(
+        &env.ctx,
+        &env.puller(),
+        &env.wire("notes.txt"),
+        "h",
+        7,
+        None,
+        &Work::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unsupported);
+    assert!(
+        err.message.contains("notes.txt has other hard links"),
+        "{}",
+        err.message
+    );
+    assert_eq!(std::fs::read(&f).unwrap(), b"shared");
+    assert_eq!(
+        std::fs::read(env.root.join("alias.txt")).unwrap(),
+        b"shared"
+    );
+    assert!(env.partials_in(&env.root).is_empty());
+    // Once the other name is gone the edit goes through.
+    std::fs::remove_file(env.root.join("alias.txt")).unwrap();
+    env.hub.offer("h2", Offer::Bytes(b"changed".to_vec()));
+    done(
+        write_file(
+            &env.ctx,
+            &env.puller(),
+            &env.wire("notes.txt"),
+            "h2",
+            7,
+            None,
+            &Work::new(),
+        )
+        .await,
+    );
+    assert_eq!(std::fs::read(&f).unwrap(), b"changed");
+}

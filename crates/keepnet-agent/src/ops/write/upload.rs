@@ -11,7 +11,7 @@
 
 use super::conflict::{self, Target};
 use super::fsutil::{self, entry_for, rename_noreplace, set_mtime, sync_dir};
-use super::guard::Checked;
+use super::guard::{self, Checked};
 use super::{Work, WriteCtx, blocking};
 use crate::endpoint::HubEndpoints;
 use crate::ops::{fs as opfs, io_error};
@@ -190,6 +190,12 @@ pub async fn open(
     let (ctx, upload_id, wire) = (ctx.clone(), upload_id.to_string(), wire.to_string());
     blocking(move || {
         let target = ctx.guard.check(&wire)?;
+        // A name that already exists isn't ours to judge, except that
+        // `keep_both` builds new names from it.
+        let exists = std::fs::symlink_metadata(&target.native).is_ok();
+        if !exists || mode == ConflictMode::KeepBoth {
+            guard::validate_new_name(&target.wire)?;
+        }
         match std::fs::symlink_metadata(&target.native) {
             Ok(_) => match mode {
                 ConflictMode::Ask => {
@@ -222,28 +228,17 @@ pub async fn open(
     .await
 }
 
-/// Creates the folders above `target` that don't exist yet. Returns the
-/// topmost one, as a wire path.
+/// Creates the folders above `target` that don't exist yet (after checking
+/// their names). Returns the topmost one, as a wire path.
 fn create_parents(target: &Checked) -> Result<Option<String>, ErrorBody> {
-    let mut topmost = None;
-    // `target.native` ends with the same missing names as `target.wire`, so
-    // walking both up together pairs them.
-    let mut native = target.native.parent();
-    let mut wire = path::parent(&target.wire);
-    while let (Some(n), Some(w)) = (native, wire) {
-        match std::fs::symlink_metadata(n) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                topmost = Some(w.to_string());
-                native = n.parent();
-                wire = path::parent(w);
-            }
-            _ => break,
-        }
+    let missing = guard::missing_parents(target);
+    for wire in &missing {
+        guard::validate_new_name(wire)?;
     }
     if let Some(parent) = target.native.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_error(&e, &target.wire))?;
     }
-    Ok(topmost)
+    Ok(missing.last().cloned())
 }
 
 /// `UploadStatus`.
@@ -432,6 +427,9 @@ pub async fn finish(
     );
     blocking(move || {
         let target = ctx.guard.check(&wire)?;
+        if mode == ConflictMode::KeepBoth || std::fs::symlink_metadata(&target.native).is_err() {
+            guard::validate_new_name(&target.wire)?;
+        }
         let partial = partial_path(&target, &upload_id);
         let meta = std::fs::symlink_metadata(&partial).map_err(|e| io_error(&e, &target.wire))?;
         if !meta.is_file() {
@@ -536,6 +534,10 @@ pub async fn write_file(
     let (shown, edit) = blocking(move || {
         let shown = ctx.guard.check(&w)?;
         let edit = edit_target(&ctx.guard, &shown)?;
+        // Saving a file that doesn't exist yet creates it.
+        if std::fs::symlink_metadata(&edit.native).is_err() {
+            guard::validate_new_name(&edit.wire)?;
+        }
         Ok((shown, edit))
     })
     .await?;
@@ -597,6 +599,17 @@ pub async fn write_file(
             if !old.is_file() {
                 return Err(invalid(format!("{} isn't a regular file", shown.wire)));
             }
+            // The swap replaces the file's inode, which would quietly split
+            // it from its other names.
+            if has_other_links(old) {
+                return Err(ErrorBody::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "{} has other hard links; saving would separate them",
+                        path::file_name(&shown.wire)
+                    ),
+                ));
+            }
             // The edited file keeps its permissions.
             let _ = std::fs::set_permissions(&partial_native, old.permissions());
         }
@@ -608,6 +621,20 @@ pub async fn write_file(
     // The rename moved the partial away; on failure it must go.
     partial.armed = replaced.is_err();
     Ok(WriteResponse::Done { entry: replaced? })
+}
+
+/// Whether the file has more than one name (hard links; Unix only).
+fn has_other_links(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 /// Where a quick edit really writes. A symlink to a file is edited through

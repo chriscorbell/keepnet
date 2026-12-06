@@ -5,11 +5,24 @@
 //!
 //! * malformed paths (relative, `.`/`..`, NUL), the root, drive roots and
 //!   network share roots, and any segment with a name Keepnet reserves;
-//! * paths covered by a read-only path, judged twice: as written, and with
+//! * paths covered by a read-only path, judged three ways: as written, with
 //!   the symlinks in the parent folders resolved (so a link into a read-only
-//!   folder doesn't open it up), using the OS's case rules;
+//!   folder doesn't open it up), and by file identity (see below);
 //! * paths that contain a read-only path (deleting `/srv` would delete
 //!   `/srv/data/backup`).
+//!
+//! Spelling alone can't tell two names of one folder apart: a
+//! case-insensitive mount on Linux (vfat, exfat, ntfs3, CIFS, ext4 casefold),
+//! a bind mount, macOS's Unicode normalization, a hard link. So on Unix each
+//! check also compares file identity (device and inode): the target, and every
+//! existing folder above it, must not be a read-only path, and the target must
+//! not be a folder that holds one. Read-only paths are resolved afresh on each
+//! check (nothing is cached), and one that doesn't exist yet is resolved
+//! through the longest part of it that does, so a symlinked parent can't hide
+//! it. On Windows there is no stable identity API in `std`: matching stays
+//! case-insensitive by spelling, and the final name, when it exists and isn't
+//! a link, is resolved by the system as well (which expands 8.3 short names).
+//! A hard link to a read-only *file* counts as read-only too.
 //!
 //! The final component is never followed: a symlink can be renamed, replaced
 //! or deleted as itself, and that never touches what it points to.
@@ -19,6 +32,31 @@ use crate::paths::{self, Flavor, Target};
 use crate::readonly::{self, ReadOnlyPaths};
 use keepnet_proto::{ErrorBody, ErrorCode, names, path};
 use std::path::{Path, PathBuf};
+
+/// The identity of a file system entry: device and inode.
+pub(crate) type FileId = (u64, u64);
+
+/// Looks an entry up: `(path, follow a final symlink)`. `None` when it
+/// doesn't exist or this platform has no identities.
+pub(crate) type IdFn = fn(&Path, bool) -> Option<FileId>;
+
+#[cfg(unix)]
+fn file_id(p: &Path, follow: bool) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = if follow {
+        std::fs::metadata(p)
+    } else {
+        std::fs::symlink_metadata(p)
+    }
+    .ok()?;
+    // Some network and FUSE filesystems report inode 0 for everything.
+    (meta.ino() != 0).then_some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_p: &Path, _follow: bool) -> Option<FileId> {
+    None
+}
 
 /// A path that passed every write check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +73,8 @@ pub struct WriteGuard {
     /// The configured read-only paths as wire paths.
     configured: Vec<String>,
     case_insensitive: bool,
+    /// How identities are looked up (tests swap in a simulated filesystem).
+    id_of: IdFn,
 }
 
 impl WriteGuard {
@@ -54,7 +94,15 @@ impl WriteGuard {
         Ok(Self {
             configured,
             case_insensitive,
+            id_of: file_id,
         })
+    }
+
+    /// Replaces the identity lookup (tests).
+    #[cfg(test)]
+    fn with_id_fn(mut self, id_of: IdFn) -> Self {
+        self.id_of = id_of;
+        self
     }
 
     /// A path Keepnet will create, change or remove (including the source of
@@ -82,19 +130,23 @@ impl WriteGuard {
             p.to_str()
                 .and_then(|s| paths::native_to_wire(Flavor::CURRENT, s))
         };
-        let (Some(lexical), Some(resolved)) = (wire_of(native), wire_of(&resolved)) else {
+        let (Some(lexical), Some(resolved_wire)) = (wire_of(native), wire_of(&resolved)) else {
             return true;
         };
         let m = self.matcher();
-        m.is_read_only(&lexical) || m.is_read_only(&resolved)
+        m.is_read_only(&lexical)
+            || m.is_read_only(&resolved_wire)
+            || self.identities().read_only(&resolved, &self.id_of)
     }
 
     /// The configured paths plus where each one really points now (a
-    /// read-only path configured through a symlink also covers its target).
+    /// read-only path configured through a symlink also covers its target,
+    /// and one that doesn't exist yet is resolved through its existing
+    /// ancestors).
     fn matcher(&self) -> ReadOnlyPaths {
         let mut all = self.configured.clone();
         for p in &self.configured {
-            if let Some(real) = canonical_wire(p)
+            if let Some(real) = resolved_wire(p)
                 && !all.contains(&real)
             {
                 all.push(real);
@@ -104,9 +156,24 @@ impl WriteGuard {
         ReadOnlyPaths::with_case(&all, self.case_insensitive).unwrap_or_default()
     }
 
+    /// The identities of the read-only paths and of the folders above them,
+    /// looked up now.
+    fn identities(&self) -> Identities {
+        let natives: Vec<PathBuf> = self
+            .configured
+            .iter()
+            .filter_map(|w| match paths::resolve_current(w).ok()? {
+                Target::Path { native, .. } => Some(resolve_full(&native)),
+                Target::VirtualRoot => None,
+            })
+            .collect();
+        Identities::collect(&natives, &self.id_of)
+    }
+
     fn check_with(&self, wire: &str, allow_internal: bool) -> Result<Checked, ErrorBody> {
         let wire = validate_wire(Flavor::CURRENT, wire, allow_internal)?;
         let matcher = self.matcher();
+        let identities = self.identities();
         if matcher.is_read_only(&wire) {
             return Err(read_only(&wire, None));
         }
@@ -128,6 +195,25 @@ impl WriteGuard {
         if matcher.contains_read_only(&resolved_wire) {
             return Err(contains_read_only(&wire));
         }
+        // By identity: another spelling or another path to the same place.
+        if identities.read_only(&resolved, &self.id_of) {
+            return Err(same_place(&wire));
+        }
+        if identities.contains(&resolved, &self.id_of) {
+            return Err(contains_read_only(&wire));
+        }
+        // Windows: the final name, resolved by the system (8.3 short names,
+        // the stored case). A link is changed as itself, so it isn't followed.
+        if cfg!(windows)
+            && let Some(real_wire) = final_name_resolved(&resolved)
+        {
+            if matcher.is_read_only(&real_wire) {
+                return Err(read_only(&wire, Some(&real_wire)));
+            }
+            if matcher.contains_read_only(&real_wire) {
+                return Err(contains_read_only(&wire));
+            }
+        }
         Ok(Checked {
             wire,
             native: resolved,
@@ -139,12 +225,48 @@ fn invalid(message: impl Into<String>) -> ErrorBody {
     ErrorBody::new(ErrorCode::InvalidRequest, message)
 }
 
+/// Checks the final name of a path the agent is about to *create* (a new
+/// folder, an upload, a quick edit of a missing file, a folder made for a
+/// restore) against the names the node's OS allows. The hub validates names
+/// too, but it isn't trusted. Never call it for the name of an item that
+/// already exists: people have odd names on disk.
+pub(super) fn validate_new_name(wire: &str) -> Result<(), ErrorBody> {
+    names::validate_name(path::file_name(wire), cfg!(windows)).map_err(invalid)
+}
+
+/// The folders above `target` that don't exist yet, as wire paths, nearest
+/// first (the last one is the topmost). `target.native` ends with the same
+/// names as `target.wire`, so walking both up together pairs them.
+pub(super) fn missing_parents(target: &Checked) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut native = target.native.parent();
+    let mut wire = path::parent(&target.wire);
+    while let (Some(n), Some(w)) = (native, wire) {
+        match std::fs::symlink_metadata(n) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                out.push(w.to_string());
+                native = n.parent();
+                wire = path::parent(w);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
 fn read_only(wire: &str, resolved: Option<&str>) -> ErrorBody {
     let message = match resolved {
         Some(r) if r != wire => format!("{wire} is read-only (it leads to {r})"),
         _ => format!("{wire} is read-only"),
     };
     ErrorBody::new(ErrorCode::ReadOnlyPath, message)
+}
+
+fn same_place(wire: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::ReadOnlyPath,
+        format!("{wire} is read-only (it is the same place as a read-only path)"),
+    )
 }
 
 fn contains_read_only(wire: &str) -> ErrorBody {
@@ -225,12 +347,107 @@ fn resolve_parent(native: &Path, what: &str) -> Result<PathBuf, ErrorBody> {
 }
 
 /// Where the wire path really is now (symlinks followed), as a wire path.
-fn canonical_wire(wire: &str) -> Option<String> {
+/// A path that doesn't exist is resolved through its longest existing
+/// ancestor.
+fn resolved_wire(wire: &str) -> Option<String> {
     let Target::Path { native, .. } = paths::resolve_current(wire).ok()? else {
         return None;
     };
+    let real = resolve_full(&native);
+    paths::native_to_wire(Flavor::CURRENT, real.to_str()?)
+}
+
+/// `native` with every symlink resolved as far as it exists: the longest
+/// existing ancestor (the path itself when it exists) is canonicalized and
+/// the names below it are appended unchanged. A dangling link or a loop on
+/// the way leaves the path as it is.
+fn resolve_full(native: &Path) -> PathBuf {
+    let mut below = Vec::new();
+    let mut current = native.to_path_buf();
+    loop {
+        match std::fs::canonicalize(&current) {
+            Ok(mut real) => {
+                for n in below.iter().rev() {
+                    real.push(n);
+                }
+                return real;
+            }
+            Err(_) => {
+                if std::fs::symlink_metadata(&current).is_ok() {
+                    return native.to_path_buf();
+                }
+                match (current.file_name(), current.parent()) {
+                    (Some(n), Some(p)) => {
+                        below.push(n.to_os_string());
+                        current = p.to_path_buf();
+                    }
+                    _ => return native.to_path_buf(),
+                }
+            }
+        }
+    }
+}
+
+/// `native` (whose parents are already resolved) with its final name
+/// resolved too, as a wire path; `None` when it doesn't exist, is a link, or
+/// can't be resolved.
+fn final_name_resolved(native: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(native).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
     let real = std::fs::canonicalize(native).ok()?;
     paths::native_to_wire(Flavor::CURRENT, real.to_str()?)
+}
+
+/// The file identities of the read-only paths (`own`) and of every existing
+/// folder above them (`above`), looked up once per check.
+#[derive(Default)]
+struct Identities {
+    own: Vec<FileId>,
+    above: Vec<FileId>,
+}
+
+impl Identities {
+    /// `read_only` are the configured paths, symlinks resolved as far as
+    /// they exist. Ancestors that don't exist have no identity and are
+    /// skipped.
+    fn collect(read_only: &[PathBuf], id_of: &IdFn) -> Self {
+        let mut out = Identities::default();
+        for p in read_only {
+            if let Some(id) = id_of(p, true) {
+                out.own.push(id);
+            }
+            for a in p.ancestors().skip(1) {
+                if a.as_os_str().is_empty() {
+                    continue;
+                }
+                if let Some(id) = id_of(a, true) {
+                    out.above.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// `native` (its parents resolved) is a read-only path, or lies below
+    /// one: the entry itself (a final link isn't followed) or any folder
+    /// above it has a read-only path's identity.
+    fn read_only(&self, native: &Path, id_of: &IdFn) -> bool {
+        if self.own.is_empty() {
+            return false;
+        }
+        native.ancestors().enumerate().any(|(depth, a)| {
+            !a.as_os_str().is_empty()
+                && id_of(a, depth > 0).is_some_and(|id| self.own.contains(&id))
+        })
+    }
+
+    /// `native` is a folder that holds a read-only path: changing it as a
+    /// whole would change that path.
+    fn contains(&self, native: &Path, id_of: &IdFn) -> bool {
+        !self.above.is_empty() && id_of(native, false).is_some_and(|id| self.above.contains(&id))
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -465,6 +682,157 @@ mod tests {
         assert!(!g.is_read_only_native(&root.join(".keepnet-trash")));
         // A folder that holds a read-only one is not itself read-only.
         assert!(!g.is_read_only_native(&root));
+    }
+
+    /// A filesystem that ignores case, simulated on the real one: each name
+    /// is looked up exactly first, then without regard to case.
+    fn ci_id(p: &Path, follow: bool) -> Option<FileId> {
+        let mut cur = PathBuf::from("/");
+        for c in p.components() {
+            let std::path::Component::Normal(n) = c else {
+                continue;
+            };
+            let direct = cur.join(n);
+            cur = if std::fs::symlink_metadata(&direct).is_ok() {
+                direct
+            } else {
+                let want = n.to_string_lossy().to_lowercase();
+                std::fs::read_dir(&cur)
+                    .ok()?
+                    .filter_map(Result::ok)
+                    .find(|e| e.file_name().to_string_lossy().to_lowercase() == want)?
+                    .path()
+            };
+        }
+        file_id(&cur, follow)
+    }
+
+    #[test]
+    fn another_spelling_of_a_read_only_folder_is_refused_by_identity() {
+        let (_d, root) = base();
+        let ro = root.join("Backup");
+        std::fs::create_dir_all(ro.join("sub")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        let g = guard(&[&ro]).with_id_fn(ci_id);
+        // Strings differ in case, the filesystem says they're one folder.
+        for p in [
+            "backup",
+            "BACKUP/x",
+            "backup/sub/deep/x.txt",
+            "backup/new/deeper/x",
+        ] {
+            let e = g.check(&wire(&root.join(p))).unwrap_err();
+            assert_eq!(e.code, ErrorCode::ReadOnlyPath, "{p}");
+        }
+        assert!(g.check(&wire(&root.join("other/x"))).is_ok());
+        assert!(g.check(&wire(&root.join("backup2/x"))).is_ok());
+        // Without the identity check the spelling gets through (that's the
+        // hole this closes).
+        let plain = guard(&[&ro]).with_id_fn(|_, _| None);
+        assert!(plain.check(&wire(&root.join("backup"))).is_ok());
+    }
+
+    #[test]
+    fn another_spelling_of_a_folder_that_holds_a_read_only_one_is_refused() {
+        let (_d, root) = base();
+        let ro = root.join("Data/ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        let g = guard(&[&ro]).with_id_fn(ci_id);
+        for p in ["data", "DATA"] {
+            let e = g.check(&wire(&root.join(p))).unwrap_err();
+            assert_eq!(e.code, ErrorCode::ReadOnlyPath, "{p}");
+            assert!(
+                e.message.contains("contains a read-only path"),
+                "{}",
+                e.message
+            );
+        }
+        assert!(g.check(&wire(&root.join("data/other"))).is_ok());
+    }
+
+    #[test]
+    fn a_hard_link_to_a_read_only_file_is_refused() {
+        let (_d, root) = base();
+        let ro = root.join("ro.txt");
+        std::fs::write(&ro, b"x").unwrap();
+        std::fs::hard_link(&ro, root.join("alias.txt")).unwrap();
+        std::fs::write(root.join("free.txt"), b"y").unwrap();
+        let g = guard(&[&ro]);
+        assert_eq!(
+            code(g.check(&wire(&root.join("alias.txt")))),
+            ErrorCode::ReadOnlyPath
+        );
+        assert!(g.check(&wire(&root.join("free.txt"))).is_ok());
+        assert!(g.is_read_only_native(&root.join("alias.txt")));
+    }
+
+    #[test]
+    fn a_read_only_path_that_doesnt_exist_yet_is_found_through_a_symlinked_parent() {
+        let (_d, root) = base();
+        std::fs::create_dir(root.join("real")).unwrap();
+        symlink(root.join("real"), root.join("link")).unwrap();
+        // Configured through the link, not created yet.
+        let g = guard(&[&root.join("link/later/ro")]);
+        for p in ["real/later/ro", "real/later/ro/x/y", "link/later/ro/x"] {
+            let e = g.check(&wire(&root.join(p))).unwrap_err();
+            assert_eq!(e.code, ErrorCode::ReadOnlyPath, "{p}");
+        }
+        // The folder that will hold it is protected from removal too.
+        assert_eq!(
+            code(g.check(&wire(&root.join("real/later")))),
+            ErrorCode::ReadOnlyPath
+        );
+        assert!(g.check(&wire(&root.join("real/other"))).is_ok());
+    }
+
+    /// Identities by spelling only, as a case-insensitive filesystem with a
+    /// bind mount would answer.
+    fn fake_id(p: &Path, _follow: bool) -> Option<FileId> {
+        match p.to_str()?.to_lowercase().as_str() {
+            "/" => Some((1, 2)),
+            "/mnt" => Some((1, 9)),
+            "/mnt/share" => Some((1, 10)),
+            "/mnt/share/backup" | "/bind" => Some((1, 11)),
+            "/mnt/share/backup/x" => Some((1, 12)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn identities_match_spellings_and_aliases() {
+        let ids = Identities::collect(&[PathBuf::from("/mnt/share/Backup")], &(fake_id as IdFn));
+        assert_eq!(ids.own, [(1, 11)]);
+        assert_eq!(ids.above, [(1, 10), (1, 9), (1, 2)]);
+        let f: IdFn = fake_id;
+        // Below, by another spelling and through an alias.
+        assert!(ids.read_only(Path::new("/mnt/share/BACKUP/new"), &f));
+        assert!(ids.read_only(Path::new("/bind/x/y"), &f));
+        assert!(ids.read_only(Path::new("/bind"), &f));
+        assert!(!ids.read_only(Path::new("/mnt/share/other"), &f));
+        assert!(!ids.read_only(Path::new("/mnt/share"), &f));
+        // Holding folders.
+        assert!(ids.contains(Path::new("/MNT/share"), &f));
+        assert!(ids.contains(Path::new("/mnt"), &f));
+        assert!(!ids.contains(Path::new("/mnt/share/backup"), &f));
+        assert!(!ids.contains(Path::new("/mnt/share/backup/x"), &f));
+        assert!(!ids.contains(Path::new("/bind"), &f));
+        // Nothing configured, nothing matches.
+        let none = Identities::collect(&[], &f);
+        assert!(!none.read_only(Path::new("/bind"), &f));
+        assert!(!none.contains(Path::new("/mnt"), &f));
+    }
+
+    #[test]
+    fn the_final_name_is_resolved_unless_it_is_a_link() {
+        let (_d, root) = base();
+        std::fs::write(root.join("f"), b"x").unwrap();
+        symlink(root.join("f"), root.join("l")).unwrap();
+        assert_eq!(
+            final_name_resolved(&root.join("f")).unwrap(),
+            wire(&root.join("f"))
+        );
+        assert!(final_name_resolved(&root.join("l")).is_none());
+        assert!(final_name_resolved(&root.join("missing")).is_none());
     }
 
     #[test]
