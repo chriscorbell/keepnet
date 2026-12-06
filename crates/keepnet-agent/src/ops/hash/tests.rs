@@ -364,14 +364,18 @@ async fn hashing_refuses_what_is_not_a_file() {
     for (what, p, code) in [
         ("folder", rig.root.clone(), ErrorCode::IsADirectory),
         ("missing", rig.root.join("nope"), ErrorCode::NotFound),
-        (
-            "device",
-            PathBuf::from("/dev/null"),
-            ErrorCode::InvalidRequest,
-        ),
     ] {
         let frames = call(&rig, file_request(&p, None, None)).await;
         assert_eq!(final_hash(&frames).unwrap_err().code, code, "{what}");
+    }
+    // A device isn't a file (Windows has no paths like this one).
+    #[cfg(unix)]
+    {
+        let frames = call(&rig, file_request(Path::new("/dev/null"), None, None)).await;
+        assert_eq!(
+            final_hash(&frames).unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
     }
     let frames = call(
         &rig,

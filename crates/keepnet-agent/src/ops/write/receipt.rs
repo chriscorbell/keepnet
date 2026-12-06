@@ -223,7 +223,11 @@ mod tests {
         // Same name, but a new file (the old one still exists, so the
         // inode can't be reused).
         std::fs::rename(&r.native, dir.path().join("moved")).unwrap();
-        std::fs::write(&r.native, b"x").unwrap();
+        // Windows tells entries apart by size and times (and file tunneling
+        // keeps the times of a same-named replacement), so the new file differs
+        // in size there.
+        let body: &[u8] = if cfg!(windows) { b"xy" } else { b"x" };
+        std::fs::write(&r.native, body).unwrap();
         assert!(!r.still_holds());
     }
 }

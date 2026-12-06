@@ -198,7 +198,13 @@ pub(super) fn open_partial(path: &Path, create: bool) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(path)?;
+    let file = match options.open(path) {
+        // Windows refuses to open a folder as a file with "access denied".
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && path.is_dir() => {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        other => other?,
+    };
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -250,7 +256,12 @@ pub async fn open(
                 }
                 ConflictMode::Replace | ConflictMode::KeepBoth => {}
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // A name Windows can't hold doesn't exist; create_parents rejects it.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename
+                ) => {}
             Err(e) => return Err(io_error(&e, &target.wire)),
         }
         let created = create_parents(&target)?;

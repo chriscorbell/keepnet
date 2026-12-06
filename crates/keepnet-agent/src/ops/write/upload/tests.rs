@@ -1267,6 +1267,8 @@ async fn names_the_agent_creates_are_validated() {
     assert!(!env.root.join("have/bad\u{1}file").exists());
 }
 
+// Unix-only: the agent can only count a file's hard links on Unix (`has_other_links`).
+#[cfg(unix)]
 #[tokio::test]
 async fn a_quick_edit_of_a_file_with_other_hard_links_is_refused() {
     let env = Env::new().await;

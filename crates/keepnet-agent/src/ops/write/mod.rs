@@ -515,6 +515,25 @@ mod tests {
         crate::paths::wire(p)
     }
 
+    /// A native absolute path for the Unix-style `p`: `/srv/data` is
+    /// `C:\srv\data` on Windows (a doubled slash stays one separator there).
+    fn native(p: &str) -> String {
+        if cfg!(windows) {
+            format!("C:{}", p.replace('/', "\\"))
+        } else {
+            p.to_string()
+        }
+    }
+
+    /// The wire form of [`native`] for a normalized `p`.
+    fn on_drive(p: &str) -> String {
+        if cfg!(windows) {
+            format!("/C:{p}")
+        } else {
+            p.to_string()
+        }
+    }
+
     #[tokio::test]
     async fn config_builds_the_guard_and_the_trash_settings() {
         let cfg = AgentConfig {
@@ -524,8 +543,8 @@ mod tests {
             credential: "c".into(),
             allow_insecure_http: false,
             ca_cert: None,
-            read_only_paths: vec!["//srv/data//backup/".into(), "/srv/other".into()],
-            trash_roots: vec!["/srv/data/trash".into()],
+            read_only_paths: vec![native("//srv/data//backup/"), native("/srv/other")],
+            trash_roots: vec![native("/srv/data/trash")],
             trash_roots_only: true,
             start_path: None,
             places: Vec::new(),
@@ -533,17 +552,20 @@ mod tests {
             index: IndexConfig::default(),
         };
         let w = WriteCtx::from_config(&cfg).unwrap();
-        assert_eq!(w.trash.roots, [PathBuf::from("/srv/data/trash")]);
+        assert_eq!(w.trash.roots, [PathBuf::from(native("/srv/data/trash"))]);
         assert!(w.trash.roots_only);
         assert_eq!(
-            w.guard.check("/srv/data/backup/a").unwrap_err().code,
+            w.guard
+                .check(&on_drive("/srv/data/backup/a"))
+                .unwrap_err()
+                .code,
             ErrorCode::ReadOnlyPath
         );
-        assert!(w.guard.check("/srv/data/a").is_ok());
+        assert!(w.guard.check(&on_drive("/srv/data/a")).is_ok());
         // The hello carries them as normalized wire paths.
         assert_eq!(
             WriteCtx::read_only_wire_paths(&cfg),
-            ["/srv/data/backup", "/srv/other"]
+            [on_drive("/srv/data/backup"), on_drive("/srv/other")]
         );
         let mut bad = cfg.clone();
         bad.read_only_paths = vec!["relative".into()];
