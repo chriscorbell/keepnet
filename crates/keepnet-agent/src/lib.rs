@@ -10,7 +10,8 @@
 //! - [`connection`]: the WebSocket loop with reconnect and backoff.
 //! - `dispatch`: routes requests to [`ops`]; [`inflight`] tracks them for `Cancel`.
 //! - [`ops`]: `fs` (list/stat), `read` (ranges), `volumes`. Later milestones add
-//!   `write` (M4) and `hash` (M5) here, and an `index` module (M2).
+//!   `write` (M4) and `hash` (M5) here.
+//! - [`index`]: the indexer (capability `index`): walking, watching, change batches.
 //! - [`paths`]: wire path <-> native path mapping, Windows drive listing.
 //! - [`readonly`], [`endpoint`], [`tls`]: read-only paths, hub URL rules, rustls setup.
 
@@ -19,6 +20,7 @@ pub mod connection;
 mod dispatch;
 pub mod endpoint;
 pub mod enroll;
+pub mod index;
 pub mod inflight;
 pub mod ops;
 pub mod paths;

@@ -26,6 +26,75 @@ pub struct AgentConfig {
     /// Paths the agent refuses to write under (enforced from M4 on).
     #[serde(default)]
     pub read_only_paths: Vec<String>,
+    /// Machine-level indexing knobs (the `[index]` table). The ignore list
+    /// and network-mount opt-ins live on the hub.
+    #[serde(default, skip_serializing_if = "IndexConfig::is_default")]
+    pub index: IndexConfig,
+}
+
+/// The `[index]` table of the agent config. Every field is optional.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexConfig {
+    /// `false`: answer the hub's start request with mode `disabled`.
+    pub enabled: bool,
+    /// Native absolute paths that replace the default scope (every local
+    /// filesystem; every fixed drive on Windows). Used by dev setups, tests
+    /// and containers.
+    pub roots: Vec<String>,
+    /// Linux: most per-folder inotify watches to hold (the kernel's
+    /// `max_user_watches` caps it as well).
+    pub max_watches: usize,
+    /// How often folders without a live watch and opted-in network mounts
+    /// are rescanned.
+    pub rescan_interval_mins: u64,
+    /// How often everything is rescanned to catch missed events.
+    pub full_scan_hours: u64,
+}
+
+impl Default for IndexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            roots: Vec::new(),
+            max_watches: 65536,
+            rescan_interval_mins: 60,
+            full_scan_hours: 24,
+        }
+    }
+}
+
+impl IndexConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The configured roots as canonical wire paths.
+    pub fn wire_roots(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for r in &self.roots {
+            let wire = crate::paths::native_to_wire(crate::paths::Flavor::CURRENT, r)
+                .with_context(|| format!("[index] roots: {r:?} is not an absolute path"))?;
+            if !out.contains(&wire) {
+                out.push(wire);
+            }
+        }
+        Ok(out)
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.wire_roots()?;
+        if self.max_watches == 0 {
+            bail!("[index] max_watches must be at least 1");
+        }
+        if self.rescan_interval_mins == 0 {
+            bail!("[index] rescan_interval_mins must be at least 1");
+        }
+        if self.full_scan_hours == 0 {
+            bail!("[index] full_scan_hours must be at least 1");
+        }
+        Ok(())
+    }
 }
 
 impl AgentConfig {
@@ -56,6 +125,7 @@ impl AgentConfig {
             bail!("credential is empty");
         }
         ReadOnlyPaths::new(&self.read_only_paths).map_err(anyhow::Error::msg)?;
+        self.index.validate()?;
         Ok(())
     }
 
@@ -108,7 +178,7 @@ impl AgentConfig {
 }
 
 #[cfg(unix)]
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if dir.is_dir() {
         return Ok(());
@@ -121,12 +191,12 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))
 }
 
 #[cfg(unix)]
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .write(true)
@@ -136,7 +206,7 @@ fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(not(unix))]
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -166,6 +236,7 @@ mod tests {
             allow_insecure_http: false,
             ca_cert: Some(PathBuf::from("/etc/keepnet/hub-ca.pem")),
             read_only_paths: vec!["/srv/data/backup".into()],
+            index: IndexConfig::default(),
         }
     }
 
@@ -212,9 +283,64 @@ mod tests {
         assert!(!cfg.allow_insecure_http);
         assert!(cfg.ca_cert.is_none());
         assert!(cfg.read_only_paths.is_empty());
+        assert_eq!(cfg.index, IndexConfig::default());
         cfg.validate().unwrap();
         let out = toml::to_string_pretty(&cfg).unwrap();
         assert!(!out.contains("ca_cert"), "{out}");
+        assert!(!out.contains("[index]"), "{out}");
+    }
+
+    #[test]
+    fn index_table_defaults_and_round_trip() {
+        let d = IndexConfig::default();
+        assert!(d.enabled && d.roots.is_empty());
+        assert_eq!(
+            (d.max_watches, d.rescan_interval_mins, d.full_scan_hours),
+            (65536, 60, 24)
+        );
+        // A partial table fills the rest with defaults.
+        let text = r#"
+            hub_url = "https://hub.example.lan"
+            node_id = "id"
+            node_name = "node-a"
+            credential = "kac_id.s"
+            [index]
+            roots = ["/srv/data"]
+            full_scan_hours = 6
+        "#;
+        let cfg: AgentConfig = toml::from_str(text).unwrap();
+        assert_eq!(cfg.index.roots, ["/srv/data"]);
+        assert_eq!(cfg.index.full_scan_hours, 6);
+        assert_eq!(cfg.index.max_watches, 65536);
+        assert!(cfg.index.enabled);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.index.wire_roots().unwrap(), ["/srv/data"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        cfg.save(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("[index]"), "{saved}");
+        assert_eq!(AgentConfig::load(&path).unwrap(), cfg);
+    }
+
+    #[test]
+    fn index_table_validation() {
+        let mut c = sample();
+        c.index.roots = vec!["relative/path".into()];
+        assert!(c.validate().is_err());
+        let mut c = sample();
+        c.index.max_watches = 0;
+        assert!(c.validate().is_err());
+        let mut c = sample();
+        c.index.rescan_interval_mins = 0;
+        assert!(c.validate().is_err());
+        let mut c = sample();
+        c.index.full_scan_hours = 0;
+        assert!(c.validate().is_err());
+        let mut c = sample();
+        c.index.enabled = false;
+        c.validate().unwrap();
     }
 
     #[test]

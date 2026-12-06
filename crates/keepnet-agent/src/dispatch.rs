@@ -1,7 +1,11 @@
 //! Routes one request from the hub to its operation and sends the answers.
 
 use crate::endpoint::HubEndpoints;
+use crate::index::IndexSession;
 use crate::ops::{self, read};
+use keepnet_proto::agent::index::{
+    DIR_STAMPS_KEEPALIVE_SECS, DirStamp, IndexRequest, IndexResponse, RESCAN_MAX_DIRS,
+};
 use keepnet_proto::agent::{
     AgentMessage, AgentRequest, AgentResponse, ResponseFrame, ResponseResult,
 };
@@ -45,6 +49,8 @@ pub struct Ctx {
     pub http: reqwest::Client,
     pub endpoints: HubEndpoints,
     pub credential: String,
+    /// This connection's handle on the process-wide indexer.
+    pub index: IndexSession,
 }
 
 /// The writer's queue; handlers send finished frames here.
@@ -104,9 +110,102 @@ pub async fn handle(ctx: Arc<Ctx>, out: Out, id: u64, request: AgentRequest) {
             offset,
             length,
         } => read_range(&ctx, &out, id, transfer_id, path, offset, length).await,
-        // Not advertised yet; the indexer (crate::index) replaces this.
-        AgentRequest::Index(_) => respond_unsupported(out, id).await,
+        AgentRequest::Index(request) => index_request(&ctx, &out, id, request).await,
     }
+}
+
+/// Serves one `index` request (see [`crate::index`]).
+async fn index_request(ctx: &Ctx, out: &Out, id: u64, request: IndexRequest) {
+    match request {
+        IndexRequest::Start { settings, cursor } => {
+            let result = ctx.index.start(settings, cursor).await;
+            let started = result.is_ok();
+            respond(out, id, false, result.map(AgentResponse::Index)).await;
+            if started {
+                // The answer is queued first, so the hub sees `Started`
+                // before the first batch.
+                ctx.index.open_stream();
+            }
+        }
+        IndexRequest::Settings { settings } => {
+            let result = ctx
+                .index
+                .settings(settings)
+                .await
+                .map(|()| AgentResponse::Index(IndexResponse::Ack));
+            respond(out, id, false, result).await;
+        }
+        IndexRequest::FullRescan => {
+            let result = ctx
+                .index
+                .full_rescan()
+                .await
+                .map(|()| AgentResponse::Index(IndexResponse::Ack));
+            respond(out, id, false, result).await;
+        }
+        IndexRequest::Rescan { dirs, recursive } => {
+            let result = match validate_dirs(&dirs) {
+                Ok(dirs) => ctx
+                    .index
+                    .rescan(dirs, recursive)
+                    .await
+                    .map(|()| AgentResponse::Index(IndexResponse::Ack)),
+                Err(e) => Err(e),
+            };
+            respond(out, id, false, result).await;
+        }
+        IndexRequest::DirStamps => {
+            let rx = ctx.index.dir_stamps();
+            let keepalive = Duration::from_secs(DIR_STAMPS_KEEPALIVE_SECS / 2);
+            forward_stamps(out, id, rx, keepalive).await;
+        }
+    }
+}
+
+/// The hub isn't trusted: every folder must be a clean absolute wire path.
+fn validate_dirs(dirs: &[String]) -> Result<Vec<String>, ErrorBody> {
+    if dirs.len() > RESCAN_MAX_DIRS {
+        return Err(ErrorBody::new(
+            ErrorCode::InvalidRequest,
+            format!("at most {RESCAN_MAX_DIRS} folders per rescan"),
+        ));
+    }
+    dirs.iter()
+        .map(|d| crate::paths::resolve_current(d).map(|t| t.wire().to_string()))
+        .collect()
+}
+
+/// Sends the stamp chunks arriving on `rx` as `DirStamps` responses (`more`
+/// on all but the last). While the walk is silent for `keepalive`, an empty
+/// chunk goes out so the hub's per-frame timeout doesn't fire.
+async fn forward_stamps(
+    out: &Out,
+    id: u64,
+    mut rx: mpsc::Receiver<Vec<DirStamp>>,
+    keepalive: Duration,
+) {
+    let chunk = |stamps| Ok(AgentResponse::Index(IndexResponse::DirStamps { stamps }));
+    // Hold one chunk back so the final one can carry `more: false`.
+    let mut pending: Option<Vec<DirStamp>> = None;
+    loop {
+        match tokio::time::timeout(keepalive, rx.recv()).await {
+            Ok(Some(c)) => {
+                if let Some(prev) = pending.replace(c)
+                    && !respond(out, id, true, chunk(prev)).await
+                {
+                    return;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                let c = pending.take().unwrap_or_default();
+                if !respond(out, id, true, chunk(c)).await {
+                    return;
+                }
+            }
+        }
+    }
+    respond(out, id, false, chunk(pending.unwrap_or_default())).await;
 }
 
 async fn list_dir(out: &Out, id: u64, path: String) {
@@ -236,6 +335,70 @@ mod tests {
             AgentMessage::Response(r) => r,
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn dir_stamps_stream_with_keepalives_and_a_final_chunk() {
+        use keepnet_proto::agent::index::DirStamp;
+        fn stamps_of(r: &ResponseFrame) -> Vec<String> {
+            match &r.result {
+                ResponseResult::Ok(AgentResponse::Index(IndexResponse::DirStamps { stamps })) => {
+                    stamps.iter().map(|s| s.path.clone()).collect()
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let stamp = |p: &str| DirStamp {
+            path: p.into(),
+            mtime_ms: Some(1),
+        };
+        let (out, mut out_rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(2);
+        let producer = tokio::spawn(async move {
+            tx.send(vec![stamp("/a")]).await.unwrap();
+            // A silent stretch much longer than the keepalive period.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            tx.send(vec![stamp("/b")]).await.unwrap();
+        });
+        forward_stamps(&out, 9, rx, Duration::from_millis(30)).await;
+        producer.await.unwrap();
+        let mut frames = Vec::new();
+        while let Ok(m) = out_rx.try_recv() {
+            frames.push(decode(m));
+        }
+        assert!(frames.len() >= 3, "{} frames", frames.len());
+        assert!(frames.iter().all(|f| f.id == 9));
+        // Only the last frame ends the stream, and it carries the last stamp.
+        assert!(frames[..frames.len() - 1].iter().all(|f| f.more));
+        let last = frames.last().unwrap();
+        assert!(!last.more);
+        assert_eq!(stamps_of(last), ["/b"]);
+        // Nothing is lost or repeated, and the silence produced empty chunks.
+        let all: Vec<String> = frames.iter().flat_map(stamps_of).collect();
+        assert_eq!(all, ["/a", "/b"]);
+        assert!(frames.iter().any(|f| stamps_of(f).is_empty() && f.more));
+
+        // No stamps at all is one empty, final chunk.
+        let (tx, rx) = mpsc::channel(2);
+        drop(tx);
+        forward_stamps(&out, 10, rx, Duration::from_millis(30)).await;
+        let f = decode(out_rx.recv().await.unwrap());
+        assert!(!f.more && stamps_of(&f).is_empty());
+    }
+
+    #[test]
+    fn rescan_folders_from_the_hub_are_validated() {
+        let ok = validate_dirs(&["/srv//data/".into(), "/a".into()]).unwrap();
+        assert_eq!(ok, ["/srv/data", "/a"]);
+        for bad in ["relative", "/a/../b", "/a\0b"] {
+            let e = validate_dirs(&[bad.into()]).unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidRequest, "{bad:?}");
+        }
+        let many: Vec<String> = (0..=RESCAN_MAX_DIRS).map(|i| format!("/d{i}")).collect();
+        assert_eq!(
+            validate_dirs(&many).unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
     }
 
     #[tokio::test]

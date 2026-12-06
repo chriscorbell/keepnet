@@ -3,6 +3,8 @@
 //! collects the bytes the agent POSTs to the transfer endpoint.
 #![allow(dead_code)]
 
+pub mod mirror;
+
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -11,9 +13,13 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::StreamExt;
+use keepnet_proto::agent::index::{
+    AgentIndexStatus, IndexBatch, IndexCursor, IndexRequest, IndexResponse, IndexSettings,
+    IndexSyncMode,
+};
 use keepnet_proto::agent::{
-    AgentMessage, AgentRequest, AgentResponse, Hello, HubMessage, RequestFrame, ResponseFrame,
-    ResponseResult, Welcome,
+    AgentEvent, AgentMessage, AgentRequest, AgentResponse, Hello, HubMessage, RequestFrame,
+    ResponseFrame, ResponseResult, Welcome,
 };
 use keepnet_proto::api::{ApiError, JoinRequest, JoinResponse};
 use keepnet_proto::{ErrorBody, ErrorCode, FileEntry};
@@ -244,6 +250,8 @@ async fn serve_socket(st: Arc<Shared>, mut socket: WebSocket) {
         to_agent: to_tx,
         from_agent: from_rx,
         events: Vec::new(),
+        status: None,
+        statuses: Vec::new(),
         next_id: 1,
         shared: st.clone(),
         pongs: pongs.clone(),
@@ -336,6 +344,9 @@ pub struct AgentConn {
     pub to_agent: mpsc::UnboundedSender<ToAgent>,
     from_agent: mpsc::UnboundedReceiver<AgentMessage>,
     pub events: Vec<AgentMessage>,
+    /// The latest `IndexStatus` seen, and every one in order.
+    pub status: Option<AgentIndexStatus>,
+    pub statuses: Vec<AgentIndexStatus>,
     next_id: u64,
     shared: Arc<Shared>,
     pub pongs: Arc<AtomicUsize>,
@@ -411,6 +422,105 @@ impl AgentConn {
                 Ok(Some(AgentMessage::Response(_))) => continue,
                 Ok(Some(m)) => return Some(m),
                 _ => return None,
+            }
+        }
+    }
+
+    /// The next message of any kind: stashed events first, then the socket.
+    async fn pump(&mut self, d: Duration) -> Option<AgentMessage> {
+        if !self.events.is_empty() {
+            return Some(self.events.remove(0));
+        }
+        tokio::time::timeout(d, self.from_agent.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The next index batch within `d`; status events are recorded on the way.
+    pub async fn next_batch(&mut self, d: Duration) -> Option<IndexBatch> {
+        let deadline = tokio::time::Instant::now() + d;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self.pump(left).await? {
+                AgentMessage::Event(AgentEvent::IndexBatch(b)) => return Some(b),
+                AgentMessage::Event(AgentEvent::IndexStatus { status }) => {
+                    self.status = Some(status.clone());
+                    self.statuses.push(status);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn ack(&self, seq: u64) {
+        self.send(ToAgent::Msg(HubMessage::IndexAck { seq }));
+    }
+
+    /// Sends `Start` and returns the agent's epoch and chosen mode.
+    pub async fn index_start(
+        &mut self,
+        settings: IndexSettings,
+        cursor: Option<IndexCursor>,
+    ) -> (String, IndexSyncMode) {
+        let r = self
+            .call(AgentRequest::Index(IndexRequest::Start {
+                settings,
+                cursor,
+            }))
+            .await
+            .expect("start failed");
+        match r {
+            AgentResponse::Index(IndexResponse::Started { epoch, mode }) => (epoch, mode),
+            other => panic!("unexpected start response: {other:?}"),
+        }
+    }
+
+    pub async fn index_call(&mut self, request: IndexRequest) -> IndexResponse {
+        match self
+            .call(AgentRequest::Index(request))
+            .await
+            .expect("index request failed")
+        {
+            AgentResponse::Index(r) => r,
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    /// Applies batches (acknowledging each) until `done` is true or `within`
+    /// passes. Returns whether `done` became true.
+    pub async fn sync_until(
+        &mut self,
+        mirror: &mut mirror::Mirror,
+        within: Duration,
+        mut done: impl FnMut(&mirror::Mirror, Option<&AgentIndexStatus>) -> bool,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if done(mirror, self.status.as_ref()) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let step = left.min(Duration::from_millis(200));
+            if let Some(b) = self.next_batch(step).await {
+                mirror.apply(&b);
+                self.ack(b.seq);
+            }
+        }
+    }
+
+    /// Batches that arrive within `d`, not acknowledged.
+    pub async fn batches_within(&mut self, d: Duration) -> Vec<IndexBatch> {
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + d;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self.next_batch(left).await {
+                Some(b) => out.push(b),
+                None => return out,
             }
         }
     }

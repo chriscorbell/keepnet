@@ -75,6 +75,7 @@ async fn untrusted_certificates_never_connect() {
         allow_insecure_http: false,
         ca_cert: None,
         read_only_paths: vec![],
+        index: Default::default(),
     };
     cfg.save(&sb.config_path()).unwrap();
     let shutdown = CancellationToken::new();

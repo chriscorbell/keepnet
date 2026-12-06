@@ -3,11 +3,13 @@
 
 use crate::config::AgentConfig;
 use crate::dispatch::{self, Ctx, Out};
+use crate::index::Indexer;
 use crate::inflight::Inflight;
 use crate::ops;
 use crate::tls;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
+use keepnet_proto::agent::CAP_INDEX;
 use keepnet_proto::agent::{
     AgentEvent, AgentMessage, CAP_FS_READ, CLOSE_INCOMPATIBLE, CLOSE_REPLACED, CLOSE_REVOKED,
     Hello, HubMessage, IDLE_TIMEOUT_SECS, Welcome,
@@ -125,6 +127,11 @@ pub async fn run_with_timings(
     // The first read must succeed: a missing or broken config is a setup
     // problem, not something to retry forever.
     let mut config = AgentConfig::load(config_path)?;
+    // One indexer per agent process: it keeps its journal and watches across
+    // reconnects. It stops when this function returns.
+    let index_stop = shutdown.child_token();
+    let _index_guard = index_stop.clone().drop_guard();
+    let indexer = Indexer::spawn(config_path, config.index.clone(), index_stop);
     let mut backoff = Backoff::new(timings.backoff_min, timings.backoff_max);
     let mut first = true;
     loop {
@@ -151,7 +158,7 @@ pub async fn run_with_timings(
         }
         first = false;
 
-        let outcome = run_session(&config, &shutdown, &timings).await;
+        let outcome = run_session(&config, &shutdown, &timings, &indexer).await;
         if outcome.up_for.is_some_and(|d| d >= timings.stable_after) {
             backoff.reset();
         }
@@ -212,9 +219,14 @@ async fn sleep_or_shutdown(d: Duration, shutdown: &CancellationToken) -> bool {
     }
 }
 
-async fn run_session(config: &AgentConfig, shutdown: &CancellationToken, t: &Timings) -> Outcome {
+async fn run_session(
+    config: &AgentConfig,
+    shutdown: &CancellationToken,
+    t: &Timings,
+    indexer: &Indexer,
+) -> Outcome {
     let mut up_since = None;
-    let end = match session(config, shutdown, t, &mut up_since).await {
+    let end = match session(config, shutdown, t, indexer, &mut up_since).await {
         Ok(end) => end,
         Err(e) => End::Failed(e),
     };
@@ -231,6 +243,7 @@ async fn session(
     config: &AgentConfig,
     shutdown: &CancellationToken,
     t: &Timings,
+    indexer: &Indexer,
     up_since: &mut Option<Instant>,
 ) -> Result<End> {
     let endpoints = config.endpoints()?;
@@ -291,6 +304,7 @@ async fn session(
             http,
             endpoints,
             credential: config.credential.clone(),
+            index: indexer.attach(),
         }),
         shutdown,
         t,
@@ -305,7 +319,7 @@ fn hello() -> Hello {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         hostname: gethostname::gethostname().to_string_lossy().into_owned(),
-        capabilities: vec![CAP_FS_READ.to_string()],
+        capabilities: vec![CAP_FS_READ.to_string(), CAP_INDEX.to_string()],
     }
 }
 
@@ -367,6 +381,11 @@ async fn serve(ws: Ws, ctx: Arc<Ctx>, shutdown: &CancellationToken, t: &Timings)
     let inflight = Inflight::default();
     let volumes = tokio::spawn(watch_volumes(tx.clone(), t.volumes_interval));
     let stop_volumes = AbortOnDrop(volumes.abort_handle());
+    // Batches and status events of the indexer, while connected.
+    let ctx_forward = ctx.clone();
+    let forward_out = tx.clone();
+    let forwarder = tokio::spawn(async move { ctx_forward.index.forward(forward_out).await });
+    let stop_forwarder = AbortOnDrop(forwarder.abort_handle());
 
     let idle = tokio::time::sleep(t.idle_timeout);
     tokio::pin!(idle);
@@ -421,6 +440,7 @@ async fn serve(ws: Ws, ctx: Arc<Ctx>, shutdown: &CancellationToken, t: &Timings)
     // Every holder of a sender must go, or the writer never sees the end.
     drop(inflight);
     drop(stop_volumes);
+    drop(stop_forwarder);
     drop(tx);
     // Let the writer flush the close frame (and our reply to the hub's).
     if !stop_writer(writer, WRITER_GRACE).await {
@@ -485,7 +505,7 @@ fn handle_text(
             *goodbye = Some(body);
         }
         Ok(HubMessage::Welcome(_)) => tracing::debug!("ignoring a repeated welcome"),
-        Ok(HubMessage::IndexAck { .. }) => {}
+        Ok(HubMessage::IndexAck { seq }) => ctx.index.ack(seq),
         Err(_) => {
             // A message from a newer hub. A request with an id still gets an
             // answer so the hub doesn't wait for it.

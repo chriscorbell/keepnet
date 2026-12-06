@@ -20,7 +20,7 @@ pub struct JoinOptions {
 
 /// Trades `token` for a credential at `hub_url` and writes the config file
 /// (0600, in a 0700 directory on Unix). An existing config's `read_only_paths`
-/// are kept, so re-enrolling doesn't lose them.
+/// and `[index]` table are kept, so re-enrolling doesn't lose them.
 pub async fn join(
     hub_url: &str,
     token: &str,
@@ -74,8 +74,8 @@ pub async fn join(
         .await
         .context("the hub's enrollment answer was not understood")?;
 
-    let read_only_paths = AgentConfig::load(config_path)
-        .map(|c| c.read_only_paths)
+    let (read_only_paths, index) = AgentConfig::load(config_path)
+        .map(|c| (c.read_only_paths, c.index))
         .unwrap_or_default();
     let config = AgentConfig {
         hub_url: base,
@@ -85,6 +85,7 @@ pub async fn join(
         allow_insecure_http: opts.allow_insecure_http,
         ca_cert,
         read_only_paths,
+        index,
     };
     config
         .validate()

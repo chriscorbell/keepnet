@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Filesystem types that aren't real storage. Matched case-insensitively.
-const PSEUDO_FS: &[&str] = &[
+pub(crate) const PSEUDO_FS: &[&str] = &[
     "proc",
     "sysfs",
     "devtmpfs",

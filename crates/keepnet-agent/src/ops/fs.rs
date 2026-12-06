@@ -3,6 +3,7 @@
 use super::io_error;
 use crate::paths::{self, Target};
 use keepnet_proto::agent::DIR_CHUNK_ENTRIES;
+use keepnet_proto::agent::index::IndexEntry;
 use keepnet_proto::{EntryKind, ErrorBody, ErrorCode, FileCategory, FileEntry, path};
 use std::fs::Metadata;
 use std::io;
@@ -45,7 +46,45 @@ pub fn build_entry(name: &str, wire: &str, native: &Path, meta: &Metadata) -> Fi
     entry
 }
 
-fn kind_of(meta: &Metadata) -> EntryKind {
+/// The index's view of one entry. `meta` must come from `symlink_metadata` or
+/// `DirEntry::metadata` (neither follows links). Like [`build_entry`], a
+/// symlink describes its target (a dangling one is `Other`), but nothing here
+/// lets the caller descend into it.
+pub fn index_entry(name: &str, native: &Path, meta: &Metadata) -> IndexEntry {
+    let hidden = is_hidden(name, meta);
+    let (described, symlink) = if meta.file_type().is_symlink() {
+        match std::fs::metadata(native) {
+            Ok(target) => (target, true),
+            Err(_) => {
+                return IndexEntry {
+                    name: name.to_string(),
+                    kind: EntryKind::Other,
+                    size: 0,
+                    mtime_ms: mtime_ms(meta),
+                    symlink: true,
+                    hidden,
+                };
+            }
+        }
+    } else {
+        (meta.clone(), false)
+    };
+    let kind = kind_of(&described);
+    IndexEntry {
+        name: name.to_string(),
+        kind,
+        size: if kind == EntryKind::File {
+            described.len()
+        } else {
+            0
+        },
+        mtime_ms: mtime_ms(&described),
+        symlink,
+        hidden,
+    }
+}
+
+pub(crate) fn kind_of(meta: &Metadata) -> EntryKind {
     if meta.is_dir() {
         EntryKind::Dir
     } else if meta.is_file() {
@@ -55,7 +94,7 @@ fn kind_of(meta: &Metadata) -> EntryKind {
     }
 }
 
-fn mtime_ms(meta: &Metadata) -> Option<i64> {
+pub(crate) fn mtime_ms(meta: &Metadata) -> Option<i64> {
     let t = meta.modified().ok()?;
     Some(match t.duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_millis()).ok()?,
@@ -64,14 +103,14 @@ fn mtime_ms(meta: &Metadata) -> Option<i64> {
 }
 
 #[cfg(windows)]
-fn is_hidden(_name: &str, meta: &Metadata) -> bool {
+pub(crate) fn is_hidden(_name: &str, meta: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
 }
 
 #[cfg(not(windows))]
-fn is_hidden(name: &str, _meta: &Metadata) -> bool {
+pub(crate) fn is_hidden(name: &str, _meta: &Metadata) -> bool {
     name.starts_with('.')
 }
 
