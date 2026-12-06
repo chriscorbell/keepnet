@@ -65,12 +65,16 @@
 //! # Not starving the rest of the hub
 //!
 //! Searches share the index's small reader pool with agent handshakes,
-//! reconciles and offline browsing, so at most [`MAX_CONCURRENT_SEARCHES`] run
-//! at once (the others wait before taking a reader). The deadline also
-//! interrupts a running SQL statement (a probe or a scan can spend long in one
-//! step), and so does the caller going away: dropping the search future (the
-//! HTTP client disconnected, or the palette aborted the request) stops the
-//! work instead of letting it run to its deadline.
+//! reconciles and offline browsing, so at most [`MAX_CONCURRENT_SEARCHES`] of
+//! one index run at once (the others wait before taking a reader). The
+//! deadline also interrupts a running SQL statement (a probe or a scan can
+//! spend long in one step), and so does the caller going away: dropping the
+//! search future (the HTTP client disconnected, or the palette aborted the
+//! request) stops the work instead of letting it run to its deadline.
+//!
+//! Every limit is wall-clock time, so on a machine short of CPU a search can
+//! run out of time on a small index too. It then says so (`truncated` and a
+//! note), like any other search that ran out of time.
 //!
 //! Exact and prefix lookups that start from the name index only find names
 //! that agree with the query up to ASCII case. A name that matches only after
@@ -93,7 +97,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 
 /// Extra schema for search (indexes), run after the base schema when
 /// `index.db` is created. Owned by the search engine. Changing it means
@@ -157,7 +160,7 @@ pub enum SearchError {
 }
 
 /// Test and benchmark knobs. The default is what the hub uses.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tuning {
     /// Always walk newest-first (no visit budget) instead of sorting.
     pub force_scan: bool,
@@ -568,11 +571,6 @@ impl Drop for Disarm<'_> {
     }
 }
 
-fn slots() -> &'static Arc<Semaphore> {
-    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_SEARCHES)))
-}
-
 fn is_interrupt(e: &rusqlite::Error) -> bool {
     matches!(
         e,
@@ -602,8 +600,8 @@ pub async fn search_with(
     let signal = Arc::new(Signal::new());
     // Dropping this future (a disconnected client) stops the reading thread.
     let _cancel = CancelOnDrop(signal.clone());
-    let slot = slots()
-        .clone()
+    let slot = index
+        .search_slots()
         .acquire_owned()
         .await
         .map_err(|e| DbError::Task(e.to_string()))?;

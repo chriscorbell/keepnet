@@ -10,8 +10,8 @@ mod common;
 use common::fake_agent::{FakeAgent, FakeOpts};
 use common::{Hub, error_code};
 use keepnet_hub::index::IndexStore;
-use keepnet_hub::index::search::{SearchNode, Tuning, fold, search, search_with};
-use keepnet_hub::index::store::{category_code, ext_of, kind_code, node_key, split_path};
+use keepnet_hub::index::search::{MAX_CONCURRENT_SEARCHES, SearchNode, Tuning, fold, search_with};
+use keepnet_hub::index::store::{READERS, category_code, ext_of, kind_code, node_key, split_path};
 use keepnet_proto::api::{
     MatchKind, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_QUERY_CHARS, SearchQuery,
     SearchResponse,
@@ -34,7 +34,9 @@ struct Env {
 impl Env {
     /// A hub with `online` nodes connected and `offline` nodes enrolled only.
     async fn new(online: &[&str], offline: &[&str]) -> Env {
-        let hub = Hub::start().await;
+        // These tests check what a search finds, not how fast: a loaded
+        // machine must not run them out of time.
+        let hub = Hub::start_with(|c| c.search_tuning = patient(Tuning::default())).await;
         let cookie = hub.setup_owner().await;
         let mut ids = HashMap::new();
         let mut agents = Vec::new();
@@ -794,9 +796,16 @@ async fn search_requires_a_session() {
 async fn took_ms_is_reported() {
     let env = Env::new(&["node-a"], &[]).await;
     env.file("node-a", "/a/needle.txt", 1, 1).await;
+    let started = std::time::Instant::now();
     let r = env.q("needle").await;
+    let elapsed = started.elapsed();
     assert_eq!(r.hits.len(), 1);
-    assert!(r.took_ms < 2000);
+    // Milliseconds, and the server's share of the round trip.
+    assert!(
+        u128::from(r.took_ms) <= elapsed.as_millis(),
+        "took_ms {} over a {elapsed:?} round trip",
+        r.took_ms
+    );
 }
 
 // --- Engine against a brute-force model --------------------------------------------------------------
@@ -1222,7 +1231,7 @@ async fn engine_matches_a_brute_force_model() {
             .collect();
 
         for tuning in &tunings {
-            let got = search_with(&index, &nodes, q, tuning.clone())
+            let got = search_with(&index, &nodes, q, patient(tuning.clone()))
                 .await
                 .unwrap();
             let got_hits: Vec<(String, MatchKind)> = got
@@ -1238,14 +1247,6 @@ async fn engine_matches_a_brute_force_model() {
             assert_eq!(got.truncated, want_truncated, "truncated for {q:?}");
         }
     }
-
-    // And the public entry point agrees with the default tuning.
-    let q = &queries[0];
-    let a = search(&index, &nodes, q).await.unwrap();
-    let b = search_with(&index, &nodes, q, Tuning::default())
-        .await
-        .unwrap();
-    assert_eq!(a.hits, b.hits);
 }
 
 #[tokio::test]
@@ -1289,7 +1290,9 @@ async fn a_walk_that_gives_up_still_finds_the_old_matches_exactly() {
     // Matches (2000) are far above the threshold; the newest 1000 rows are
     // "hay", more than the walk may visit. The scan that follows reads every
     // match: the answer is exact, with nothing to apologize for.
-    let r = search_with(&index, &nodes, &q, tuning).await.unwrap();
+    let r = search_with(&index, &nodes, &q, patient(tuning))
+        .await
+        .unwrap();
     let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
     assert_eq!(names.first(), Some(&"needle-1999.txt"));
     assert_eq!(names.len(), 10);
@@ -1297,7 +1300,7 @@ async fn a_walk_that_gives_up_still_finds_the_old_matches_exactly() {
     assert!(r.note.is_none(), "{:?}", r.note);
     let times: Vec<_> = r.hits.iter().map(|h| h.entry.mtime_ms.unwrap()).collect();
     assert!(times.windows(2).all(|w| w[0] >= w[1]));
-    let r2 = search(&index, &nodes, &q).await.unwrap();
+    let r2 = search_patiently(&index, &nodes, &q).await;
     assert_eq!(r2.hits, r.hits);
 }
 
@@ -1369,11 +1372,27 @@ impl Mini {
     }
 }
 
-/// Lets a scan run as long as it needs (a debug build is slow, and these tests
-/// are about what the answer is, not how quickly it comes).
+/// Lets a search run as long as it needs: these tests are about what the
+/// answer is, not how quickly it comes. The real limits (300 ms for a search,
+/// 40 ms of scanning) are wall-clock time, which a debug build on a machine
+/// busy with other tests can use up on a tiny index, and the answer is then
+/// cut short (flagged, as it should be, but not the answer being tested).
+/// Tests of running out of time use `row_limit` or a zero budget instead.
 fn patient(mut t: Tuning) -> Tuning {
-    t.scan_slice = Some(std::time::Duration::from_secs(30));
+    t.scan_slice = Some(std::time::Duration::from_secs(60));
+    t.scan_budget = Some(std::time::Duration::from_secs(60));
     t
+}
+
+/// The hub's default search, with all the time it needs.
+async fn search_patiently(
+    index: &IndexStore,
+    nodes: &[SearchNode],
+    q: &SearchQuery,
+) -> SearchResponse {
+    search_with(index, nodes, q, patient(Tuning::default()))
+        .await
+        .unwrap()
 }
 
 fn all_tunings() -> Vec<Tuning> {
@@ -1519,7 +1538,7 @@ async fn a_common_term_walks_newest_first_and_stays_correct() {
         limit: Some(5),
         ..Default::default()
     };
-    let r = search(&index, &nodes, &q).await.unwrap();
+    let r = search_patiently(&index, &nodes, &q).await;
     let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
     assert_eq!(
         names,
@@ -1541,7 +1560,7 @@ async fn a_common_term_walks_newest_first_and_stays_correct() {
             limit: Some(5),
             ..Default::default()
         };
-        let r = search(&index, &nodes, &q).await.unwrap();
+        let r = search_patiently(&index, &nodes, &q).await;
         let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1561,7 +1580,7 @@ async fn a_common_term_walks_newest_first_and_stays_correct() {
         limit: Some(3),
         ..Default::default()
     };
-    let r = search(&index, &nodes, &q).await.unwrap();
+    let r = search_patiently(&index, &nodes, &q).await;
     let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
     assert_eq!(names, ["rare-5950.txt", "rare-5900.txt", "rare-5850.txt"]);
     // Path-only: every file is under a "dir7" folder.
@@ -1570,7 +1589,7 @@ async fn a_common_term_walks_newest_first_and_stays_correct() {
         limit: Some(2),
         ..Default::default()
     };
-    let r = search(&index, &nodes, &q).await.unwrap();
+    let r = search_patiently(&index, &nodes, &q).await;
     let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
     assert_eq!(names, ["common-5967.txt", "common-5927.txt"]);
     assert!(r.truncated);
@@ -1610,7 +1629,7 @@ async fn running_out_of_time_says_so_and_never_hides_it() {
         row_limit: Some(500),
         ..Default::default()
     };
-    let r = m.run(&q, cut_scan).await;
+    let r = m.run(&q, patient(cut_scan)).await;
     assert!(r.truncated);
     // A full page of real matches, the newest of which may be missing.
     assert_eq!(r.hits.len(), 10);
@@ -1658,11 +1677,54 @@ async fn running_out_of_time_says_so_and_never_hides_it() {
     let mut q = sq("needle");
     q.min_size = Some(9_000_000);
     q.limit = Some(200);
-    let r = m.run(&q, Tuning::default()).await;
+    let r = m.run(&q, patient(Tuning::default())).await;
     // 286 old matches have a big size; one page of 200 comes back.
     assert_eq!(r.hits.len(), 200);
     assert!(r.truncated);
     assert!(r.note.is_none());
+}
+
+/// Every reader of an index, taken and held until [`HeldReaders::release`]
+/// (or a drop, if the test fails first).
+struct HeldReaders {
+    release: Vec<std::sync::mpsc::Sender<()>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl HeldReaders {
+    /// Returns once every reader is taken.
+    async fn take(index: &IndexStore) -> HeldReaders {
+        let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut release = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..READERS {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            release.push(tx);
+            let (index, held) = (index.clone(), held_tx.clone());
+            tasks.push(tokio::spawn(async move {
+                index
+                    .read(move |_| {
+                        let _ = held.send(());
+                        // Until the sender is dropped.
+                        let _ = rx.recv();
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }));
+        }
+        for _ in 0..READERS {
+            held_rx.recv().await.unwrap();
+        }
+        HeldReaders { release, tasks }
+    }
+
+    async fn release(self) {
+        drop(self.release);
+        for t in self.tasks {
+            t.await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]
@@ -1674,40 +1736,56 @@ async fn the_deadline_starts_when_the_search_has_a_reader() {
             .collect(),
     )
     .await;
-    // Every reader is busy for a while.
-    let busy: Vec<_> = (0..4)
-        .map(|_| {
-            let index = m.index.clone();
-            tokio::spawn(async move {
-                index
-                    .read(|_| {
-                        std::thread::sleep(std::time::Duration::from_millis(400));
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-            })
+    // Every reader is busy for longer than the search's whole budget. The
+    // budget is generous for 50 rows, so only the wait could use it up.
+    let budget = std::time::Duration::from_secs(2);
+    let held = HeldReaders::take(&m.index).await;
+    let search = {
+        let (index, nodes) = (m.index.clone(), m.nodes.clone());
+        tokio::spawn(async move {
+            let mut tuning = patient(Tuning::default());
+            tuning.scan_budget = Some(budget);
+            search_with(&index, &nodes, &sq("needle"), tuning).await
         })
-        .collect();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let started = std::time::Instant::now();
-    let r = m
-        .run(
-            &sq("needle"),
-            Tuning {
-                scan_budget: Some(std::time::Duration::from_millis(100)),
-                ..Default::default()
-            },
-        )
-        .await;
-    // It waited longer than its budget for a reader, and still had all of
-    // the budget once it got one.
-    assert!(started.elapsed() > std::time::Duration::from_millis(250));
+    };
+    tokio::time::sleep(budget + budget / 4).await;
+    assert!(!search.is_finished(), "the search waits for a reader");
+    held.release().await;
+    // It still had all of its budget once it got one.
+    let r = search.await.unwrap().unwrap();
     assert_eq!(r.hits.len(), 50);
     assert!(r.note.is_none(), "{:?}", r.note);
     assert!(!r.truncated);
-    for b in busy {
-        b.await.unwrap();
+}
+
+#[tokio::test]
+async fn searches_of_one_index_do_not_wait_for_another() {
+    let (a, b) = (Mini::new(&["node-a"]), Mini::new(&["node-a"]));
+    let rows = || file_rows(&[("/d/needle.txt", 1)]);
+    a.files(rows()).await;
+    b.files(rows()).await;
+    // Every place for searches of `a` goes to a search waiting for a reader.
+    let held = HeldReaders::take(&a.index).await;
+    let waiting: Vec<_> = (0..MAX_CONCURRENT_SEARCHES)
+        .map(|_| {
+            let (index, nodes) = (a.index.clone(), a.nodes.clone());
+            tokio::spawn(async move {
+                search_with(&index, &nodes, &sq("needle"), patient(Tuning::default())).await
+            })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // `b` has places of its own.
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        b.run(&sq("needle"), patient(Tuning::default())),
+    )
+    .await
+    .expect("a search of one index waited for another index's searches");
+    assert_eq!(r.hits.len(), 1);
+    held.release().await;
+    for w in waiting {
+        assert_eq!(w.await.unwrap().unwrap().hits.len(), 1);
     }
 }
 
@@ -1767,7 +1845,7 @@ async fn a_dropped_search_stops_and_frees_its_place() {
         j.abort();
     }
     // The next search gets its place long before the walks would have ended.
-    let r = m.run(&sq("file-77"), Tuning::default()).await;
+    let r = m.run(&sq("file-77"), patient(Tuning::default())).await;
     assert!(!r.hits.is_empty());
     let waited = dropped.elapsed();
     assert!(

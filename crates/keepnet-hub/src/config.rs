@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-/// Hub settings. Every field can be set in the TOML file and overridden by a
-/// `KEEPNET_*` environment variable (see [`Config::apply_env`]).
+/// Hub settings. Every field but `search_tuning` can be set in the TOML file
+/// and overridden by a `KEEPNET_*` environment variable (see
+/// [`Config::apply_env`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -34,6 +35,11 @@ pub struct Config {
     /// Serve HTTPS with this certificate (`[tls]`). Unset: plain http, for
     /// use behind a TLS-terminating reverse proxy or on loopback.
     pub tls: Option<TlsConfig>,
+    /// Search time limits and plan knobs. Not read from the file or the
+    /// environment: tests that check what a search finds, not how fast, give
+    /// it more time than a loaded test machine might leave the defaults.
+    #[serde(skip)]
+    pub search_tuning: crate::index::search::Tuning,
 }
 
 /// The hub's own TLS certificate (`[tls]`). Both files are PEM and are
@@ -61,6 +67,7 @@ impl Default for Config {
             trust_forwarded_for: false,
             previews: Default::default(),
             tls: None,
+            search_tuning: Default::default(),
         }
     }
 }

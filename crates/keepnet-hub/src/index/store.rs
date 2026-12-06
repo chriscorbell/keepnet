@@ -16,7 +16,8 @@ use tokio::sync::Semaphore;
 /// Bump when `schema.sql` or [`super::search::SEARCH_SCHEMA`] changes.
 pub const SCHEMA_VERSION: i64 = 4;
 const SCHEMA: &str = include_str!("schema.sql");
-const READERS: usize = 4;
+/// Reader connections in the pool.
+pub const READERS: usize = 4;
 
 /// Cloneable handle to `index.db`.
 #[derive(Clone)]
@@ -32,6 +33,9 @@ struct Inner {
     write_gate: tokio::sync::Mutex<()>,
     readers: Mutex<Vec<Connection>>,
     read_permits: Arc<Semaphore>,
+    /// Places for searches ([`super::search::MAX_CONCURRENT_SEARCHES`]),
+    /// which share `readers` with everything else.
+    search_slots: Arc<Semaphore>,
 }
 
 fn tune(conn: &Connection) -> rusqlite::Result<()> {
@@ -114,8 +118,14 @@ impl IndexStore {
                 write_gate: tokio::sync::Mutex::new(()),
                 readers: Mutex::new(readers),
                 read_permits: Arc::new(Semaphore::new(READERS)),
+                search_slots: Arc::new(Semaphore::new(super::search::MAX_CONCURRENT_SEARCHES)),
             }),
         })
+    }
+
+    /// The places searches of this index wait for before taking a reader.
+    pub(crate) fn search_slots(&self) -> Arc<Semaphore> {
+        self.inner.search_slots.clone()
     }
 
     pub fn path(&self) -> &Path {

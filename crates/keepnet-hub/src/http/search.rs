@@ -2,7 +2,7 @@
 
 use super::extract::ApiQuery;
 use crate::error::{ApiErr, ApiResult};
-use crate::index::search::{SearchError, SearchNode, search, validate};
+use crate::index::search::{SearchError, SearchNode, search_with, validate};
 use crate::nodes;
 use crate::state::Shared;
 use axum::extract::State;
@@ -35,7 +35,8 @@ async fn search_index(
             name: r.name,
         })
         .collect();
-    let mut resp = search(&state.index, &nodes, &query)
+    let tuning = state.config.search_tuning.clone();
+    let mut resp = search_with(&state.index, &nodes, &query, tuning)
         .await
         .map_err(|e| match e {
             SearchError::Invalid(m) => ApiErr::invalid(m),
