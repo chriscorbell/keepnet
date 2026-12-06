@@ -11,9 +11,15 @@
 # the image yourself and replace the `build:` section with `image: <your image>`;
 # otherwise set `context:` to the path of a checkout of this repository.
 #
-# The hub speaks plain HTTP on port 7340. Put a reverse proxy (or a VPN or
-# tunnel that provides HTTPS) in front of it: session cookies are Secure, so
-# login needs HTTPS. See docs/configuration.md for every setting.
+# By default the hub speaks plain HTTP on port 7340. Put a reverse proxy (or a
+# VPN or tunnel that provides HTTPS) in front of it: session cookies are
+# Secure, so login needs HTTPS. Or give the hub its own certificate (see
+# KEEPNET_TLS_CERT below) and publish its port directly. See
+# docs/configuration.md for every setting.
+#
+# Add a machine: `docker compose ... up -d`, then create a join token in the
+# hub and run the agent on the machine (deploy/compose.agent.example.yaml runs
+# it as a container).
 services:
   keepnet-hub:
     # `standard` has every preview tool except LibreOffice (no Office
@@ -34,12 +40,20 @@ services:
       KEEPNET_PREVIEW_CACHE_MB: "10240"
       # Behind a reverse proxy that sets X-Forwarded-For:
       # KEEPNET_TRUST_FORWARDED_FOR: "true"
+      # The hub's own HTTPS (no reverse proxy): a certificate chain and its
+      # private key, both PEM, mounted read-only below. KEEPNET_PUBLIC_URL must
+      # then start with https://. The hub picks up a renewed certificate when the
+      # files change (or on SIGHUP: `docker kill -s HUP keepnet-hub`).
+      # KEEPNET_TLS_CERT: /certs/fullchain.pem
+      # KEEPNET_TLS_KEY: /certs/privkey.pem
       # Preview tuning (all optional; see docs/previews.md):
       # KEEPNET_HW_ACCEL: auto        # auto | vaapi | qsv | none
       # KEEPNET_MAX_TRANSCODES: "2"   # simultaneous video transcodes
 
     ports:
-      # Loopback only: the reverse proxy on this machine forwards to it.
+      # Loopback only: the reverse proxy on this machine forwards to it. With
+      # the hub's own TLS and agents on other machines, publish it on the
+      # address they reach, for example "7340:7340".
       - "127.0.0.1:7340:7340"
 
     volumes:
@@ -48,6 +62,9 @@ services:
       # a bind mount, run `chown 10001:10001 /srv/keepnet/hub` first.
       - keepnet-data:/data
       # - /srv/keepnet/hub:/data
+      # The hub's own certificate and key (the container user needs to read
+      # them; a key file readable only by root won't work).
+      # - /srv/keepnet/certs:/certs:ro
 
     # Hardware video encoding (VAAPI; Intel Quick Sync hardware, AMD). It needs
     # both lines: the device, and the numeric ID of the host group that owns
@@ -57,6 +74,9 @@ services:
     #   - /dev/dri:/dev/dri
     # group_add:
     #   - "105"      # the host's render group ID
+
+    # The image's health check is `keepnet-hub healthcheck` (works with or
+    # without the hub's own TLS); `docker ps` shows it.
 
     # Hardening. The hub needs no privileges; previews run converters on files
     # from your machines, so keep the container locked down.

@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The zig version scripts/release.sh and the cross-build checks are tried with.
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Tests that need ffmpeg, libvips, ImageMagick, pdfium or LibreOffice skip
+      # themselves here; the "Container checks" job runs them in the tool image.
+      - name: Test
+        run: cargo test --workspace --locked
+
+  web:
+    name: Web (typecheck, lint, tests, build, size)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm -C web install --frozen-lockfile
+      - run: pnpm -C web typecheck
+      - run: pnpm -C web lint
+      - run: pnpm -C web test
+      - run: pnpm -C web build
+      - run: pnpm -C web size
+
+  cross:
+    name: Agent cross builds (Windows, macOS, Linux musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu,aarch64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Windows (full build)
+        run: cargo zigbuild --locked -p keepnet-agent --target x86_64-pc-windows-gnu
+      # Linking a macOS binary needs the Apple SDK, so this checks the library;
+      # the release workflow builds the binaries on macOS runners.
+      - name: macOS (library)
+        run: cargo zigbuild --locked -p keepnet-agent --lib --target aarch64-apple-darwin
+      - name: Linux musl, both architectures
+        run: |
+          cargo zigbuild --locked -p keepnet-agent --target x86_64-unknown-linux-musl
+          cargo zigbuild --locked -p keepnet-agent --target aarch64-unknown-linux-musl
+
+  macos:
+    name: Agent on macOS
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p keepnet-agent
+
+  containers:
+    name: Container checks (images, preview tools, hub and agent smoke test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Preview tests that need real tools
+        run: scripts/check-previews.sh
+      - name: Hub and agent smoke test
+        run: scripts/check-containers.sh
+
+  e2e:
+    name: End-to-end (Playwright)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      KEEPNET_E2E_PORT: "47440"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      # The fixtures include test videos made with ffmpeg.
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: pnpm -C web install --frozen-lockfile
+      - run: pnpm -C web build
+      - run: cargo build --locked -p keepnet-hub -p keepnet-agent
+      - run: pnpm -C web exec playwright install --with-deps chromium
+      - run: pnpm -C web e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-results
+          path: |
+            web/test-results
+            web/playwright-report
+          if-no-files-found: ignore
+          retention-days: 7

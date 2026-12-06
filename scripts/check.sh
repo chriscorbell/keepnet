@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Runs every check: privacy scan, Rust format/lint/tests, agent cross builds,
 # proto TypeScript freshness, web install/typecheck/lint/tests/build/size
-# budget, the preview tests that need real tools (in a container), and the
+# budget, the preview tests that need real tools (in a container), the
+# container smoke test (hub and agent images enrolling over TLS), and the
 # end-to-end proofs (Range relay, video seek, 100k-row virtualized list, folder
 # upload probe, previews).
 #
 #   scripts/check.sh           everything
-#   scripts/check.sh --fast    skip cross builds, the preview tool tests in a
-#                              container and Playwright end-to-end tests
+#   scripts/check.sh --fast    skip cross builds, the preview tool tests and the
+#                              container smoke test (both build images) and
+#                              Playwright end-to-end tests
 #
 # Every step has a time limit (see run below); a step that hangs is stopped
 # and reported as failed.
@@ -124,6 +126,9 @@ run "cargo test" 2700 cargo test -q --workspace
 # Builds the tool image (ffmpeg, libvips, ImageMagick, pdfium, LibreOffice) and
 # runs the tool-dependent preview tests in it. Skips itself without docker.
 [ "$fast" = 1 ] || run "preview tool tests (container)" 2700 scripts/check-previews.sh
+# Builds the hub and agent images and runs them against each other: hub TLS,
+# container enrollment, health checks, reconnect. Skips itself without docker.
+[ "$fast" = 1 ] || run "container smoke test" 2700 scripts/check-containers.sh
 [ "$fast" = 1 ] || run "agent cross builds (windows, macos)" 1800 cross_build
 run "web install" 900 pnpm -C web install --frozen-lockfile
 run "web typecheck" 600 pnpm -C web typecheck

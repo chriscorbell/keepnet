@@ -1,5 +1,28 @@
 # System unit: /etc/systemd/system/keepnet-hub.service
-# Create the user first: useradd --system --home /var/lib/keepnet keepnet
+#
+# Setup (as root):
+#   useradd --system --home-dir /var/lib/keepnet --shell /usr/sbin/nologin keepnet
+#   install -m 0755 keepnet-hub /usr/local/bin/keepnet-hub
+#   mkdir -p /usr/local/share/keepnet && tar -xzf keepnet-web-<version>.tar.gz -C /usr/local/share/keepnet
+#   install -d /etc/keepnet
+#   $EDITOR /etc/keepnet/hub.toml   # see below
+#   systemctl daemon-reload && systemctl enable --now keepnet-hub
+#   sudo -u keepnet keepnet-hub user set-password --config /etc/keepnet/hub.toml   # the owner account
+#
+# /etc/keepnet/hub.toml (every setting is also a KEEPNET_* variable, see
+# docs/configuration.md; put variables in /etc/keepnet/hub.env if you prefer):
+#   listen     = "127.0.0.1:7340"
+#   public_url = "https://hub.example.lan"
+#   data_dir   = "/var/lib/keepnet"
+#   ui_dir     = "/usr/local/share/keepnet/web"
+#   # The hub's own HTTPS, instead of a reverse proxy (then public_url must be
+#   # https://, and the keepnet user must be able to read both files):
+#   # [tls]
+#   # cert = "/etc/keepnet/fullchain.pem"
+#   # key  = "/etc/keepnet/privkey.pem"
+#
+# The hub reloads a renewed certificate by itself, and on SIGHUP:
+#   systemctl reload keepnet-hub
 [Unit]
 Description=Keepnet hub
 After=network-online.target
@@ -9,14 +32,30 @@ Wants=network-online.target
 User=keepnet
 Group=keepnet
 ExecStart=/usr/local/bin/keepnet-hub serve --config /etc/keepnet/hub.toml
+ExecReload=/bin/kill -HUP $MAINPID
+# EnvironmentFile=-/etc/keepnet/hub.env
 Restart=always
 RestartSec=5
+# /var/lib/keepnet, owned by the user above and the only writable path.
 StateDirectory=keepnet
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/keepnet
+# Hardening. Previews run converters (ffmpeg, ImageMagick, ...) on files from
+# your machines, so keep the service locked down.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/keepnet
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+SystemCallArchitectures=native
+# Hardware video encoding needs /dev/dri, so PrivateDevices stays off. To use
+# it, add the render group: SupplementaryGroups=render (docs/previews.md).
+# SupplementaryGroups=render
 
 [Install]
 WantedBy=multi-user.target

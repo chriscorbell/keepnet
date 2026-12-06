@@ -18,6 +18,10 @@
 #
 # The image uses tini as its entrypoint, so converters that outlive a request
 # are reaped; no `docker run --init` needed.
+#
+# Multi-architecture images are built natively on each architecture and merged
+# (see .github/workflows/release.yml); the pdfium download and the build pick
+# the right architecture from TARGETARCH.
 
 ARG ALPINE_VERSION=3.23
 ARG RUST_VERSION=1.100
@@ -125,9 +129,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # `standard` is declared last so it is also what a build without --target gives.
 FROM tools AS hub-base
 ARG VERSION=dev
+# Set --build-arg SOURCE=<repository URL> to record where the image came from.
+ARG SOURCE=
 LABEL org.opencontainers.image.title="Keepnet hub" \
       org.opencontainers.image.description="Keepnet hub: one web interface for the files on all your machines" \
-      org.opencontainers.image.version="${VERSION}"
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="${SOURCE}"
 # uid/gid 10001, no login shell. `USER keepnet` (without a group) below also
 # loads its supplementary groups, so the video group (the card* nodes under
 # /dev/dri) works; the render nodes belong to a host-specific GID, so add that
@@ -147,8 +154,14 @@ USER keepnet
 WORKDIR /data
 VOLUME /data
 EXPOSE 7340
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD wget -q -O /dev/null "http://127.0.0.1:${KEEPNET_LISTEN##*:}/api/v1/session" || exit 1
+# `keepnet-hub healthcheck` reads the same settings as `serve` (listen port,
+# KEEPNET_TLS_CERT/KEEPNET_TLS_KEY) and probes the loopback address over HTTP
+# or, with the hub's own TLS on, HTTPS (without verifying the certificate), so
+# it works either way.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
+    CMD ["keepnet-hub", "healthcheck"]
+# SIGTERM (the default) stops the hub gracefully; tini passes it on.
+STOPSIGNAL SIGTERM
 ENTRYPOINT ["/sbin/tini", "--", "keepnet-hub"]
 CMD ["serve"]
 

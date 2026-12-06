@@ -1,0 +1,82 @@
+# Example Docker Compose file for a Keepnet agent: serves folders from a
+# storage appliance or a server to your hub. Change the placeholders (hub
+# address, uid/gid, paths) and run it in place, from the repository root (the
+# build context below is the repository root):
+#
+#   docker compose -f deploy/compose.agent.example.yaml build
+#   docker compose -f deploy/compose.agent.example.yaml up -d
+#   docker compose -f deploy/compose.agent.example.yaml logs -f
+#
+# To run a copy somewhere else, build or pull the image yourself and replace the
+# `build:` section with `image: <your image>`.
+#
+# First start: create a join token in the hub (the same one `keepnet-agent join`
+# takes) and put it in KEEPNET_JOIN_TOKEN below. The agent enrolls, keeps its credential in the
+# /config volume and ignores the token from then on; you can delete the
+# variable afterward. Tokens work once and expire after an hour.
+services:
+  keepnet-agent:
+    build:
+      context: ..          # the repository root, relative to this file
+      dockerfile: deploy/agent/Dockerfile
+    image: keepnet-agent:latest
+    restart: unless-stopped
+
+    # The agent can read exactly what this user can read, so run it as the
+    # user that owns the data (or a user that has read access to it). Find
+    # the numbers with `id <user>` or `stat -c '%u:%g' /srv/data/photos`.
+    # A read-only agent only needs read access; give write access only if you
+    # want the web interface to change files.
+    user: "1000:1000"
+    # Supplementary groups, by number, for data that is shared through a
+    # group (for example a group that can read the shared folders). The names
+    # of host groups mean nothing inside the container.
+    group_add:
+      - "1001"
+
+    environment:
+      # The hub's address, as every agent reaches it (see the hub's
+      # KEEPNET_PUBLIC_URL).
+      KEEPNET_HUB_URL: https://hub.example.lan
+      # First start only (see above).
+      KEEPNET_JOIN_TOKEN: kjt_replace_me
+      # If the hub's certificate is signed by your own CA, mount the CA's PEM
+      # (below) and point at it. Without it the agent trusts the system's CAs.
+      # KEEPNET_CA_CERT: /certs/ca.pem
+      # Folders the agent must never write to, whatever the hub asks. A list
+      # separated by ":" (inside the container: paths under /data). This adds
+      # to the config file's read_only_paths.
+      KEEPNET_READ_ONLY_PATHS: /data/backups
+      # Folders the search index covers (also ":" separated). Default: the
+      # agent's whole view of the file system. Set it so the index doesn't
+      # walk the container's own folders.
+      KEEPNET_INDEX_ROOTS: /data
+      # RUST_LOG: info
+
+    volumes:
+      # The agent's config file and credential. A named volume gets the right
+      # owner automatically, for any user. For a bind mount, make the host
+      # folder yours first: `chown 1000:1000 /srv/keepnet/agent`.
+      - keepnet-agent-config:/config
+      # - /srv/keepnet/agent:/config
+
+      # The folders to serve, under /data. Mount only what you want visible.
+      - /srv/data/photos:/data/photos
+      # A read-only mount: nothing in the container can change it, whatever
+      # the hub asks. (This is the strongest form of read-only.)
+      - /srv/data/backups:/data/backups:ro
+
+      # The CA that signed your hub's certificate, if you use one:
+      # - /srv/keepnet/certs/ca.pem:/certs/ca.pem:ro
+
+    # Hardening. The agent needs no privileges and doesn't write anywhere
+    # except /config.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # The image defines a health check (`keepnet-agent healthcheck`: healthy
+    # while the agent is connected to the hub or reconnecting). `docker ps`
+    # shows it.
+
+volumes:
+  keepnet-agent-config:
