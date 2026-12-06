@@ -6,7 +6,7 @@ import { apiLogin, browseUrl, waitForNodes } from "../e2e/helpers";
 import { FOLDER_10K, FOLDER_SMALL, RECORD_FIRST_ROWS, RUNS, ensure10kFolder, summarize } from "./support";
 
 /** Lazy chunks: viewers, editors, the admin pages. None may load for a plain folder view. */
-const VIEWER_CHUNKS = /PdfViewer|TextViewer|MarkdownViewer|pdf\.worker|pdfjs|codemirror|MediaViewer|VideoPlayer|AudioPlayer|AdminPage/i;
+const VIEWER_CHUNKS = /PdfViewer|TextViewer|MarkdownViewer|pdf\.worker|pdfjs|codemirror|MediaViewer|VideoPlayer|AudioPlayer|hls|AdminPage/i;
 
 interface Run {
   rowsAt: number;

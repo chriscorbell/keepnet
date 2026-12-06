@@ -5,9 +5,9 @@ below can be reproduced (and compared after a change) on any machine.
 
 | What | Target | Measured | |
 | --- | --- | --- | --- |
-| List a 10,000-entry folder on a LAN | under 300 ms | 20 ms median, 33 ms p95 through the API; 44 ms in the browser | pass |
-| UI ready, cold load, on a LAN | under 1 s | 98 ms median (small folder), 173 ms (10,000-entry folder) | pass |
-| Initial JavaScript | under 300 KB gzipped, viewers on demand | 127 KiB on the wire, one script; viewers load only when opened | pass |
+| List a 10,000-entry folder on a LAN | under 300 ms | 20 ms median, 33 ms p95 through the API; 36 ms in the browser | pass |
+| UI ready, cold load, on a LAN | under 1 s | 101 ms median (small folder), 175 ms (10,000-entry folder) | pass |
+| Initial JavaScript | under 300 KB gzipped, viewers on demand | 128 KiB on the wire, one script; viewers load only when opened | pass |
 | Search over 5 million indexed entries | under 100 ms | median 5 ms, p95 69 ms, slowest query 94 ms | pass, thin margin on a few queries |
 | Thumbnail after scrolling into view, uncached | about 500 ms | 90 ms image, 290 ms video poster, 7 ms PDF (hub side) | pass |
 | Cached thumbnail | immediate | 0-1 ms from the hub; none from the browser's cache | pass |
@@ -77,10 +77,10 @@ The test client does not ask for gzip, so it also moves the uncompressed body: o
 the body alone adds about 13 ms, and the browser's compressed transfer adds far less.
 
 **In the browser** (`scripts/bench-web.sh`, listing spec; release hub): from navigation to the
-first rows of a 10,000-entry folder, with a warm HTTP cache, takes 93 ms median (p95 98 ms), of
-which the list request is 34 ms. Opening that folder by double-clicking it inside the running
-app takes 72 ms median to its first rows (p95 84 ms). A 100,000-entry folder shows its first
-rows after 680 ms median (it is a virtualized list, so only the visible rows render; most of
+first rows of a 10,000-entry folder, with a warm HTTP cache, takes 99 ms median (p95 110 ms), of
+which the list request is 36 ms. Opening that folder by double-clicking it inside the running
+app takes 74 ms median to its first rows (p95 97 ms). A 100,000-entry folder shows its first
+rows after 726 ms median (it is a virtualized list, so only the visible rows render; most of
 the time is likely the listing itself, which is roughly ten times the size of the 10,000-entry
 one).
 
@@ -101,16 +101,16 @@ before any page script runs, so it is measured in the page's own clock from navi
 
 | | small folder | 10,000-entry folder |
 | --- | --- | --- |
-| first contentful paint | 80 ms median, 96 ms p95 | 84 ms, 100 ms |
-| first rows in the DOM | 98 ms median, 116 ms p95, 120 ms max | 173 ms, 197 ms, 202 ms |
-| of which the list request | 5 ms | 44 ms (p95 49 ms) |
-| JavaScript on the wire | 127.3 KiB, one script | 127.3 KiB, one script |
-| all requests | 137 KiB | 240 KiB |
+| first contentful paint | 84 ms median, 88 ms p95 | 80 ms, 116 ms |
+| first rows in the DOM | 101 ms median, 121 ms p95, 123 ms max | 175 ms, 223 ms, 274 ms |
+| of which the list request | 5 ms | 46 ms (p95 65 ms) |
+| JavaScript on the wire | 128.3 KiB, one script | 128.3 KiB, one script |
+| all requests | 138 KiB | 241 KiB |
 
 **Initial JavaScript.** `pnpm -C web size` (`web/scripts/check-size.mjs`) adds up the gzip
-size of the entry script and its `modulepreload` links: 126.7 KiB, against a limit of
+size of the entry script and its `modulepreload` links: 127.8 KiB, against a limit of
 300 KiB. The Playwright run reports the bytes that really crossed the wire, which agree
-(127.3 KiB). It also fails the run if a viewer chunk loads on a plain folder view.
+(128.3 KiB). It also fails the run if a viewer chunk loads on a plain folder view.
 
 **Viewers are split out.** Only `index-*.js` loads on a cold folder view. These chunks exist
 in the build and load when the matching viewer opens:
@@ -121,6 +121,7 @@ in the build and load when the matching viewer opens:
 | `pdf.worker` | 1,272 kB | 379 kB |
 | `TextViewer` (CodeMirror) | 367 kB | 118 kB |
 | `MarkdownViewer` | 91 kB | 31 kB |
+| `hls.light` (adaptive video) | 362 kB | 115 kB |
 | `AdminPage` | 25 kB | 8 kB |
 | one chunk per CodeMirror language | 5-40 kB | |
 
@@ -268,7 +269,7 @@ described a number nobody downloaded.
 
 | | before | after |
 | --- | ---: | ---: |
-| entry script on the wire | 411.6 KiB | 127.3 KiB |
+| entry script on the wire | 411.6 KiB | about 128 KiB |
 | transfer time of it at 100 Mbit/s (computed) | 34 ms | 10 ms |
 | transfer time at 10 Mbit/s (computed) | 337 ms | 104 ms |
 
@@ -293,7 +294,7 @@ Nothing else missed its target, so nothing else was changed.
 
 - **Listing** is dominated by the agent's `lstat` of every entry and by JSON size (about
   160 bytes per entry). A listing of 100,000 entries is roughly 15 MB and the browser's first
-  rows take about 680 ms: virtualizing the list keeps rendering cheap, but the whole listing still
+  rows take about 730 ms: virtualizing the list keeps rendering cheap, but the whole listing still
   crosses the wire before the first row shows. Streaming a listing in pages would cut that
   if 100,000-entry folders matter.
 - **Search** is fast because most queries hit the trigram index. The slowest are two-term
