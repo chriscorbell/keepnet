@@ -36,7 +36,7 @@ its actual size. Every control is at least 44 px.
 | Audio | The browser's own player, or HLS made on demand (AAC in fMP4 segments); cover art as the thumbnail | ffmpeg and ffprobe |
 | PDF | pdf.js in the page with text selection, find and zoom; first-page thumbnails | pdfium for thumbnails only |
 | Word, Excel, PowerPoint, OpenDocument | Converted to PDF by LibreOffice (cached), then shown with pdf.js | LibreOffice (`full` image) |
-| Text, code, JSON, YAML, logs, Markdown | CodeMirror 6 with syntax highlighting; Markdown rendered and sanitized, with a source toggle. Loaded in 512 KiB chunks; read-only for now. | nothing |
+| Text, code, JSON, YAML, logs, Markdown | CodeMirror 6 with syntax highlighting; Markdown rendered and sanitized, with a source toggle. Loaded in 512 KiB chunks. Editable up to 2 MiB (saved only if the file hasn't changed on disk since it was opened); larger files open read-only. | nothing |
 | Files with no extension | Opened as text if the first 8 KiB look like text | nothing |
 | Anything else | A metadata panel and a download button | nothing |
 
@@ -191,7 +191,7 @@ hostile-input-facing:
   maximum output file size (`RLIMIT_FSIZE`), a memory limit and lower priority. The
   memory limit is an address-space limit for libvips, ImageMagick and the pdfium
   worker, and a heap limit (`RLIMIT_DATA`) for ffmpeg and LibreOffice, which map large
-  regions they never touch. Every converter also gets `oom_score_adj` 1000, so under
+  regions they never touch (LibreOffice gets twice `memory_limit_mb`). Every converter also gets `oom_score_adj` 1000, so under
   memory pressure the kernel kills a converter before it kills the hub. Files over
   `max_input_mb` (images, PDFs) or `office_max_input_mb` aren't converted. Only a few
   conversions run at once, and transcodes beyond `max_transcodes` get a "busy, try
@@ -220,7 +220,7 @@ hostile-input-facing:
   sanitized with DOMPurify: no scripts, styles, frames, forms or event handlers,
   no `javascript:` links, remote images are blocked, and links open in a new tab
   with `rel="noopener noreferrer"`.
-- **Read-only for now.** Quick look never writes to a file.
+- **Writes only through the text editor.** Quick look changes a file only when you save an edit in the text viewer: the hub sends the new text to the node's agent, which replaces the file atomically, and refuses (`412 stale`) if the file changed since it was opened. Every other viewer is read-only.
 
 ## Limits and defaults
 
@@ -235,9 +235,9 @@ hostile-input-facing:
 | Memory limit for image and PDF converters | 2048 MB | `memory_limit_mb` |
 | Simultaneous transcodes | 2 | `max_transcodes` |
 | Simultaneous thumbnail conversions | half the CPUs, 1 to 4 | `thumbnail_workers` |
-| Office conversions at once | 1 | fixed |
+| Office conversions at once | 1, and at most 4 more may wait; beyond that the hub answers `429` | fixed |
 | Text loaded per request | 512 KiB | fixed |
-| Largest text file that will be editable (later milestone) | 2 MiB | fixed |
+| Largest text file that is editable (larger ones open read-only) | 2 MiB | fixed |
 | Preview cache | 10 GB | `preview_cache_mb` |
 
 ## Known limits

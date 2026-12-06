@@ -28,7 +28,8 @@ pub struct Config {
     /// restore, purge, uploads, the last steps of a transfer) before it
     /// closes the node connections anyway (`KEEPNET_SHUTDOWN_GRACE_SECS`).
     pub shutdown_grace_secs: u64,
-    /// Enables `/api/v1/dev/*`.
+    /// Reports `dev_mode: true` in `GET /api/v1/session` and logs a warning at
+    /// startup. No other behavior changes; `scripts/dev.sh` sets it.
     pub dev_mode: bool,
     /// Drop `Secure` from cookies even when `public_url` is not loopback http.
     pub insecure_cookies: bool,

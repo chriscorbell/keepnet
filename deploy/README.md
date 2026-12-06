@@ -60,10 +60,10 @@ docker run -d --name keepnet-hub -p 127.0.0.1:7340:7340 \
   -v keepnet-data:/data keepnet-hub:dev
 ```
 
-**Data volume.** `/data` holds the database, sessions and the preview cache.
+**Data volume.** `/data` holds the database (`keepnet.db`, with the owner account, nodes and sessions), the file index (`index.db`) and the preview cache.
 A named volume gets the right owner automatically; for a bind mount, make the
 folder belong to uid and gid 10001 first (`chown 10001:10001 /srv/keepnet/hub`).
-Back up the whole folder (stop the hub first, or use SQLite's own backup).
+Back up `keepnet.db*` with the hub stopped; `index.db` and the previews rebuild on their own (see [docs/self-hosting.md](../docs/self-hosting.md#backups)).
 
 **HTTPS.** Either put a reverse proxy in front (the hub then speaks plain HTTP
 to it; set `KEEPNET_PUBLIC_URL` to the proxy's `https://` address) or give the
@@ -91,7 +91,10 @@ render node. See [docs/previews.md](../docs/previews.md#hardware-video).
 Docker's default stop timeout is 10 s: use `--stop-timeout 40` (Compose:
 `stop_grace_period: 40s`, as in `compose.example.yaml`).
 
-Build arguments: `ALPINE_VERSION`, `HW_PACKAGES` (VAAPI drivers; set it to an empty
+Build arguments: `ALPINE_VERSION`, `RUST_VERSION`, `NODE_VERSION` and
+`PNPM_VERSION` (the base image and the toolchains the build uses),
+`TOOL_PACKAGES` (the preview tools, as Alpine packages), `OFFICE_PACKAGES`
+(what the `full` image adds), `HW_PACKAGES` (VAAPI drivers; set it to an empty
 string for none, or to the Intel drivers alone to save about 200 MB), `VERSION`
 and `SOURCE` (image labels). `PDFIUM_RELEASE` and the `PDFIUM_SHA256_*` sums next
 to it pin the pdfium download; the build checks the archive against the sum before

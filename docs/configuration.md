@@ -3,18 +3,23 @@
 ## Hub
 
 The hub reads a TOML file (`keepnet-hub serve --config hub.toml`, or the path in
-`KEEPNET_CONFIG`). Every key can be overridden with an environment variable.
+`KEEPNET_CONFIG`). Most keys can be overridden with an environment variable; the
+exceptions are the six `[previews]` keys with no variable in the table below. A
+variable that is empty or only spaces counts as unset. Boolean variables take
+`1`, `true`, `yes` or `on`, and `0`, `false`, `no` or `off`; anything else stops
+the hub at startup. The hub also refuses a config file with a key it doesn't
+know, in any table.
 
 | Key | Env var | Default | Meaning |
 | --- | --- | --- | --- |
-| `listen` | `KEEPNET_LISTEN` | `127.0.0.1:7340` | Address and port to listen on. Use `0.0.0.0:7340` in a container. |
-| `public_url` | `KEEPNET_PUBLIC_URL` | `http://127.0.0.1:7340` | The URL browsers and agents use to reach the hub. Shown in join commands. |
+| `listen` | `KEEPNET_LISTEN` | `127.0.0.1:7340` | Address and port to listen on, as an IP address and port (not a host name). Use `0.0.0.0:7340` in a container. |
+| `public_url` | `KEEPNET_PUBLIC_URL` | `http://127.0.0.1:7340` | The URL browsers and agents use to reach the hub. Shown in join commands. Must start with `http://` or `https://`. |
 | `data_dir` | `KEEPNET_DATA_DIR` | `./data` | Holds the SQLite databases, `keepnet.db` (accounts, nodes, settings, audit log) and `index.db` (the file index), and the preview cache (`previews/`). |
 | `ui_dir` | `KEEPNET_UI_DIR` | `./web/dist` if present | The built web UI. |
 | `preview_cache_mb` | `KEEPNET_PREVIEW_CACHE_MB` | `10240` | Preview cache size limit in MB. The least recently used previews are removed when it's exceeded. |
 | `trash_days` | `KEEPNET_TRASH_DAYS` | `30` | Days trashed items are kept. Once an hour the hub asks every online node to delete older ones. `0` keeps them until you empty the trash. |
 | `shutdown_grace_secs` | `KEEPNET_SHUTDOWN_GRACE_SECS` | `30` | How long a shutdown waits for file changes already running (trash, restore, purge, uploads, the last steps of a transfer item) before it closes the node connections. A change cut off at the limit can be repeated; the Activity page shows what completed. Give your service manager or container runtime a longer stop timeout (see [Stopping](self-hosting.md#stopping-the-hub)). |
-| `dev_mode` | `KEEPNET_DEV_MODE` | `false` | Enables development-only endpoints. Never enable it in a real deployment. |
+| `dev_mode` | `KEEPNET_DEV_MODE` | `false` | Reports `dev_mode: true` in the session info and logs a warning at startup. Used by `scripts/dev.sh`. Never enable it in a real deployment. |
 | `insecure_cookies` | `KEEPNET_INSECURE_COOKIES` | `false` | Drops the `Secure` cookie flag. Happens automatically when `public_url` is plain HTTP on a loopback address. |
 | `trust_forwarded_for` | `KEEPNET_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for the client IP (login rate limiting, audit log) when behind a reverse proxy. The hub uses the last entry, the one your proxy appends. Leave it off without a proxy (including with the hub's own `[tls]`), or clients can spoof their address. |
 | `[tls]` `cert` | `KEEPNET_TLS_CERT` | unset | PEM certificate chain (leaf first). Set with `key` to make the hub serve HTTPS itself. See [HTTPS](#https). |
@@ -22,6 +27,8 @@ The hub reads a TOML file (`keepnet-hub serve --config hub.toml`, or the path in
 | `[transfers]` `max_active` | `KEEPNET_TRANSFERS_MAX_ACTIVE` | `4` | Files copied between nodes at the same time, across every job. At least 1. |
 | `[transfers]` `per_node` | `KEEPNET_TRANSFERS_PER_NODE` | `2` | Files copied at the same time that involve any one node, as source or destination. At least 1. |
 | `[transfers]` `max_bytes_per_sec` | `KEEPNET_TRANSFERS_MAX_BYTES_PER_SEC` | `0` | Bandwidth limit for all copies between nodes together, in bytes per second. `0` is unlimited. |
+
+Log verbosity follows `RUST_LOG` (`info` by default; `debug` for more).
 
 Example:
 
@@ -83,15 +90,15 @@ on `PATH`. See [previews.md](previews.md) for what each one does.
 | `magick` | `KEEPNET_MAGICK` | `magick` | ImageMagick 7's `magick` command: camera RAW and PSD. |
 | `soffice` | `KEEPNET_SOFFICE` | `soffice` | LibreOffice: Word, Excel, PowerPoint and OpenDocument files. |
 | `pdfium_lib` | `KEEPNET_PDFIUM_LIB` | searched | Path to `libpdfium.so` for PDF thumbnails. When set, only that file is tried (if it doesn't work, PDF thumbnails are off and the reason is shown). Unset: looks in `/usr/lib`, `/usr/local/lib`, `/opt/pdfium/lib` and next to the hub binary. The container images set it. |
-| `hw_accel` | `KEEPNET_HW_ACCEL` | `auto` | Hardware video encoding: `auto` (try VAAPI, then QSV, at startup), `vaapi` or `qsv` (try only that one), or `none` (software only). A hardware encoder that doesn't work falls back to software. The container images have VAAPI drivers but no QSV (VPL) runtime, so on Intel they use VAAPI. In a container the render node also needs `--device /dev/dri` and the host's render group ID, see [previews.md](previews.md#hardware-video). |
+| `hw_accel` | `KEEPNET_HW_ACCEL` | `auto` | Hardware video encoding: `auto` (try VAAPI, then QSV, at startup), `vaapi` or `qsv` (try only that one), or `none` (software only); any other value stops the hub at startup. A hardware encoder that doesn't work falls back to software. The container images have VAAPI drivers but no QSV (VPL) runtime, so on Intel they use VAAPI. In a container the render node also needs `--device /dev/dri` and the host's render group ID, see [previews.md](previews.md#hardware-video). |
 | `vaapi_device` | `KEEPNET_VAAPI_DEVICE` | first `/dev/dri/renderD*` | The VAAPI render node. |
-| `max_transcodes` | `KEEPNET_MAX_TRANSCODES` | `2` | Video transcodes that may run at once. More requests wait briefly, then get a "busy" answer. |
+| `max_transcodes` | `KEEPNET_MAX_TRANSCODES` | `2` | Video transcodes that may run at once. At least 1. More requests wait briefly, then get a "busy" answer. |
 | `thumbnail_workers` | | `0` | Thumbnails made at once. `0`: half the CPUs, between 1 and 4. |
 | `max_input_mb` | | `512` | Largest image or PDF the hub downloads to convert or thumbnail. |
 | `office_max_input_mb` | | `100` | Largest Office file the hub converts. |
 | `timeout_secs` | | `60` | Time limit for one image or PDF conversion. |
 | `office_timeout_secs` | | `120` | Time limit for one Office conversion. |
-| `memory_limit_mb` | | `2048` | Memory limit for converter processes: an address-space limit for libvips, ImageMagick and the pdfium worker, and a heap limit for ffmpeg and LibreOffice. |
+| `memory_limit_mb` | | `2048` | Memory limit for converter processes: an address-space limit for libvips, ImageMagick and the pdfium worker, and a heap limit for ffmpeg. LibreOffice's heap limit is twice this value (4096 MB by default). |
 
 Example:
 
@@ -154,7 +161,13 @@ agents:
   (a trailing `/` matches folders only), `*.tmp` (a name anywhere), `/srv/data/scratch`
   (a full path), `~/Library/Caches` (under the agent user's home folder). `*` and
   `?` match within one path segment. Lines starting with `#` are comments.
-  Matching ignores case on Windows and macOS agents.
+  Matching ignores case on Windows and macOS agents. A list holds at most 500
+  patterns of 1,024 bytes each.
+  A new hub starts with these patterns: `node_modules/`, `.git/`, `.hg/`, `.svn/`,
+  `target/`, `__pycache__/`, `.cache/`, `.pytest_cache/`, `.mypy_cache/`,
+  `.tox/`, `.gradle/`, `.next/`, `.venv/`, `.Trash-*/`, `.keepnet-trash/`,
+  `.keepnet-partial*`, `~/Library/Caches`, `$Recycle.Bin/`,
+  `System Volume Information/`, `.DS_Store` and `Thumbs.db`.
 - **Network mounts** (per node): NFS, SMB and other network filesystems are left
   out by default, so a share mounted on several machines isn't indexed several
   times. Turn a mount on for the one node that should index it. Network mounts
@@ -269,6 +282,10 @@ rescan_interval_mins = 60   # how often unwatched folders and opted-in network m
 full_scan_hours = 24        # full rescan interval, to catch anything the watcher missed
 ```
 
+`max_watches`, `rescan_interval_mins` and `full_scan_hours` must each be at least
+1, and every entry in `roots` must be an absolute path; the agent refuses to start
+otherwise.
+
 By default the agent indexes every local filesystem its user can read, minus
 pseudo and temporary filesystems (proc, sysfs, tmpfs, cgroup, ...), container
 overlay layers, network mounts that weren't opted in, and the ignore list. It
@@ -306,4 +323,3 @@ read_only_paths = ["/srv/data/archive"]
 trash_roots = ["/srv/data"]
 ```
 
-Log verbosity follows `RUST_LOG` (default `info`).

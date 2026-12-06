@@ -175,6 +175,10 @@ agent caches the last settings it received, so a restarted agent can work before
 the hub is reachable. Machine-level knobs (turning indexing off, roots, watch cap,
 rescan intervals) are in the agent's config file instead.
 
+When the owner asks for a full rescan of a node (`POST /api/v1/index/nodes/{id}/rescan`),
+the hub sends `{"op":"index","index_op":"full_rescan"}`; the agent acknowledges
+at once and starts a full walk.
+
 ## File management (`fs.write` capability)
 
 Requests are `{"op":"write","write_op":...}`, answered with
@@ -273,7 +277,7 @@ may take a long time. The destination therefore waits for it for up to six hours
 (the hub ends the pull at once if the source fails, and a lost hub connection
 cancels the request), while the usual 60 seconds apply between pieces of the body.
 The hub allows the destination a claim deadline of ten minutes plus the time to read
-the part it already has at 20 MB/s.
+the part it already has at 20 MiB/s.
 
 Folders are walked with `tree` first and copied file by file into the stage; the
 folder appears under its real name only when every file in it is verified.
@@ -353,36 +357,136 @@ into place or deleted.
 
 The hub's JSON API lives under `/api/v1`; route constants are in
 `crates/keepnet-proto/src/routes.rs` and request/response types in
-`crates/keepnet-proto/src/api`. Every request that changes something must send the
-header `x-keepnet-csrf: 1`.
+`crates/keepnet-proto/src/api`. Every route except `GET /session`, `POST /setup` and
+`POST /login` needs the session cookie (`401 unauthorized` without it). Every request
+that changes something (`POST`, `PUT`, `PATCH`, `DELETE`) must send the header
+`x-keepnet-csrf: 1` (`403 csrf_required` without it). `{node}` is a node's name,
+`{id}` an id, and `{*path}` a wire path without its leading `/`, each segment
+percent-encoded. A `path` query parameter holds a full wire path.
 
-Search: `GET /api/v1/search?q=<terms>&node=<name>&kind=image&min_size=...&max_size=...&modified_after=<ms>&modified_before=<ms>&limit=50`
-(`node` and `kind` repeat). Every whitespace-separated term must occur in the
-entry's path. Results are ranked exact name, name prefix, substring, then path
-match, newest first within each, and include offline nodes marked `online: false`.
-Terms shorter than three characters only match at the start of a name.
-Index status and settings are under `/api/v1/index/...` (see `routes.rs`).
+Errors are JSON, `{"code":"not_found","message":"...","retry_after_ms":...}`
+(`retry_after_ms` only for `rate_limited`), with the HTTP status the code maps to
+([error codes](#error-codes)). The tables below name the statuses a route is known
+for, besides the general ones: `400 invalid_request` for a bad parameter or body,
+`401`, and `404 node_not_found` for an unknown `{node}`.
 
-File management (all `POST` with JSON unless noted; batches take up to 1,000 paths
-and answer per item with `done`, `conflict`, `skipped` or `failed`):
+### Session
 
 | Route | Purpose |
 | --- | --- |
-| `/api/v1/nodes/<node>/mkdir`, `/rename` | New folder, rename in place. |
+| `GET /api/v1/session` | Works signed out: `{setup_required, user, version, dev_mode}`. |
+| `POST /api/v1/setup` | First run only: `{username, password}` (at least 10 characters) creates the owner and signs in. `409 already_set_up` afterwards. |
+| `POST /api/v1/login` | `{username, password}`. `428 setup_required` before setup, `401 unauthorized` for a wrong pair, `429 rate_limited` with `retry_after_ms` after repeated failures. |
+| `POST /api/v1/logout`, `/logout-all` | End this session, or every session of the owner. `204`. |
+
+### Nodes and bytes
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/nodes` | Every node with its online state, last-seen time, operating system, agent version, revoked flag and volumes. |
+| `GET /api/v1/nodes/{node}/list?path=` | A folder's entries. While the node is offline the listing comes from the index with `cached: true`; a folder the index doesn't hold is `503 node_offline`. At most 2,000,000 entries. |
+| `GET /api/v1/nodes/{node}/stat?path=` | One entry. `404 not_found` if it doesn't exist. |
+| `GET /api/v1/nodes/{node}/raw/{*path}` | The file's bytes, with `Range` support (`206`, or `416 range_not_satisfiable`). Served inline; `?download=1` forces `Content-Disposition: attachment`, and types that could run script are always attachments. A folder is `400 is_a_directory`. |
+| `GET /api/v1/nodes/{node}/zip?path=<p>&path=<p>&name=<zip name>` | Files and folders (recursive) as a zip streamed on the fly. At most 10,000 `path` values. Files that couldn't be added are listed in a `KEEPNET-ERRORS.txt` entry. |
+
+### Previews
+
+Details, limits and caching are in [previews.md](previews.md#how-previews-are-made-and-cached);
+HLS is in [previews.md](previews.md#transcoded-video-and-audio-hls). `v` is
+`<size>-<mtime_ms>` from the listing.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/previews/capabilities` | The tools the hub found, what they enable, what is disabled and why, and limits such as `text_chunk_bytes` and `text_edit_max_bytes`. |
+| `GET /api/v1/nodes/{node}/preview/info?path=` | The file's entry, how to show it (`kind`), and for video and audio what ffprobe found. |
+| `GET /api/v1/nodes/{node}/thumb/{*path}?v=` | A thumbnail (`image/webp` or `image/jpeg`), cacheable for a year. `501 unsupported` for a type the hub can't thumbnail. |
+| `GET /api/v1/nodes/{node}/preview/image/{*path}?v=` | HEIC, RAW, TIFF and PSD converted to WebP. |
+| `GET /api/v1/nodes/{node}/preview/pdf/{*path}?v=` | An Office or OpenDocument file converted to PDF, with `Range` support. `429 rate_limited` when too many conversions are waiting. |
+| `GET /api/v1/nodes/{node}/preview/stream/{*path}?start=<seconds>` | Video or audio transcoded to fragmented MP4 from `start`. Not seekable. `429 rate_limited` at the transcode limit. |
+| `GET /api/v1/nodes/{node}/preview/hls/{*path}` | Video or audio as HLS: the playlist, or with `?v=&p=sw\|vaapi\|qsv\|audio&part=init\|<n>` the init or a media segment. `409 conflict` if the file changed (reload the playlist), `429 rate_limited` when the hub is busy. |
+
+### Search and index
+
+Search: `GET /api/v1/search?q=<terms>&node=<name>&kind=image&min_size=...&max_size=...&modified_after=<ms>&modified_before=<ms>&limit=50`
+(`node` and `kind` repeat; `kind` is a file category such as `image`, `video`,
+`document`). `limit` is 1 to 200 (default 50) and `q` at most 256 characters. An
+empty `q` is allowed when at least one filter is set; results are then the most
+recently modified matches. Every whitespace-separated term must occur in the
+entry's path. Results are ranked exact name, name prefix, substring, then path
+match, newest first within each, and include offline nodes marked `online: false`.
+Terms shorter than three characters only match at the start of a name.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/index/status` | Each node's last `index_status` (phase, walk progress, errors). |
+| `GET /api/v1/index/settings` | The ignore list (and the defaults, for "restore defaults") and each node's network-mount choices. |
+| `PUT /api/v1/index/settings/ignore` | `{ignore: [pattern, ...]}` replaces the list (at most 500 patterns of 1,024 bytes; `400 invalid_request` names a bad one) and pushes it to the agents. Answers with the settings. |
+| `PUT /api/v1/index/nodes/{id}/network-mounts` | `{enabled: [mount path, ...]}`: the network mounts this node indexes. Answers with the settings. |
+| `POST /api/v1/index/nodes/{id}/rescan` | Ask the node's agent for a full rescan. `204`; `503 node_offline`; `501 unsupported` for an agent without `index`. |
+
+### File management
+
+All `POST` with JSON unless noted. Every one needs the node online with an agent
+that supports `fs.write` (`503 node_offline`, `501 unsupported`) and is recorded in
+the audit log. Batches take up to 1,000 paths and answer per item with `done`,
+`conflict`, `skipped` or `failed`.
+
+| Route | Purpose |
+| --- | --- |
+| `/api/v1/nodes/<node>/mkdir`, `/rename` | New folder, rename in place. `409 conflict` for a taken name. |
 | `/api/v1/nodes/<node>/copy`, `/move` | `{sources, dest_dir, conflict}` within one node. |
-| `/api/v1/nodes/<node>/trash`, `/delete` | `{paths}`: to the trash, or permanently. |
+| `/api/v1/nodes/<node>/trash`, `/delete` | `{paths}`: to the trash, or permanently. An item whose filesystem has no trash fails with `cannot_trash`. |
 | `GET /api/v1/trash` | Every node's trash (offline nodes listed without items). |
 | `/api/v1/nodes/<node>/trash/restore`, `/trash/purge`, `/trash/empty` | Restore or purge `{ids}`, or empty the node's trash. |
 | `POST /api/v1/nodes/<node>/uploads` | Start an upload: `{dir, relative_path, size, mtime_ms, conflict}`. `relative_path` may contain folders, which are created. |
-| `PUT /api/v1/uploads/<id>?offset=<n>` | One chunk (the body, with `Content-Length`). A wrong offset is `416`. |
-| `GET` / `DELETE /api/v1/uploads/<id>` | The confirmed offset (to resume after an error), or cancel. |
+| `PUT /api/v1/uploads/<id>?offset=<n>` | One chunk (the body, with `Content-Length`; the UI sends 8 MiB). A wrong offset is `416`. |
+| `GET` / `DELETE /api/v1/uploads/<id>` | The confirmed offset (to resume after an error), or cancel (`204`). |
 | `POST /api/v1/uploads/<id>/finish` | Finish, optionally with a new conflict mode. |
-| `PUT /api/v1/nodes/<node>/text?path=..&base_size=..&base_mtime_ms=..` | Save a quick text edit (the body is the new text). `base_size` and `base_mtime_ms` are required unless `force=true`; a file that changed since it was opened is refused with `412 stale`. |
-| `/api/v1/pins`, `/api/v1/recent` | Pinned folders and recent files, stored on the hub. |
-| `GET /api/v1/audit?action=file.&node=..&result=error&q=..&before=..` | The audit log, newest first, with filters. |
+| `PUT /api/v1/nodes/<node>/text?path=..&base_size=..&base_mtime_ms=..` | Save a quick text edit (the body is the new text, at most 2 MiB). `base_size` and `base_mtime_ms` are required unless `force=true`; a file that changed since it was opened is refused with `412 stale`. |
 
 Upload sessions are kept for 7 days without activity, so an interrupted upload
 resumes from the last confirmed byte instead of starting over.
+
+### Library and audit
+
+| Route | Purpose |
+| --- | --- |
+| `GET` / `POST /api/v1/pins` | Pinned folders, stored on the hub; `POST {node, path}` pins one. |
+| `DELETE /api/v1/pins/{id}` | Unpin (`204`; `404 not_found`). |
+| `GET /api/v1/recent?limit=` | Recent files, newest first; `limit` 1 to 200, default 50. |
+| `POST /api/v1/recent` | Record one: `{node, path, action}` with `opened`, `previewed` or `downloaded` (`204`). |
+| `DELETE /api/v1/recent` | Clear the list (`204`). |
+| `GET /api/v1/audit?action=file.&node=..&result=error&q=..&limit=..&before=..` | The audit log, newest first, with filters (`result` is `ok` or `error`). `limit` is 1 to 500 (default 100); `before` is an entry id, for the next page. The Activity page uses this one. |
+
+### Admin
+
+| Route | Purpose |
+| --- | --- |
+| `POST /api/v1/admin/join-tokens` | `{node_name?, reenroll_node_id?}` answers `{token, expires_at_ms, join_command}`. With `reenroll_node_id`, joining replaces that node's credential. |
+| `PATCH /api/v1/admin/nodes/{id}` | `{name}` renames a node. `409 conflict` if the name is taken. |
+| `POST /api/v1/admin/nodes/{id}/revoke` | Revoke the agent's credential and disconnect it. |
+| `DELETE /api/v1/admin/nodes/{id}` | Remove the node and its index (`204`). The admin page offers it for revoked nodes. |
+| `GET /api/v1/admin/audit?limit=&before=` | The audit log without filters, same paging as `/audit`. The admin page's audit table uses this one. |
+
+### Error codes
+
+| `code` | HTTP | When |
+| --- | --- | --- |
+| `invalid_request`, `not_a_directory`, `is_a_directory` | 400 | A malformed request, or the wrong kind of path. |
+| `unauthorized`, `invalid_token` | 401 | Not signed in, or a join token that is unknown, used or expired. |
+| `forbidden`, `csrf_required`, `permission_denied`, `read_only_path` | 403 | Not allowed: missing CSRF header, the OS refused, or the path is read-only on the agent. |
+| `not_found`, `node_not_found` | 404 | The file, folder or node doesn't exist. |
+| `conflict`, `already_set_up`, `cannot_trash` | 409 | Name taken, a job in the wrong state, setup already done, or no trash on that filesystem. |
+| `stale` | 412 | The file changed since the editor loaded it. |
+| `range_not_satisfiable` | 416 | A bad `Range`, or an upload chunk at the wrong offset. |
+| `setup_required` | 428 | Sign in before the owner exists. |
+| `rate_limited` | 429 | Too many attempts or too much work at once; see `retry_after_ms`. |
+| `cancelled` | 499 | The request was cancelled. |
+| `io`, `internal`, `hash_mismatch` | 500 | Another I/O error, a bug, or a copy that failed verification. |
+| `unsupported` | 501 | The agent or hub can't do this. |
+| `node_offline` | 503 | The node's agent isn't connected. |
+| `timeout` | 504 | The agent didn't answer in time. |
+| `no_space` | 507 | The disk is full. |
 
 ### Transfers between nodes
 
@@ -405,5 +509,6 @@ A job is `queued`, `running`, `paused`, `waiting_node` (a node it needs is offli
 folders, `checking` what was already copied (resuming), copying, verifying,
 finishing or moving the source to the trash. Each source path is an item with its
 own status, byte and file counts, the final `dest` path, and for a move whose
-source stayed in place, `source_kept` with the reason. Every item's result is in
+source stayed in place, `source_kept` with the reason. A folder item lists at most 20 of its
+files that failed. Every item's result is in
 the audit log as `transfer.copy` or `transfer.move`.

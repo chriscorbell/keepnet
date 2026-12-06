@@ -49,7 +49,9 @@ carry `Secure`. [self-hosting.md](self-hosting.md#https) covers the options.
 ## What the hub does
 
 - One owner account. Passwords are hashed with Argon2id. Failed logins are
-  rate-limited per client and per username with increasing delays.
+  rate-limited per client and per username: the first three failures cost nothing,
+  then each attempt must wait twice as long as the one before (1 s, 2 s, 4 s, up
+  to 60 s), and the count resets after 15 minutes without a failure.
 - Sessions are random tokens stored hashed, in `HttpOnly`, `Secure`,
   `SameSite=Strict` cookies that last 30 days and renew with use. "Sign out
   everywhere" ends all of them.

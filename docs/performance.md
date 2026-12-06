@@ -1,13 +1,13 @@
 # Performance
 
-Keepnet has six performance targets. Each one has a script that measures it, so the numbers
+Keepnet has a set of performance targets, listed below. Each one has a script that measures it, so the numbers
 below can be reproduced (and compared after a change) on any machine.
 
 | What | Target | Measured | |
 | --- | --- | --- | --- |
 | List a 10,000-entry folder on a LAN | under 300 ms | 20 ms median, 33 ms p95 through the API; 36 ms in the browser | pass |
 | UI ready, cold load, on a LAN | under 1 s | 101 ms median (small folder), 175 ms (10,000-entry folder) | pass |
-| Initial JavaScript | under 300 KB gzipped, viewers on demand | 128 KiB on the wire, one script; viewers load only when opened | pass |
+| Initial JavaScript | under 300 KiB gzipped, viewers on demand | 128 KiB on the wire, one script; viewers load only when opened | pass |
 | Search over 5 million indexed entries | under 100 ms | median 5 ms, p95 69 ms, slowest query 94 ms | pass, thin margin on a few queries |
 | Thumbnail after scrolling into view, uncached | about 500 ms | 90 ms image, 290 ms video poster, 7 ms PDF (hub side) | pass |
 | Cached thumbnail | immediate | 0-1 ms from the hub; none from the browser's cache | pass |
@@ -15,12 +15,12 @@ below can be reproduced (and compared after a change) on any machine.
 | Agent while indexing | throttled so the machine stays responsive | a competing task keeps 98% of its CPU | pass |
 
 One thing missed its target before this pass and was fixed: the hub sent the web UI
-uncompressed, so the "300 KB gzipped" budget was only true on paper. See
+uncompressed, so the "300 KiB gzipped" budget was only true on paper. See
 [What was fixed](#what-was-fixed).
 
 ## The machine and how far to trust the numbers
 
-All numbers were taken on one desktop: a 13th-generation Intel i5 desktop CPU (20 hardware threads),
+All numbers were taken on one desktop: a recent desktop CPU with 20 hardware threads,
 30 GB of RAM, an NVMe SSD, Linux. Hub, agents and browser all ran on that machine over
 loopback, so there is no real network in them (the cold-load test emulates a LAN link, see
 below).
@@ -264,7 +264,7 @@ of a large disk waits for any other process's disk requests.
 
 **The hub sent the web UI uncompressed.** Only the JSON API went through a compression layer;
 the static UI (`ServeDir`) did not. The 421 KB entry script crossed the wire at its full
-size, while `pnpm -C web size` reported the 127 KB gzip size, so the "300 KB gzipped" budget
+size, while `pnpm -C web size` reported the 127 KB gzip size, so the "300 KiB gzipped" budget
 described a number nobody downloaded.
 
 | | before | after |

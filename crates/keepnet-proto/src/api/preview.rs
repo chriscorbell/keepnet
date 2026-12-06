@@ -180,7 +180,8 @@ pub struct PreviewCapabilities {
     /// endpoint).
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub text_chunk_bytes: u64,
-    /// Text files larger than this open read-only (quick edits are M4).
+    /// Text files larger than this open read-only; up to this size the text
+    /// viewer offers quick edits (`PUT /api/v1/nodes/{node}/text`).
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub text_edit_max_bytes: u64,
 }

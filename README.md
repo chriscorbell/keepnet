@@ -99,6 +99,20 @@ phones, Macs and Windows machines. Working today:
   folder lists in about 20 ms through the hub, the UI is ready in about 100 ms on a
   cold load with 128 KiB of gzipped JavaScript, and the agent idles at about 11 MB
 
+## Known limits
+
+- One owner account, and every byte goes through the hub, so a transfer runs at
+  most at the hub's link speed.
+- A folder listing is capped at 2,000,000 entries, and one zip download takes at
+  most 10,000 paths.
+- Copies between nodes skip symlinks and special files (sockets, pipes, devices)
+  and count them in the job.
+- Drag-out to the desktop works only in Chrome-family browsers.
+- The phone layout has been tested in emulation only, not on real phones yet.
+
+[docs/previews.md](docs/previews.md#known-limits) lists the limits of the
+previews.
+
 ## Repository layout
 
 ```text
@@ -110,7 +124,9 @@ web/                    React + TypeScript UI (pnpm, Vite), built to static file
 deploy/                 hub and agent container images, Compose examples, service templates
 docs/                   self-hosting guide, configuration reference, previews, protocol notes, security model
 scripts/                dev.sh (local hub + two agents), check.sh (every check), check-previews.sh (tool tests in a container),
-                        check-containers.sh (container smoke test), release.sh (release builds)
+                        check-containers.sh (container smoke test), release.sh (release builds), bench-*.sh and
+                        measure-agent-walk.sh (performance), fetch-pdfium.sh (pdfium for PDF thumbnails),
+                        fixtures.sh (sample files), lib/ (shared shell helpers)
 ```
 
 ## Development
@@ -160,7 +176,7 @@ than your home folder.
 
 Run every check (format, lints, Rust and web tests, the preview tool tests in a
 container, the container smoke test, agent cross builds, the TypeScript type
-freshness check, the 300 KB initial-JS budget, and the Playwright end-to-end
+freshness check, the 300 KiB initial-JS budget, and the Playwright end-to-end
 proofs):
 
 ```sh
