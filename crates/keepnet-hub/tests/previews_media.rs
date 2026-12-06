@@ -2845,8 +2845,17 @@ async fn hls_a_request_that_arrives_while_a_run_starts_is_not_forgotten() {
     let pl = fetch_playlist(&env, &rel).await;
     assert_eq!(pl.segments.len(), 7);
     let started = Instant::now();
+    // Ask for segment 6 only once the run for segment 3 is really starting
+    // (its ffmpeg is logged and then held for 1.5 s), not after a fixed
+    // delay: on a slow machine the first request may not have got that far
+    // yet, and a request for 6 that arrives first is (rightly) replaced by
+    // the one for 3.
     let (first, second) = tokio::join!(env.get("preview/hls", &rel, &pl.segments[3]), async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        common::eventually(30, "the run for segment 3 to start", || {
+            std::fs::read_to_string(&log)
+                .is_ok_and(|l| l.lines().filter(|l| l.contains("pipe:1")).count() == 1)
+        })
+        .await;
         env.get("preview/hls", &rel, &pl.segments[6]).await
     });
     assert_eq!(first.status(), 200);
