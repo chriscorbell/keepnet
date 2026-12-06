@@ -23,8 +23,18 @@ async function waitSearchable(page: Page, q: string, node?: string): Promise<voi
 const results = (page: Page) => page.getByTestId("search-result");
 const row = (page: Page, path: string) => page.locator(`[data-testid="search-result"][data-path="${path}"]`);
 
+/**
+ * Opens the palette. On a desktop Ctrl+K focuses the header search field, and Enter on its text
+ * hands that text to the palette; on a phone Ctrl+K opens the palette itself.
+ */
 async function openPalette(page: Page) {
   await page.keyboard.press("Control+K");
+  const header = page.getByRole("combobox", { name: "Search files", exact: true });
+  if (await header.isVisible()) {
+    await expect(header).toBeFocused();
+    await page.keyboard.type("x");
+    await page.keyboard.press("Enter");
+  }
   const input = page.getByRole("combobox", { name: "Search files and folders" });
   await expect(page.getByRole("dialog", { name: "Search" })).toBeVisible();
   await expect(input).toBeFocused();
@@ -41,7 +51,7 @@ test.beforeEach(async ({ page }) => {
   await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("docs");
 });
 
-test("Ctrl+K opens the palette from anywhere, ranks results, and Enter opens the folder", async ({ page }) => {
+test("the palette opens from anywhere, ranks results, and Enter opens the folder", async ({ page }) => {
   const input = await openPalette(page);
   await input.fill("q1 report");
   const hit = row(page, `${DOCS}/reports/2024/q1 report.txt`);
@@ -57,8 +67,7 @@ test("Ctrl+K opens the palette from anywhere, ranks results, and Enter opens the
   await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("2024");
 
   // It reopens from anywhere, and Escape closes it.
-  await page.keyboard.press("Control+K");
-  await expect(page.getByRole("dialog", { name: "Search" })).toBeVisible();
+  await openPalette(page);
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });

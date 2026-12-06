@@ -1,0 +1,152 @@
+/* The desktop header's search field and its live results. Phones don't show it (the shell hides the header row). */
+.header-search {
+  position: relative;
+  width: 100%;
+  max-width: 720px;
+}
+.header-search-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 8px 0 16px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 7%, var(--bg-elev));
+  color: var(--text-faint);
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+.header-search-field:hover {
+  border-color: var(--border);
+}
+.header-search-field:focus-within {
+  border-color: var(--accent);
+  background: var(--bg-raised);
+  box-shadow: 0 0 0 3px var(--accent-bg-strong);
+}
+.header-search-field:focus-within .header-search-icon {
+  color: var(--accent);
+}
+.header-search-icon {
+  flex: none;
+}
+/* Longer selector than the shared field style, so the input is a bare line of text inside the pill. */
+.header-search input.header-search-input[role='combobox'][type='text'] {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font-size: 15px;
+}
+.header-search input.header-search-input::placeholder {
+  color: var(--text-faint);
+}
+.header-search-kbd {
+  flex: none;
+  margin-right: 8px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-faint);
+  font: inherit;
+  font-size: 11px;
+  pointer-events: none;
+}
+.header-search-clear {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+}
+.header-search-spin {
+  margin-right: 2px;
+}
+
+/* The dropdown */
+.header-search-pop {
+  position: absolute;
+  z-index: 90;
+  top: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  max-height: min(72dvh, 560px);
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .header-search-pop {
+    animation: header-search-in 140ms var(--ease);
+  }
+}
+@keyframes header-search-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+.header-search-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 14px 12px;
+  color: var(--text-dim);
+}
+.header-search-state.is-error {
+  color: var(--danger);
+}
+.header-search-list .search-row {
+  min-height: 48px;
+}
+/* Room is tight in a dropdown: the size and age live in the palette. */
+.header-search-list .search-size,
+.header-search-list .search-when {
+  display: none;
+}
+.header-search-all {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  margin-top: 4px;
+  padding: 0 12px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 10px 10px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.header-search-all span {
+  flex: 1;
+}
+.header-search-all:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.header-search-all kbd {
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font: inherit;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+@media (hover: hover) {
+  .header-search-list .search-row:hover:not(.is-active) {
+    background: var(--bg-hover);
+  }
+}

@@ -4,6 +4,7 @@ import { formatRelative, formatSize } from '../../app/format'
 import { parentPath } from '../../app/paths'
 import type { SearchHit } from '../../proto/generated'
 import { CategoryIcon } from '../browser/icons'
+import './search-rows.css'
 
 /** Splits `text` around case-insensitive occurrences of any of `terms`. */
 export function highlightParts(text: string, terms: readonly string[]): { text: string; match: boolean }[] {

@@ -1,0 +1,121 @@
+/* Result rows and the spinner: shared by the palette and the header search, so they load with the app. */
+.search-spin {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .search-spin {
+    animation: search-spin 0.8s linear infinite;
+  }
+}
+@keyframes search-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.search-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  transition: opacity var(--dur) var(--ease);
+}
+.search-list[hidden] {
+  display: none;
+}
+.search-list.is-loading {
+  opacity: 0.55;
+}
+.search-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 6px 8px 6px 12px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.search-row.is-active {
+  background: var(--accent-bg);
+}
+.search-row.is-offline .search-name {
+  color: var(--text-dim);
+}
+.search-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.search-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.search-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.search-mark {
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--warn) 32%, transparent);
+  color: inherit;
+}
+.search-meta {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.search-node {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.search-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  border-radius: 999px;
+  color: var(--warn);
+  font-size: 11px;
+}
+.search-size {
+  min-width: 56px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.search-when {
+  min-width: 72px;
+  text-align: right;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+.search-dl,
+.search-dl-spacer {
+  flex: none;
+  width: 30px;
+  height: 30px;
+}
+.search-dl[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.search-dl[aria-disabled='true']:hover {
+  background: transparent;
+  color: var(--text-dim);
+}

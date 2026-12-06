@@ -1,11 +1,13 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_PREFS, resetPrefsForTest } from '../../app/prefs'
 import { NO_FILTERS, type Filters } from './filters'
 import { hit, mockHub, response } from './testing'
 import { DEBOUNCE_MS, useSearchResults } from './useSearchResults'
 
 beforeEach(() => {
   vi.useFakeTimers()
+  resetPrefsForTest()
 })
 afterEach(() => {
   cleanup()
@@ -115,5 +117,25 @@ describe('useSearchResults', () => {
     await act(async () => hub.searches[1]!.resolve(response('abcd', [])))
     expect(result.current.error).toBeNull()
     expect(result.current.response?.q).toBe('abcd')
+  })
+
+  it('leaves hidden entries out, and searches again when "Show hidden files" changes', async () => {
+    const hub = mockHub()
+    const { rerender } = setup({ text: 'notes', filters: NO_FILTERS })
+    await act(() => vi.advanceTimersByTimeAsync(DEBOUNCE_MS + 1))
+    expect(hub.searches[0]?.url.searchParams.get('exclude_hidden')).toBe('true')
+    await act(async () => hub.searches[0]!.resolve(response('notes', [hit('node-a', 'notes.txt')])))
+
+    await act(async () => resetPrefsForTest({ ...DEFAULT_PREFS, show_hidden: true }))
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    expect(hub.searches).toHaveLength(2)
+    expect(hub.searches[1]?.url.searchParams.has('exclude_hidden')).toBe(false)
+    await act(async () => hub.searches[1]!.resolve(response('notes', [])))
+
+    // A dotfile query is explicit, so hidden entries stay in whatever the preference says.
+    await act(async () => resetPrefsForTest())
+    rerender({ text: '.env', filters: NO_FILTERS })
+    await act(() => vi.advanceTimersByTimeAsync(DEBOUNCE_MS + 1))
+    expect(hub.searches[hub.searches.length - 1]?.url.searchParams.has('exclude_hidden')).toBe(false)
   })
 })

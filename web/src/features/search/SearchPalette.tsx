@@ -1,27 +1,20 @@
 import { Search, SearchX, TriangleAlert, X } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { browseHref, rawHref } from '../../api/urls'
+import { rawHref } from '../../api/urls'
 import { navigate } from '../../app/location'
-import { parentPath } from '../../app/paths'
 import type { SearchHit, SearchResponse } from '../../proto/generated'
 import { useNow } from '../../ui/hooks'
 import { triggerDownload } from '../browser/download'
 import { useNodes } from '../nodes/nodes'
 import { FilterBar } from './FilterBar'
 import { NO_FILTERS, type Filters } from './filters'
+import { hitHref, hitKey } from './hitHref'
 import { queryTerms, ResultRow } from './ResultRow'
 import { useSearchResults } from './useSearchResults'
 import './search.css'
 
 const TABBABLE = 'input, button:not([disabled]):not([tabindex="-1"])'
-
-/** Where Enter goes: a folder opens itself, a file opens the folder that holds it. */
-export function hitHref(hit: SearchHit): string {
-  return browseHref(hit.node, hit.entry.kind === 'dir' ? hit.entry.path : parentPath(hit.entry.path))
-}
-
-const hitKey = (hit: SearchHit) => `${hit.node}\u0000${hit.entry.path}`
 
 interface Cursor {
   /** The response the index belongs to: a new answer starts at the top again. */
@@ -29,10 +22,10 @@ interface Cursor {
   index: number
 }
 
-export default function SearchPalette({ onClose }: { onClose: () => void }) {
+export default function SearchPalette({ onClose, initialText = '' }: { onClose: () => void; initialText?: string }) {
   const { nodes } = useNodes()
   const now = useNow(60_000)
-  const [text, setText] = useState('')
+  const [text, setText] = useState(initialText)
   const [filters, setFilters] = useState<Filters>(NO_FILTERS)
   const results = useSearchResults(text, filters)
   const { response } = results
@@ -59,7 +52,9 @@ export default function SearchPalette({ onClose }: { onClose: () => void }) {
   // Focus the box on open and give focus back when the palette closes (unless a result moved the user).
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
-    input.current?.focus()
+    const field = input.current
+    field?.focus()
+    field?.setSelectionRange(field.value.length, field.value.length)
     return () => {
       if (restoreFocus.current) previous?.focus?.()
     }

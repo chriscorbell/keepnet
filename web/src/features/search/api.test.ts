@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { DEFAULT_PREFS, resetPrefsForTest } from '../../app/prefs'
 import { searchHref, searchParams } from './api'
 import { buildQuery, hasFilters, isSearchable, NO_FILTERS, RESULT_LIMIT, searchKey } from './filters'
 
@@ -64,5 +65,35 @@ describe('buildQuery', () => {
   it('keys a search by trimmed text and filters', () => {
     expect(searchKey(' a ', NO_FILTERS)).toBe(searchKey('a', NO_FILTERS))
     expect(searchKey('a', NO_FILTERS)).not.toBe(searchKey('a', { ...NO_FILTERS, kinds: ['code'] }))
+  })
+})
+
+describe('hidden files', () => {
+  const now = 0
+
+  it('sends exclude_hidden unless hidden files are shown or the query names a dotfile', () => {
+    expect(buildQuery('notes', NO_FILTERS, now, false).exclude_hidden).toBe(true)
+    expect(buildQuery('notes', NO_FILTERS, now, true).exclude_hidden).toBeUndefined()
+    expect(buildQuery('.env', NO_FILTERS, now, false).exclude_hidden).toBeUndefined()
+    expect(buildQuery('report .hidden', NO_FILTERS, now, false).exclude_hidden).toBeUndefined()
+    expect(buildQuery('a.b', NO_FILTERS, now, false).exclude_hidden).toBe(true)
+    expect(buildQuery('', { ...NO_FILTERS, kinds: ['image'] }, now, false).exclude_hidden).toBe(true)
+  })
+
+  it('reads the owner preference when none is passed', () => {
+    resetPrefsForTest({ ...DEFAULT_PREFS, show_hidden: true })
+    expect(buildQuery('notes', NO_FILTERS, now).exclude_hidden).toBeUndefined()
+    resetPrefsForTest()
+    expect(buildQuery('notes', NO_FILTERS, now).exclude_hidden).toBe(true)
+  })
+
+  it('puts exclude_hidden in the URL', () => {
+    expect(searchParams({ q: 'x', exclude_hidden: true }).get('exclude_hidden')).toBe('true')
+    expect(searchParams({ q: 'x' }).has('exclude_hidden')).toBe(false)
+  })
+
+  it('changes the search key with the preference, and not for a dotfile query', () => {
+    expect(searchKey('notes', NO_FILTERS, false)).not.toBe(searchKey('notes', NO_FILTERS, true))
+    expect(searchKey('.env', NO_FILTERS, false)).toBe(searchKey('.env', NO_FILTERS, true))
   })
 })

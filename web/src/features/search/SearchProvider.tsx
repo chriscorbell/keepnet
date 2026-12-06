@@ -1,5 +1,6 @@
 import { Search } from 'lucide-react'
 import { useLocationKey } from '../../app/location'
+import { focusHeaderField } from './headerField'
 import { createContext, lazy, Suspense, use, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 
 // The palette (and its CSS) loads on first use, so it stays out of the first-load bundle.
@@ -12,7 +13,8 @@ export function preloadSearch(): void {
 }
 
 interface SearchValue {
-  open: () => void
+  /** Opens the palette, optionally with text already typed (the header field hands its text over). */
+  open: (initialText?: string) => void
 }
 
 const SearchContext = createContext<SearchValue | null>(null)
@@ -36,10 +38,10 @@ const isShortcut = (e: KeyboardEvent) =>
 export function SearchProvider({ children }: { children: ReactNode }) {
   // Open "at" a location: Back/Forward (or any navigation) closes the palette by itself.
   const locationKey = useLocationKey()
-  const [openAt, setOpenAt] = useState<string | null>(null)
-  const isOpen = openAt === locationKey
-  const open = useCallback(() => setOpenAt(locationKey), [locationKey])
-  const close = useCallback(() => setOpenAt(null), [])
+  const [openState, setOpenState] = useState<{ at: string; text: string } | null>(null)
+  const isOpen = openState?.at === locationKey
+  const open = useCallback((initialText?: string) => setOpenState({ at: locationKey, text: typeof initialText === 'string' ? initialText : '' }), [locationKey])
+  const close = useCallback(() => setOpenState(null), [])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -47,11 +49,14 @@ export function SearchProvider({ children }: { children: ReactNode }) {
       // Capture phase and preventDefault: it works from inside text fields too, and the
       // browser's own Ctrl+K (focus the address bar's search) doesn't fire.
       e.preventDefault()
+      // Open, the palette selects its own box again. Closed: on a desktop the header field takes
+      // the shortcut; with no header field on screen (a phone) the palette opens.
+      if (isOpen || focusHeaderField()) return
       open()
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [open])
+  }, [open, isOpen])
 
   const value = useMemo(() => ({ open }), [open])
   return (
@@ -59,7 +64,7 @@ export function SearchProvider({ children }: { children: ReactNode }) {
       {children}
       {isOpen && (
         <Suspense fallback={null}>
-          <SearchPalette onClose={close} />
+          <SearchPalette onClose={close} initialText={openState?.text} />
         </Suspense>
       )}
     </SearchContext>
@@ -77,7 +82,7 @@ export function SearchButton({ className }: { className?: string }) {
       aria-keyshortcuts="Control+K Meta+K"
       onPointerEnter={preloadSearch}
       onFocus={preloadSearch}
-      onClick={open}
+      onClick={() => open()}
       data-testid="search-open"
     >
       <Search size={16} aria-hidden="true" />
@@ -97,7 +102,7 @@ export function SearchIconButton({ className }: { className?: string }) {
       aria-label="Search"
       aria-haspopup="dialog"
       onFocus={preloadSearch}
-      onClick={open}
+      onClick={() => open()}
       data-testid="search-open-mobile"
     >
       <Search size={20} aria-hidden="true" />

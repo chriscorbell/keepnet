@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { describeError } from '../../api/client'
+import { usePrefs } from '../../app/prefs'
 import type { SearchResponse } from '../../proto/generated'
 import { searchFiles } from './api'
 import { buildQuery, isSearchable, searchKey, type Filters } from './filters'
@@ -35,8 +36,10 @@ export function useSearchResults(text: string, filters: Filters): SearchResults 
   const [state, setState] = useState<State>(EMPTY)
   const previousText = useRef(text)
 
-  const idle = !isSearchable(buildQuery(text, filters, 0))
-  const key = idle ? null : searchKey(text, filters)
+  // The "Show hidden files" preference is part of the search: flipping it searches again.
+  const showHidden = usePrefs().show_hidden
+  const idle = !isSearchable(buildQuery(text, filters, 0, showHidden))
+  const key = idle ? null : searchKey(text, filters, showHidden)
 
   // Going back to nothing forgets the old results, so the next search doesn't start on stale rows.
   if (idle && state.response) setState(EMPTY)
@@ -48,7 +51,7 @@ export function useSearchResults(text: string, filters: Filters): SearchResults 
     const ac = new AbortController()
     const timer = window.setTimeout(
       () => {
-        searchFiles(buildQuery(text, filters, Date.now()), ac.signal).then(
+        searchFiles(buildQuery(text, filters, Date.now(), showHidden), ac.signal).then(
           (response) => {
             // The cleanup below aborts the controller when a newer search starts, which also
             // covers a mocked or buggy transport that ignores the signal.
@@ -67,7 +70,7 @@ export function useSearchResults(text: string, filters: Filters): SearchResults 
       window.clearTimeout(timer)
       ac.abort()
     }
-    // `key` carries `text` and `filters`: it changes exactly when either does.
+    // `key` carries `text`, `filters` and `showHidden`: it changes exactly when any does.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key])
 

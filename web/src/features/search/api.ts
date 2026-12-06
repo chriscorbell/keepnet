@@ -16,6 +16,7 @@ export function searchParams(query: SearchQuery): URLSearchParams {
   if (query.modified_after !== undefined) params.set('modified_after', String(query.modified_after))
   if (query.modified_before !== undefined) params.set('modified_before', String(query.modified_before))
   if (query.limit !== undefined) params.set('limit', String(query.limit))
+  if (query.exclude_hidden) params.set('exclude_hidden', 'true')
   return params
 }
 

@@ -1,3 +1,4 @@
+import { getPrefs } from '../../app/prefs'
 import type { FileCategory, SearchQuery } from '../../proto/generated'
 
 /** Kinds the filter offers (`other` is only ever a result, never a filter). */
@@ -65,9 +66,23 @@ function modifiedAfter(preset: ModifiedPreset, now: number): number | undefined 
   }
 }
 
-/** The hub query for what is typed and filtered. `now` fixes "today" and "past 7 days". */
-export function buildQuery(text: string, f: Filters, now: number): SearchQuery {
+/** A term that starts with a dot names a dotfile on purpose: `.env`, `.config`. */
+export function targetsDotfile(text: string): boolean {
+  return text.split(/\s+/).some((term) => term.startsWith('.'))
+}
+
+/** Whether a search leaves hidden entries out: unless "Show hidden files" is on or the query asks for a dotfile. */
+export function excludesHidden(text: string, showHidden: boolean): boolean {
+  return !showHidden && !targetsDotfile(text)
+}
+
+/**
+ * The hub query for what is typed and filtered. `now` fixes "today" and "past 7 days".
+ * Hidden entries stay out unless `showHidden` (default: the owner's preference) or the text names a dotfile.
+ */
+export function buildQuery(text: string, f: Filters, now: number, showHidden: boolean = getPrefs().show_hidden): SearchQuery {
   const query: SearchQuery = { q: text.trim(), limit: RESULT_LIMIT }
+  if (excludesHidden(text, showHidden)) query.exclude_hidden = true
   if (f.nodes.length > 0) query.node = [...f.nodes]
   if (f.kinds.length > 0) query.kind = [...f.kinds]
   switch (f.size) {
@@ -118,6 +133,6 @@ export function hasFilters(f: Filters): boolean {
 }
 
 /** Stable text for "did the search change?". Ignores `now`, which drifts between renders. */
-export function searchKey(text: string, f: Filters): string {
-  return JSON.stringify([text.trim(), f])
+export function searchKey(text: string, f: Filters, showHidden = false): string {
+  return JSON.stringify([text.trim(), f, excludesHidden(text, showHidden)])
 }
