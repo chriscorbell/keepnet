@@ -10,8 +10,35 @@ use keepnet_proto::routes;
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::task::JoinHandle;
 
 pub const PASSWORD: &str = "correct horse battery";
+
+/// The whole-request bound of the test HTTP client: above the hub's own
+/// longest preview timeout (an Office conversion, 120 s), so a request the
+/// hub would answer is never cut short, yet a stuck one fails in minutes.
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Awaits `fut`, panicking if it takes longer than `secs`: a stuck wait
+/// fails the test with a message instead of hanging the run.
+pub async fn within<T>(secs: u64, what: &str, fut: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(Duration::from_secs(secs), fut).await {
+        Ok(v) => v,
+        Err(_) => panic!("timed out after {secs}s waiting for {what}"),
+    }
+}
+
+/// Waits for a task (an in-process agent told to shut down) to end; aborts it
+/// and panics if it takes longer than `secs`. Its result is not checked.
+pub async fn join_within<T>(secs: u64, what: &str, mut task: JoinHandle<T>) {
+    if tokio::time::timeout(Duration::from_secs(secs), &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        panic!("timed out after {secs}s waiting for {what}");
+    }
+}
 
 pub struct Hub {
     pub hub: RunningHub,
@@ -27,6 +54,7 @@ pub fn client() -> reqwest::Client {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .timeout(HTTP_TIMEOUT)
         .build()
         .expect("http client")
 }
@@ -40,7 +68,9 @@ impl Hub {
         let data = tempfile::tempdir().unwrap();
         let mut config = Config::for_tests(data.path());
         f(&mut config);
-        let hub = start(config).await.expect("hub starts");
+        let hub = within(30, "the hub to start", start(config))
+            .await
+            .expect("hub starts");
         let base = format!("http://{}", hub.addr);
         Hub {
             hub,
@@ -150,7 +180,7 @@ impl Hub {
     }
 
     pub async fn shutdown(self) {
-        self.hub.shutdown().await;
+        within(30, "the hub to shut down", self.hub.shutdown()).await;
     }
 }
 
@@ -282,24 +312,22 @@ impl IndexEnv {
     /// Every stored path of the node (without the hidden root row), sorted.
     pub async fn paths(&self) -> Vec<String> {
         let id = self.node_id.clone();
-        self.store()
-            .read(move |c| {
-                let mut stmt = c.prepare(
-                    "SELECT e.parent, e.name FROM entries e JOIN index_nodes n ON n.nkey = e.nkey \
+        let read = self.store().read(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT e.parent, e.name FROM entries e JOIN index_nodes n ON n.nkey = e.nkey \
                      WHERE n.node_id = ?1 AND e.parent != ''",
-                )?;
-                let rows: Vec<(String, String)> = stmt
-                    .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<_, _>>()?;
-                let mut out: Vec<String> = rows
-                    .iter()
-                    .map(|(p, n)| keepnet_hub::index::store::join_path(p, n))
-                    .collect();
-                out.sort();
-                Ok(out)
-            })
-            .await
-            .unwrap()
+            )?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut out: Vec<String> = rows
+                .iter()
+                .map(|(p, n)| keepnet_hub::index::store::join_path(p, n))
+                .collect();
+            out.sort();
+            Ok(out)
+        });
+        within(30, "the index store to read", read).await.unwrap()
     }
 
     pub async fn list(&self, node: &str, path: &str) -> reqwest::Response {

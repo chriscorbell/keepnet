@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{Hub, error_code};
+use common::{Hub, error_code, join_within, within};
 use keepnet_agent::JoinOptions;
 use keepnet_hub::Config;
 use keepnet_hub::preview::cache::{CacheKey, Lookup, Variant};
@@ -62,6 +62,7 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 struct Agent {
     shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
 struct Env {
@@ -97,14 +98,18 @@ async fn setup_with(configure: impl FnOnce(&mut Config)) -> Env {
         .await
         .unwrap();
     let config = work.path().join("node-a.toml");
-    keepnet_agent::join(
-        &hub.base,
-        &token.token,
-        &config,
-        JoinOptions {
-            allow_insecure_http: true,
-            ca_cert: None,
-        },
+    within(
+        30,
+        "the agent to join",
+        keepnet_agent::join(
+            &hub.base,
+            &token.token,
+            &config,
+            JoinOptions {
+                allow_insecure_http: true,
+                ca_cert: None,
+            },
+        ),
     )
     .await
     .expect("agent joins");
@@ -114,7 +119,7 @@ async fn setup_with(configure: impl FnOnce(&mut Config)) -> Env {
     text.push_str("\n[index]\nenabled = false\n");
     std::fs::write(&config, text).unwrap();
     let shutdown = CancellationToken::new();
-    tokio::spawn({
+    let task = tokio::spawn({
         let shutdown = shutdown.clone();
         async move { keepnet_agent::run(&config, shutdown).await }
     });
@@ -132,7 +137,7 @@ async fn setup_with(configure: impl FnOnce(&mut Config)) -> Env {
         hub,
         cookie,
         node_id,
-        agent: Agent { shutdown },
+        agent: Agent { shutdown, task },
         work,
     }
 }
@@ -148,11 +153,9 @@ impl Env {
     }
 
     async fn entry(&self, rel: &str) -> FileEntry {
-        self.hub
-            .hub
-            .state()
-            .agents
-            .stat(&self.node_id, &self.path(rel))
+        let path = self.path(rel);
+        let stat = self.hub.hub.state().agents.stat(&self.node_id, &path);
+        within(30, &format!("the agent to stat {rel}"), stat)
             .await
             .unwrap_or_else(|e| panic!("stat {rel}: {e}"))
     }
@@ -168,7 +171,8 @@ impl Env {
     }
 
     async fn tools(&self) -> std::sync::Arc<Tools> {
-        self.hub.hub.state().previews.tools().await
+        let tools = self.hub.hub.state().previews.tools();
+        within(60, "preview tool detection", tools).await
     }
 
     async fn get(&self, route: &str, rel: &str, query: &str) -> reqwest::Response {
@@ -178,6 +182,7 @@ impl Env {
 
     async fn finish(self) {
         self.agent.shutdown.cancel();
+        join_within(30, "the agent to stop", self.agent.task).await;
         self.hub.shutdown().await;
     }
 }

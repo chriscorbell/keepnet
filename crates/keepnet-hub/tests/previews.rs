@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{Hub, error_code};
+use common::{Hub, error_code, join_within, within};
 use keepnet_agent::JoinOptions;
 use keepnet_proto::api::{
     CreateJoinTokenRequest, JoinTokenResponse, ListResponse, NodeList, PreviewCapabilities,
@@ -31,7 +31,7 @@ struct Agent {
 impl Agent {
     async fn stop(self) {
         self.shutdown.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+        join_within(30, "the agent to stop", self.task).await;
     }
 }
 
@@ -49,14 +49,18 @@ async fn enroll_and_run(hub: &Hub, cookie: &str, name: &str, dir: &Path) -> Agen
         .await
         .unwrap();
     let config = dir.join(format!("{name}.toml"));
-    keepnet_agent::join(
-        &hub.base,
-        &token.token,
-        &config,
-        JoinOptions {
-            allow_insecure_http: true,
-            ca_cert: None,
-        },
+    within(
+        30,
+        "the agent to join",
+        keepnet_agent::join(
+            &hub.base,
+            &token.token,
+            &config,
+            JoinOptions {
+                allow_insecure_http: true,
+                ca_cert: None,
+            },
+        ),
     )
     .await
     .expect("agent joins");

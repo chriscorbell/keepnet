@@ -1,7 +1,7 @@
 //! A fake agent: connects to the hub's WebSocket, speaks the real protocol
 //! and serves files from a directory (wire path `/x` is `<root>/x`).
 
-use super::Hub;
+use super::{Hub, within};
 use futures_util::{SinkExt, StreamExt};
 use keepnet_proto::agent::index::{
     AgentIndexStatus, CAP_INDEX, DirStamp, IndexBatch, IndexChange, IndexCursor, IndexEntry,
@@ -146,7 +146,12 @@ impl FakeAgent {
             "authorization",
             format!("Bearer {credential}").parse().unwrap(),
         );
-        let (ws, _resp) = tokio_tungstenite::connect_async(req).await?;
+        let (ws, _resp) = within(
+            30,
+            "the agent websocket to connect",
+            tokio_tungstenite::connect_async(req),
+        )
+        .await?;
         let (mut sink, mut stream) = ws.split();
 
         let hello = AgentMessage::Hello(Hello {
@@ -157,13 +162,17 @@ impl FakeAgent {
             hostname: opts.hostname.clone(),
             capabilities: opts.capabilities.clone(),
         });
-        sink.send(Message::text(serde_json::to_string(&hello).unwrap()))
-            .await?;
+        within(
+            30,
+            "the agent hello to be sent",
+            sink.send(Message::text(serde_json::to_string(&hello).unwrap())),
+        )
+        .await?;
 
         // Welcome, or goodbye + close.
         let mut goodbye = None;
         let welcome = loop {
-            match stream.next().await {
+            match within(30, "the hub's welcome", stream.next()).await {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<HubMessage>(&t).unwrap()
                 {
                     HubMessage::Welcome(w) => break w,

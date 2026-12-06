@@ -33,6 +33,15 @@ use tokio::sync::{mpsc, oneshot};
 
 pub const JOIN_TOKEN: &str = "kjt_test-token";
 
+/// Awaits `fut`, panicking if it takes longer than `secs`: a stuck wait
+/// fails the test with a message instead of hanging the run.
+pub async fn within<T>(secs: u64, what: &str, fut: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(Duration::from_secs(secs), fut).await {
+        Ok(v) => v,
+        Err(_) => panic!("timed out after {secs}s waiting for {what}"),
+    }
+}
+
 /// What the agent POSTed for one transfer.
 #[derive(Debug)]
 pub struct TransferResult {
@@ -95,7 +104,13 @@ impl FakeHub {
             node_name: Mutex::new("node-a".into()),
         });
         let app = router(shared.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = within(
+            30,
+            "the fake hub to bind",
+            tokio::net::TcpListener::bind("127.0.0.1:0"),
+        )
+        .await
+        .unwrap();
         let addr = listener.local_addr().unwrap();
         let is_tls = tls.is_some();
         let server = tokio::spawn(async move {
@@ -136,9 +151,13 @@ impl FakeHub {
             .expect("no agent connected in time")
     }
 
+    /// The lock is taken inside the bound too, so a concurrent `accept`
+    /// can't make this one wait past `d`.
     pub async fn accept_within(&self, d: Duration) -> Option<AgentConn> {
-        let mut rx = self.conns_rx.lock().await;
-        tokio::time::timeout(d, rx.recv()).await.ok().flatten()
+        tokio::time::timeout(d, async { self.conns_rx.lock().await.recv().await })
+            .await
+            .ok()
+            .flatten()
     }
 
     pub fn set_credential(&self, c: &str) {

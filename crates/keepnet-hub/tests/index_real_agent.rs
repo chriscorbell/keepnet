@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::Hub;
+use common::{Hub, join_within, within};
 use keepnet_agent::JoinOptions;
 use keepnet_hub::index::store::join_path;
 use keepnet_proto::agent::index::IndexPhase;
@@ -26,7 +26,7 @@ struct Agent {
 impl Agent {
     async fn stop(self) {
         self.shutdown.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(10), self.task).await;
+        join_within(30, "the agent to stop", self.task).await;
     }
 }
 
@@ -60,14 +60,18 @@ async fn enroll_and_run(
         .await
         .unwrap();
     let config = work.join(format!("{name}.toml"));
-    keepnet_agent::join(
-        &hub.base,
-        &token.token,
-        &config,
-        JoinOptions {
-            allow_insecure_http: true,
-            ca_cert: None,
-        },
+    within(
+        30,
+        "the agent to join",
+        keepnet_agent::join(
+            &hub.base,
+            &token.token,
+            &config,
+            JoinOptions {
+                allow_insecure_http: true,
+                ca_cert: None,
+            },
+        ),
     )
     .await
     .expect("agent joins");
@@ -107,19 +111,15 @@ async fn wait_online(hub: &Hub, cookie: &str, name: &str, online: bool) {
 async fn row_exists(hub: &Hub, node_id: &str, path: &str) -> bool {
     let (parent, name) = keepnet_hub::index::store::split_path(path);
     let id = node_id.to_string();
-    hub.hub
-        .state()
-        .index
-        .read(move |c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM entries e JOIN index_nodes x ON x.nkey = e.nkey \
-                 WHERE x.node_id = ?1 AND e.parent = ?2 AND e.name = ?3)",
-                [id, parent, name],
-                |r| r.get(0),
-            )
-        })
-        .await
-        .unwrap()
+    let read = hub.hub.state().index.read(move |c| {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries e JOIN index_nodes x ON x.nkey = e.nkey \
+             WHERE x.node_id = ?1 AND e.parent = ?2 AND e.name = ?3)",
+            [id, parent, name],
+            |r| r.get(0),
+        )
+    });
+    within(30, "the index store to read", read).await.unwrap()
 }
 
 /// Waits (up to `secs`) until the node's index does (or doesn't) contain `path`.
