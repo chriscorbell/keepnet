@@ -14,17 +14,29 @@
 //! - [`index`]: the indexer (capability `index`): walking, watching, change batches.
 //! - [`paths`]: wire path <-> native path mapping, Windows drive listing.
 //! - [`readonly`], [`endpoint`], [`tls`]: read-only paths, hub URL rules, rustls setup.
+//! - [`install`]: `install`/`uninstall` (systemd, launchd, Windows task or service).
+//! - [`doctor`]: `doctor`, the setup checks.
+//! - [`status`]: `agent-status.json`, what the running agent reports about itself
+//!   (read by `doctor` and `healthcheck`).
+//! - [`container`]: first-start enrollment from `KEEPNET_HUB_URL`/`KEEPNET_JOIN_TOKEN`.
+//! - [`private`], [`sysuser`]: owner-only files, and who the agent runs as.
 
 pub mod config;
 pub mod connection;
+pub mod container;
 mod dispatch;
+pub mod doctor;
 pub mod endpoint;
 pub mod enroll;
 pub mod index;
 pub mod inflight;
+pub mod install;
 pub mod ops;
 pub mod paths;
+pub mod private;
 pub mod readonly;
+pub mod status;
+pub mod sysuser;
 pub mod tls;
 
 pub use config::{AgentConfig, default_config_path};

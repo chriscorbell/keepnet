@@ -45,13 +45,16 @@ tempfile.workspace = true
 libc.workspace = true
 pdfium-render.workspace = true
 jpeg-encoder.workspace = true
+rustls.workspace = true
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [dev-dependencies]
 keepnet-agent = { path = "../keepnet-agent" }
 zip.workspace = true
 tokio-tungstenite.workspace = true
 reqwest = { workspace = true, features = ["multipart", "query"] }
-rustls.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 
 [[example]]
 name = "search_bench"
