@@ -141,6 +141,34 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// A folder worth a shortcut on a node: its user's home, a well-known user
+/// folder, or one from the agent config's `places`. Mounted volumes and
+/// shares are not places; they come from [`Volume`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Place {
+    /// Display name: "Home", "Documents", or the config entry's `name`.
+    pub name: String,
+    /// Wire path of the folder.
+    pub path: String,
+    pub kind: PlaceKind,
+}
+
+/// What a [`Place`] is, for its icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceKind {
+    Home,
+    Desktop,
+    Documents,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
+    Custom,
+}
+
 /// A mounted filesystem or drive on a node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

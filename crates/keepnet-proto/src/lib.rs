@@ -55,7 +55,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
 
 pub use error::{ErrorBody, ErrorCode};
-pub use fs::{EntryKind, FileCategory, FileEntry, Volume};
+pub use fs::{EntryKind, FileCategory, FileEntry, Place, PlaceKind, Volume};
 pub use path::{Location, PathError};
 
 #[cfg(test)]

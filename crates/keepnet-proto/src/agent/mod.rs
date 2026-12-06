@@ -108,6 +108,17 @@ pub struct Hello {
     /// say why; the agent enforces it regardless.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_only_paths: Vec<String>,
+    /// Wire path of the agent user's home folder, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_path: Option<String>,
+    /// Wire path of the folder the UI opens the node at (the config's
+    /// `start_path`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_path: Option<String>,
+    /// Shortcuts for the sidebar: home, the well-known user folders that
+    /// exist, and the config's `places`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<crate::fs::Place>,
 }
 
 /// Hub's reply to [`Hello`].
@@ -210,6 +221,9 @@ mod tests {
             hostname: "node-a".into(),
             capabilities: vec![CAP_FS_READ.into()],
             read_only_paths: vec![],
+            home_path: None,
+            start_path: None,
+            places: vec![],
         }));
         round_trip_hub(HubMessage::Welcome(Welcome {
             protocol_version: 1,

@@ -66,6 +66,9 @@ impl NodeRow {
             writable: false,
             read_only_paths: Vec::new(),
             transfers: false,
+            home_path: None,
+            start_path: None,
+            places: Vec::new(),
         }
     }
 }

@@ -2,6 +2,7 @@ import { Compass, Menu as MenuIcon, Plus, SearchX } from 'lucide-react'
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import { browseHref } from './api/urls'
 import { navigate, useLocationKey, useRoute } from './app/location'
+import { usePrefsSync } from './app/prefs'
 import { AuthGate } from './features/auth/session'
 import { BrowserPage } from './features/browser/BrowserPage'
 import { FileOpsProvider } from './features/fileops/FileOpsProvider'
@@ -134,6 +135,7 @@ function useUploadTarget(): UploadTarget | null {
 }
 
 function Shell() {
+  usePrefsSync()
   const route = useRoute()
   const uploadTarget = useUploadTarget()
   const locationKey = useLocationKey()

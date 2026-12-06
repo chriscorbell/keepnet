@@ -48,6 +48,13 @@ pub struct SearchQuery {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
     pub limit: Option<u32>,
+    /// Leave out hidden entries: dotfiles, system-hidden files, and
+    /// anything inside a folder whose name starts with a dot. The UI sets
+    /// this while "Show hidden files" is off, unless the query itself names
+    /// a dotfile.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub exclude_hidden: Option<bool>,
 }
 
 /// How a result matched, in ranking order.

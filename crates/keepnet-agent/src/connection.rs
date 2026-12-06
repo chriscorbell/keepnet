@@ -433,6 +433,9 @@ fn hello(config: &AgentConfig) -> Hello {
             CAP_PARTIALS.to_string(),
         ],
         read_only_paths: ops::write::WriteCtx::read_only_wire_paths(config),
+        home_path: None,
+        start_path: None,
+        places: vec![],
     }
 }
 

@@ -146,6 +146,10 @@ pub const PIN: &str = "/api/v1/pins/{id}";
 /// GET `?limit=<n>` -> `api::RecentList`; POST `api::RecordRecentRequest`
 /// -> 204; DELETE -> 204 (clears the list).
 pub const RECENT: &str = "/api/v1/recent";
+/// GET -> `api::PrefsResponse`; PATCH `api::PrefsPatch` ->
+/// `api::PrefsResponse`. The owner's preferences, kept on the hub so they
+/// follow the user across devices and survive signing out.
+pub const PREFS: &str = "/api/v1/prefs";
 /// GET `api::AuditQuery` as the query string -> `api::AuditList`.
 pub const AUDIT: &str = "/api/v1/audit";
 

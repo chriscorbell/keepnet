@@ -124,6 +124,9 @@ async fn revoked_while_connecting_never_goes_online() {
         hostname: "fake-host".into(),
         capabilities: vec![],
         read_only_paths: vec![],
+        home_path: None,
+        start_path: None,
+        places: vec![],
     });
     sink.send(Message::text(serde_json::to_string(&hello).unwrap()))
         .await

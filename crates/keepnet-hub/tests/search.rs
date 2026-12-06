@@ -1104,6 +1104,7 @@ async fn engine_matches_a_brute_force_model() {
             modified_after: Some(2_000),
             modified_before: Some(8_000),
             limit: Some(200),
+            exclude_hidden: None,
         });
         queries.push(SearchQuery {
             q: t.into(),

@@ -1,12 +1,10 @@
-import { useSyncExternalStore } from 'react'
-import { readStorage, writeStorage } from './storage'
+import { getPrefs, subscribePrefs, updatePrefs, usePrefs } from './prefs'
 
 export type Theme = 'dark' | 'light'
-const KEY = 'keepnet:theme'
-const listeners = new Set<() => void>()
 
+/** The theme from the owner's preferences (dark unless they chose light). */
 export function getTheme(): Theme {
-  return readStorage(KEY) === 'light' ? 'light' : 'dark'
+  return getPrefs().theme === 'light' ? 'light' : 'dark'
 }
 
 export function applyTheme(theme: Theme): void {
@@ -15,19 +13,22 @@ export function applyTheme(theme: Theme): void {
   meta?.setAttribute('content', theme === 'light' ? '#f6f7f9' : '#0e1013')
 }
 
+/** Saves the choice with the owner's preferences (on the hub); the page follows at once. */
 export function setTheme(theme: Theme): void {
-  writeStorage(KEY, theme)
-  applyTheme(theme)
-  listeners.forEach((l) => l())
+  updatePrefs({ theme })
 }
 
+// Every preference change (this tab's, or one loaded from the hub) repaints when the theme moved.
+let applied: Theme | null = null
+subscribePrefs(() => {
+  const theme = getTheme()
+  if (theme !== applied && typeof document !== 'undefined') {
+    applied = theme
+    applyTheme(theme)
+  }
+})
+
 export function useTheme(): [Theme, (t: Theme) => void] {
-  const theme = useSyncExternalStore(
-    (cb) => {
-      listeners.add(cb)
-      return () => listeners.delete(cb)
-    },
-    getTheme,
-  )
+  const theme = usePrefs().theme === 'light' ? 'light' : 'dark'
   return [theme, setTheme]
 }

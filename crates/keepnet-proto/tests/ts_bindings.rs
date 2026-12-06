@@ -27,6 +27,8 @@ fn generate() -> String {
     decl::<fs::FileCategory>(&cfg, &mut out);
     decl::<fs::FileEntry>(&cfg, &mut out);
     decl::<fs::Volume>(&cfg, &mut out);
+    decl::<fs::Place>(&cfg, &mut out);
+    decl::<fs::PlaceKind>(&cfg, &mut out);
     decl::<path::Location>(&cfg, &mut out);
     // HTTP API, by area.
     decl::<api::ApiError>(&cfg, &mut out);
@@ -110,6 +112,16 @@ fn generate() -> String {
     decl::<api::TransferList>(&cfg, &mut out);
     decl::<api::TransferAnswer>(&cfg, &mut out);
     decl::<api::ResolveTransferRequest>(&cfg, &mut out);
+    // Owner preferences.
+    decl::<api::PrefTheme>(&cfg, &mut out);
+    decl::<api::PrefView>(&cfg, &mut out);
+    decl::<api::PrefSortKey>(&cfg, &mut out);
+    decl::<api::PrefSortDir>(&cfg, &mut out);
+    decl::<api::PrefSort>(&cfg, &mut out);
+    decl::<api::PrefFolderView>(&cfg, &mut out);
+    decl::<api::Prefs>(&cfg, &mut out);
+    decl::<api::PrefsPatch>(&cfg, &mut out);
+    decl::<api::PrefsResponse>(&cfg, &mut out);
 
     // Constants.
     let consts: &[(&str, &str)] = &[
@@ -145,6 +157,11 @@ fn generate() -> String {
         names::MAX_NAME_BYTES,
         names::TRASH_DIR_NAME,
         names::PARTIAL_PREFIX
+    ));
+    out.push_str(&format!(
+        "export const PREFS_MAX_FOLDER_VIEWS = {};\nexport const PREFS_MAX_START_FOLDERS = {};\n\n",
+        api::PREFS_MAX_FOLDER_VIEWS,
+        api::PREFS_MAX_START_FOLDERS
     ));
     let route_list: &[(&str, &str)] = &[
         ("session", routes::SESSION),
@@ -191,6 +208,7 @@ fn generate() -> String {
         ("pins", routes::PINS),
         ("pin", routes::PIN),
         ("recent", routes::RECENT),
+        ("prefs", routes::PREFS),
         ("audit", routes::AUDIT),
         ("transfers", routes::TRANSFERS),
         ("transfersClear", routes::TRANSFERS_CLEAR),

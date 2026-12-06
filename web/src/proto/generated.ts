@@ -71,6 +71,18 @@ free_bytes: number,
  */
 used_bytes: number, removable: boolean, read_only: boolean, };
 
+export type Place = { 
+/**
+ * Display name: "Home", "Documents", or the config entry's `name`.
+ */
+name: string, 
+/**
+ * Wire path of the folder.
+ */
+path: string, kind: PlaceKind, };
+
+export type PlaceKind = "home" | "desktop" | "documents" | "downloads" | "pictures" | "music" | "videos" | "custom";
+
 export type Location = { node: string, path: string, };
 
 export type ApiError = { error: ErrorBody, };
@@ -155,7 +167,23 @@ read_only_paths: Array<string>,
  * M5). A node needs this to be a transfer's source, and this plus
  * `writable` to be its destination.
  */
-transfers: boolean, };
+transfers: boolean, 
+/**
+ * Wire path of the agent user's home folder, from its last hello.
+ */
+home_path: string | null, 
+/**
+ * The agent's configured start folder (`start_path`), from its last
+ * hello. The UI opens the node at the owner's own choice
+ * ([`crate::api::Prefs::start_folders`]), else this, else
+ * `home_path`, else `/`.
+ */
+start_path: string | null, 
+/**
+ * Shortcuts to folders on the node, from its last hello (kept while
+ * offline). Volumes and shares are in `volumes`.
+ */
+places: Array<Place>, };
 
 export type ListResponse = { node: string, 
 /**
@@ -376,7 +404,14 @@ modified_after?: number, modified_before?: number,
 /**
  * 1..=[`SEARCH_MAX_LIMIT`], default [`SEARCH_DEFAULT_LIMIT`].
  */
-limit?: number, };
+limit?: number, 
+/**
+ * Leave out hidden entries: dotfiles, system-hidden files, and
+ * anything inside a folder whose name starts with a dot. The UI sets
+ * this while "Show hidden files" is off, unless the query itself names
+ * a dotfile.
+ */
+exclude_hidden?: boolean, };
 
 export type MatchKind = "exact" | "prefix" | "substring" | "path" | "filter";
 
@@ -771,6 +806,64 @@ conflict: ConflictMode, };
 
 export type ResolveTransferRequest = { answers: Array<TransferAnswer>, };
 
+export type PrefTheme = "dark" | "light";
+
+export type PrefView = "list" | "grid";
+
+export type PrefSortKey = "name" | "size" | "mtime" | "kind";
+
+export type PrefSortDir = "asc" | "desc";
+
+export type PrefSort = { key: PrefSortKey, dir: PrefSortDir, };
+
+export type PrefFolderView = { 
+/**
+ * The node's id (stable when the node is renamed).
+ */
+node_id: string, 
+/**
+ * Wire path of the folder.
+ */
+path: string, view: PrefView, };
+
+export type Prefs = { 
+/**
+ * Show dotfiles and system-hidden files in listings, grids and search.
+ */
+show_hidden: boolean, 
+/**
+ * `null`: the default (dark).
+ */
+theme: PrefTheme | null, 
+/**
+ * `null`: by name, ascending.
+ */
+sort: PrefSort | null, 
+/**
+ * The view of a folder with no remembered view of its own. `null`:
+ * list, or grid for a folder that is mostly images and videos.
+ */
+default_view: PrefView | null, 
+/**
+ * Views chosen for single folders, the most recently chosen last (at
+ * most [`PREFS_MAX_FOLDER_VIEWS`]).
+ */
+folder_views: Array<PrefFolderView>, 
+/**
+ * The folder each node opens at, chosen with "Set as start folder":
+ * node id -> wire path. A node without an entry opens at its agent's
+ * `start_path`, else its home folder, else `/`.
+ */
+start_folders: { [key in string]: string }, };
+
+export type PrefsPatch = { show_hidden?: boolean, theme?: PrefTheme, sort?: PrefSort, default_view?: PrefView, folder_views?: Array<PrefFolderView>, start_folders?: { [key in string]: string }, };
+
+export type PrefsResponse = { prefs: Prefs, 
+/**
+ * When they last changed, Unix ms; 0 when never set.
+ */
+updated_at_ms: number, };
+
 export const CSRF_HEADER = "x-keepnet-csrf";
 export const CSRF_HEADER_VALUE = "1";
 export const SESSION_COOKIE = "keepnet_session";
@@ -789,6 +882,9 @@ export const UPLOAD_CHUNK_BYTES = 8388608;
 export const MAX_NAME_BYTES = 255;
 export const TRASH_DIR_NAME = ".keepnet-trash";
 export const PARTIAL_PREFIX = ".keepnet-partial";
+
+export const PREFS_MAX_FOLDER_VIEWS = 500;
+export const PREFS_MAX_START_FOLDERS = 1000;
 
 /** API route templates; fill `{name}` and `{*path}` placeholders. */
 export const ROUTES = {
@@ -836,6 +932,7 @@ export const ROUTES = {
   pins: "/api/v1/pins",
   pin: "/api/v1/pins/{id}",
   recent: "/api/v1/recent",
+  prefs: "/api/v1/prefs",
   audit: "/api/v1/audit",
   transfers: "/api/v1/transfers",
   transfersClear: "/api/v1/transfers/clear",

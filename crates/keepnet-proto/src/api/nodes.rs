@@ -1,4 +1,4 @@
-use crate::fs::Volume;
+use crate::fs::{Place, Volume};
 use serde::{Deserialize, Serialize};
 
 /// `GET /api/v1/nodes`.
@@ -45,4 +45,17 @@ pub struct NodeSummary {
     /// `writable` to be its destination.
     #[serde(default)]
     pub transfers: bool,
+    /// Wire path of the agent user's home folder, from its last hello.
+    #[serde(default)]
+    pub home_path: Option<String>,
+    /// The agent's configured start folder (`start_path`), from its last
+    /// hello. The UI opens the node at the owner's own choice
+    /// ([`crate::api::Prefs::start_folders`]), else this, else
+    /// `home_path`, else `/`.
+    #[serde(default)]
+    pub start_path: Option<String>,
+    /// Shortcuts to folders on the node, from its last hello (kept while
+    /// offline). Volumes and shares are in `volumes`.
+    #[serde(default)]
+    pub places: Vec<Place>,
 }

@@ -189,6 +189,9 @@ impl FakeAgent {
             hostname: opts.hostname.clone(),
             capabilities: opts.capabilities.clone(),
             read_only_paths: vec![],
+            home_path: None,
+            start_path: None,
+            places: vec![],
         });
         within(
             30,

@@ -17,6 +17,9 @@ export function testNode(extra: Partial<NodeSummary> = {}): NodeSummary {
     writable: true,
     read_only_paths: [],
     transfers: true,
+    home_path: null,
+    start_path: null,
+    places: [],
     ...extra,
   }
 }
