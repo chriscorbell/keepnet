@@ -240,7 +240,7 @@ are in `crates/keepnet-proto/src/agent/hash.rs` and `write.rs`.
 | --- | --- | --- |
 | `{"op":"hash","hash_op":"file",...}` | BLAKE3 of a file or its first `length` bytes, streamed from disk and cancelable. With `expect` (size and mtime), a file that differs before or after is refused with `stale`. | `digest` |
 | `{"op":"hash","hash_op":"read",...}` | The source side of a copy: hashes the first `offset` bytes from disk, answers `started` (size, length, mtime, Unix permission bits), POSTs bytes `offset..size` to `/api/agent/v1/transfers/<id>` while hashing them, and once the hub took them all answers `digest` over the whole file. A file that changed meanwhile (`expect`) fails with `stale`. | `started`, then `digest` |
-| `{"op":"tree","path":...}` | Everything below a folder, pre-order, with sizes, mtimes and permission bits, in chunks of up to 2,000 entries. Symlinks are reported, never followed (links aren't copied between nodes). | `tree` chunks |
+| `{"op":"tree","path":...}` | Everything below a folder, pre-order, with sizes, mtimes and permission bits, in chunks of up to 2,000 entries. Symlinks are reported, never followed (links aren't copied between nodes). Keepnet's own names (`.keepnet-trash`, `.keepnet-partial*`) are reported as `other`, so that they count as left out and a move keeps its source. | `tree` chunks |
 
 The destination builds each copied item in a hidden *stage*,
 `.keepnet-partial-<receive id>` next to the target (a file, or a folder for a folder
@@ -250,11 +250,11 @@ item), with `write` requests:
 | --- | --- | --- |
 | `receive_open` | Checks the target name for `ask`/`skip`, creates missing parents and the stage (or reuses it, to resume). | `receive_state` (bytes the file stage holds), `conflict` or `skipped` |
 | `receive_mkdir` | A folder inside a folder stage (`rel` is the path below the item). | `ack` |
-| `receive_chunk` | Hashes the first `offset` bytes of a file in the stage from disk, then pulls `length` bytes from `/api/agent/v1/pull/<id>`, appending and hashing them, and fsyncs. `offset` must be the file's current length. Bytes that arrived before a failure stay. | `receive_hashed` (new length and the digest of the whole file) |
+| `receive_chunk` | Hashes the first `offset` bytes of a file in the stage from disk, then pulls `length` bytes from `/api/agent/v1/pull/<id>`, appending and hashing them, and fsyncs. `offset` must be the file's current length. Bytes that arrived before a failure stay. A file that was given a read-only mode by `receive_meta` can still be hashed and resumed. | `receive_hashed` (new length and the digest of the whole file) |
 | `receive_status` | A stage file's length. | `receive_state` or `not_found` |
 | `receive_meta` | Sets the mtime and (Unix) permission bits of an entry in the stage. | `ack` |
 | `receive_discard` | Removes a stage file that failed verification. | `ack` |
-| `receive_finish` | Like `upload_finish`: applies the conflict mode, sets the item's mtime and permissions, and renames the stage into place without overwriting. | `done`, `conflict` or `skipped` |
+| `receive_finish` | Like `upload_finish`: applies the conflict mode, sets the item's mtime and permissions, and renames the stage into place without overwriting. Repeating it is safe: if the stage is gone because an earlier finish already moved it, the answer is `done` with that copy (the target name, or for `keep_both` a numbered name, holding an item of the same kind, size and mtime as the request); otherwise `not_found`, naming the stage. | `done`, `conflict` or `skipped` |
 | `receive_abort` | Removes the stage. | `ack` |
 
 How the hub copies one file: it asks the source for a hashed `read` from the
@@ -266,7 +266,14 @@ equal; otherwise the destination discards it and the item fails with
 `hash_mismatch`. Because both sides rehash what they already have whenever a copy
 resumes, the digests always cover the whole file, however often it was
 interrupted; nothing needs to remember hash state across restarts. The cost of a
-resume is one local read of the part already copied, on each side.
+resume is one local read of the part already copied, on each side. Both sides
+rehash at the same time, and the destination's pull only gets its first byte once
+the source is done and has started sending, so on a very large file the first byte
+may take a long time. The destination therefore waits for it for up to six hours
+(the hub ends the pull at once if the source fails, and a lost hub connection
+cancels the request), while the usual 60 seconds apply between pieces of the body.
+The hub allows the destination a claim deadline of ten minutes plus the time to read
+the part it already has at 20 MB/s.
 
 Folders are walked with `tree` first and copied file by file into the stage; the
 folder appears under its real name only when every file in it is verified.
@@ -275,6 +282,15 @@ both nodes are Unix-like (Linux, macOS). Symlinks and special files inside a fol
 are left out and counted. A move trashes the source item on its node after the copy
 is in place, and only if the source is unchanged since it was copied and nothing
 in it was left out; otherwise the source stays and the job says why.
+
+The hub saves a job's progress as it goes, and one fact before it matters: before
+sending `receive_finish` it records that the item is *finishing*, and it records the
+answer (the final `dest`, the stage gone) in a single write right after. After a
+crash, a lost reply, a pause or a restart, an item that is finishing asks again (the
+agent answers a repeated finish with the copy it made), and an item with a recorded
+`dest` is never reopened: it goes straight to its last step (a move trashing its
+source). A stage the hub finds missing or empty where files were already verified
+is copied again from the start.
 
 ## Compatibility
 
@@ -329,8 +345,8 @@ progress, about once a second while anything is unfinished.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/v1/transfers` | Every unfinished job and the newest 100 finished ones, newest first. |
-| `POST /api/v1/transfers` | Start one: `{kind: "copy" \| "move", source_node, sources, dest_node, dest_dir, conflict}` (201 with the job). Both nodes must be online (503 `node_offline`) and support transfers (501 `unsupported`); within one node use `/nodes/<node>/copy` and `/move`. |
+| `GET /api/v1/transfers` | Every unfinished job, every failed job (it still holds its partial copy until it is retried, cancelled or removed) and the newest 100 done or cancelled ones, newest first. The hub keeps at most 200 finished jobs; beyond that the oldest are forgotten, and a failed one first has its partial copy removed from the destination. |
+| `POST /api/v1/transfers` | Start one: `{kind: "copy" \| "move", source_node, sources, dest_node, dest_dir, conflict}` (201 with the job). Both nodes must be online (503 `node_offline`) and support transfers (501 `unsupported`); within one node use `/nodes/<node>/copy` and `/move`. Every path must be listed once and none may be inside another listed path (400 `invalid_request`). |
 | `GET` / `DELETE /api/v1/transfers/<id>` | One job; forget a finished one (409 while unfinished). |
 | `POST /api/v1/transfers/<id>/cancel`, `/pause`, `/resume`, `/retry` | Cancel (removes partial data), pause and resume (from the last confirmed byte), retry what failed. |
 | `POST /api/v1/transfers/<id>/resolve` | Answer conflicts: `{answers: [{source, conflict}]}` with `replace`, `keep_both` or `skip`. |

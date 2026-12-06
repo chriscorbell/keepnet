@@ -263,6 +263,14 @@ pub enum WriteRequest {
     /// sets `mtime_ms` and `mode` on the item, fsyncs, and renames without
     /// overwriting. Answers [`WriteResponse::Done`], or `Conflict` /
     /// `Skipped` (the stage stays for `conflict` and is removed for `skip`).
+    ///
+    /// Idempotent: when the stage is gone because an earlier finish already
+    /// moved it (the reply was lost, or the hub crashed before it wrote the
+    /// answer down), the agent looks for its own finished copy (the target
+    /// name, and for `keep_both` the numbered names it would have picked)
+    /// holding an item of the same kind, size (files) and `mtime_ms` as this
+    /// request, and answers `Done` with it. Without such a copy the answer is
+    /// `not_found`, naming the stage.
     ReceiveFinish {
         receive_id: String,
         path: String,

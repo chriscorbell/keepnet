@@ -25,8 +25,8 @@ use crate::error::ErrorBody;
 use crate::fs::{EntryKind, FileEntry};
 use serde::{Deserialize, Serialize};
 
-/// Most finished jobs `GET /api/v1/transfers` returns (unfinished jobs are
-/// always included).
+/// Most finished jobs (done or cancelled) `GET /api/v1/transfers` returns
+/// (unfinished and failed jobs are always included).
 pub const MAX_FINISHED_TRANSFERS: usize = 100;
 /// Most per-file failures one item reports in [`TransferItem::failures`].
 pub const MAX_ITEM_FAILURES: usize = 20;
@@ -233,8 +233,9 @@ pub struct TransferJob {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TransferList {
-    /// Newest first: every unfinished job and the newest
-    /// `MAX_FINISHED_TRANSFERS` finished ones.
+    /// Newest first: every unfinished job, every failed one (it still holds
+    /// its partial copy) and the newest `MAX_FINISHED_TRANSFERS` done or
+    /// cancelled ones.
     pub jobs: Vec<TransferJob>,
 }
 

@@ -746,8 +746,9 @@ error?: ErrorBody, created_at_ms: number, updated_at_ms: number, finished_at_ms?
 
 export type TransferList = { 
 /**
- * Newest first: every unfinished job and the newest
- * `MAX_FINISHED_TRANSFERS` finished ones.
+ * Newest first: every unfinished job, every failed one (it still holds
+ * its partial copy) and the newest `MAX_FINISHED_TRANSFERS` done or
+ * cancelled ones.
  */
 jobs: Array<TransferJob>, };
 
