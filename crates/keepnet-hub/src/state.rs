@@ -33,6 +33,14 @@ pub struct AppState {
     pub pulls: Pulls,
     /// Cancelled when the hub is shutting down.
     pub shutdown: CancellationToken,
+    /// Cancelled first when the hub is shutting down cleanly: the server
+    /// stops taking requests and transfer jobs start no new work, while the
+    /// file changes already running (`work`) finish with the agents still
+    /// connected. A child of `shutdown`, so cancelling that stops everything.
+    pub draining: CancellationToken,
+    /// File changes that outlive their request, and the last steps of
+    /// transfer items: what a clean shutdown waits for (see `work`).
+    pub work: crate::work::WorkTracker,
     /// Directory the web UI is served from, if any.
     pub ui_dir: Option<std::path::PathBuf>,
     pub previews: Previews,
@@ -54,6 +62,7 @@ impl AppState {
             config.preview_cache_mb.saturating_mul(1024 * 1024),
         );
         let transfer_jobs = crate::transfer_jobs::TransferJobs::new(config.transfers.clone());
+        let shutdown = CancellationToken::new();
         Arc::new(AppState {
             previews,
             transfer_jobs,
@@ -68,7 +77,9 @@ impl AppState {
             agents: AgentRegistry::new(),
             transfers: Transfers::new(),
             pulls: Pulls::new(),
-            shutdown: CancellationToken::new(),
+            draining: shutdown.child_token(),
+            shutdown,
+            work: crate::work::WorkTracker::new(),
             ui_dir,
             setup_done: AtomicBool::new(false),
         })
@@ -87,6 +98,15 @@ impl AppState {
             self.setup_done.store(true, Ordering::Relaxed);
         }
         Ok(exists)
+    }
+
+    /// Starts a clean shutdown: the server stops taking requests, no new
+    /// detached work starts and transfer jobs stop at their next safe point.
+    /// Work already running isn't touched (wait for `work`, then cancel
+    /// `shutdown`).
+    pub fn begin_drain(&self) {
+        self.work.close();
+        self.draining.cancel();
     }
 
     pub fn mark_setup_done(&self) {

@@ -44,13 +44,28 @@ pub async fn write_request(
 /// pulls don't use this: cancelling those is what we want.
 ///
 /// The task ends when the agent answers (or its connection closes, which
-/// fails the pending request), so it can't outlive a shutdown for long.
+/// fails the pending request). It is counted in the hub's
+/// [`WorkTracker`](crate::work::WorkTracker), so a clean shutdown waits for
+/// it (see `RunningHub::shutdown`) before it closes the node connections;
+/// once a shutdown has begun, no new change starts (answer: `cancelled`).
+/// The tracker is the one of the hub serving the request ([`scope_work`]);
+/// a call outside a request just spawns.
 pub async fn detached<T, F>(work: F) -> ApiResult<T>
 where
     T: Send + 'static,
     F: std::future::Future<Output = ApiResult<T>> + Send + 'static,
 {
-    match tokio::spawn(work).await {
+    let spawned = match CURRENT_WORK.try_with(Clone::clone) {
+        Ok(tracker) => tracker.spawn(work),
+        Err(_) => Some(tokio::spawn(work)),
+    };
+    let Some(task) = spawned else {
+        return Err(ApiErr::new(
+            ErrorCode::Cancelled,
+            "The hub is shutting down, so the change didn't start. Try again once it is back.",
+        ));
+    };
+    match task.await {
         Ok(result) => result,
         Err(e) => {
             tracing::error!("a file change task failed: {e}");
@@ -60,6 +75,22 @@ where
             ))
         }
     }
+}
+
+tokio::task_local! {
+    /// The tracker of the hub a request belongs to; see [`scope_work`].
+    static CURRENT_WORK: crate::work::WorkTracker;
+}
+
+/// Middleware: makes the hub's work tracker visible to [`detached`] for the
+/// whole request, so every handler that changes files is counted without
+/// passing the state around.
+pub async fn scope_work(
+    axum::extract::State(state): axum::extract::State<crate::state::Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    CURRENT_WORK.scope(state.work.clone(), next.run(req)).await
 }
 
 /// True when the node is online and its agent supports `fs.write`.
@@ -105,6 +136,43 @@ pub async fn audit_file(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::work::WorkTracker;
+
+    #[tokio::test]
+    async fn detached_work_is_counted_and_refused_after_the_tracker_closes() {
+        let tracker = WorkTracker::new();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let counted = tracker.clone();
+        let running = CURRENT_WORK.scope(tracker.clone(), async move {
+            detached(async move {
+                assert_eq!(counted.running(), 1, "the change is counted");
+                let _ = gate.await;
+                Ok(5)
+            })
+            .await
+        });
+        let running = tokio::spawn(running);
+        while tracker.running() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tracker.close();
+        // Nothing new starts once the shutdown has begun.
+        let refused = CURRENT_WORK
+            .scope(tracker.clone(), detached(async { Ok(1) }))
+            .await;
+        assert_eq!(refused.unwrap_err().code(), ErrorCode::Cancelled);
+        // What was running still finishes, and is no longer counted.
+        release.send(()).unwrap();
+        assert_eq!(running.await.unwrap().unwrap(), 5);
+        assert!(tracker.wait_idle(std::time::Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn detached_outside_a_request_just_runs() {
+        assert_eq!(detached(async { Ok(3) }).await.unwrap(), 3);
+    }
+
     #[test]
     fn locations() {
         assert_eq!(

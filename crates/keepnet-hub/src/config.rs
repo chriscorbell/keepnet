@@ -24,6 +24,10 @@ pub struct Config {
     pub preview_cache_mb: u64,
     /// Days to keep trashed items; older ones are purged hourly (0 keeps them).
     pub trash_days: u32,
+    /// Seconds a shutdown waits for file changes already running (trash,
+    /// restore, purge, uploads, the last steps of a transfer) before it
+    /// closes the node connections anyway (`KEEPNET_SHUTDOWN_GRACE_SECS`).
+    pub shutdown_grace_secs: u64,
     /// Enables `/api/v1/dev/*`.
     pub dev_mode: bool,
     /// Drop `Secure` from cookies even when `public_url` is not loopback http.
@@ -120,6 +124,7 @@ impl Default for Config {
             ui_dir: None,
             preview_cache_mb: 10240,
             trash_days: 30,
+            shutdown_grace_secs: 30,
             dev_mode: false,
             insecure_cookies: false,
             trust_forwarded_for: false,
@@ -190,6 +195,9 @@ impl Config {
         }
         if let Some(v) = nonempty("KEEPNET_TRASH_DAYS") {
             self.trash_days = v.trim().parse().context("KEEPNET_TRASH_DAYS")?;
+        }
+        if let Some(v) = nonempty("KEEPNET_SHUTDOWN_GRACE_SECS") {
+            self.shutdown_grace_secs = v.trim().parse().context("KEEPNET_SHUTDOWN_GRACE_SECS")?;
         }
         if let Some(v) = flag("KEEPNET_DEV_MODE")? {
             self.dev_mode = v;
@@ -295,6 +303,7 @@ mod tests {
         assert_eq!(c.data_dir, PathBuf::from("./data"));
         assert_eq!(c.preview_cache_mb, 10240);
         assert_eq!(c.trash_days, 30);
+        assert_eq!(c.shutdown_grace_secs, 30);
         assert!(!c.dev_mode && !c.insecure_cookies && !c.trust_forwarded_for);
         assert!(c.ui_dir.is_none());
     }
@@ -317,6 +326,7 @@ mod tests {
             ("KEEPNET_PUBLIC_URL", "https://hub.example.lan"),
             ("KEEPNET_UI_DIR", "/srv/ui"),
             ("KEEPNET_TRUST_FORWARDED_FOR", "1"),
+            ("KEEPNET_SHUTDOWN_GRACE_SECS", "12"),
         ]
         .into_iter()
         .collect();
@@ -327,6 +337,7 @@ mod tests {
         assert_eq!(c.public_url, "https://hub.example.lan");
         assert_eq!(c.ui_dir, Some(PathBuf::from("/srv/ui")));
         assert_eq!(c.trash_days, 7);
+        assert_eq!(c.shutdown_grace_secs, 12);
         assert!(Config::load(Some(&p)).is_ok());
         assert!(Config::load(Some(&dir.path().join("missing.toml"))).is_err());
     }

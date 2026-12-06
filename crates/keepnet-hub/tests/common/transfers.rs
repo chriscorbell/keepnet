@@ -642,6 +642,14 @@ pub fn edit_db(data: &Path, sql: &str) {
     conn.execute_batch(sql).expect("edit the hub database");
 }
 
+/// One number from the hub's database (`SELECT COUNT(*) ...`). Only while no
+/// hub is running on it.
+pub fn query_count(data: &Path, sql: &str) -> i64 {
+    let conn = rusqlite::Connection::open(data.join("keepnet.db")).expect("open the hub database");
+    conn.query_row(sql, [], |r| r.get(0))
+        .expect("query the hub database")
+}
+
 fn wire(root: &Path, rel: &str) -> String {
     let base = root.to_str().unwrap();
     if rel.is_empty() {

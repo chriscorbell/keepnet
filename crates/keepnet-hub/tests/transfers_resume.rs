@@ -13,6 +13,7 @@ mod common;
 
 use common::transfers::*;
 use keepnet_proto::api::{TransferItemStatus, TransferJob, TransferState};
+use keepnet_proto::routes;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -917,5 +918,257 @@ async fn a_vanished_stage_is_copied_again_on_retry() {
         pattern(9_000, 42)
     );
     assert!(stages(&inbox).is_empty());
+    p.stop().await;
+}
+
+// --- Audit rows are written once ------------------------------------------------
+
+const TRANSFER_ROWS: &str = "SELECT COUNT(*) FROM audit_log WHERE action LIKE 'transfer.%'";
+
+/// The crash that `forget_the_finish` stands for loses the whole write that
+/// would have saved the item as ended; the item's audit row is part of that
+/// write, so it is lost too. The replay ends the item and writes the row
+/// once, and a job that is replayed after every item was saved as ended
+/// writes nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_finish_writes_one_audit_row() {
+    let p = Pair::start().await;
+    put(&p.files_a, "doc.txt", &pattern(30_000, 21));
+    std::fs::create_dir_all(p.db("inbox")).unwrap();
+    let created = p.copy(&["doc.txt"], "inbox").await;
+    p.wait_done(&created.id).await;
+    assert_eq!(p.audit("transfer.copy").await.len(), 1);
+
+    // The hub died before the answer was saved: neither the item as ended
+    // nor its audit row exists.
+    let id = created.id.clone();
+    let p = p
+        .restart_hub_with(
+            |_| {},
+            |data| {
+                forget_the_finish(data, &id);
+                edit_db(
+                    data,
+                    "DELETE FROM audit_log WHERE action LIKE 'transfer.%';",
+                );
+                assert_eq!(query_count(data, TRANSFER_ROWS), 0);
+            },
+            true,
+        )
+        .await;
+    p.wait_done(&id).await;
+    let rows = p.audit("transfer.copy").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].result, "ok");
+    assert_eq!(names_in(&p.db("inbox")), ["doc.txt"], "no second copy");
+
+    // The hub died after the item was saved as ended (and audited) but
+    // before the job was: the replay finds nothing to do.
+    let id = created.id.clone();
+    let p = p
+        .restart_hub_with(
+            |_| {},
+            |data| {
+                edit_db(
+                    data,
+                    &format!(
+                        "UPDATE transfer_jobs SET state='running', finished_at=NULL WHERE id='{id}';"
+                    ),
+                );
+                assert_eq!(query_count(data, TRANSFER_ROWS), 1);
+            },
+            true,
+        )
+        .await;
+    p.wait_done(&created.id).await;
+    assert_eq!(p.audit("transfer.copy").await.len(), 1);
+    p.stop().await;
+}
+
+// --- Shutdown and the last steps of a move -----------------------------------------
+
+/// A shutdown that begins while a move trashes its source waits for that
+/// step: the source is in the trash, the item is saved as done and its audit
+/// row is written, all before the hub is gone. The next start has nothing
+/// left to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_waits_for_a_move_to_trash_its_source() {
+    let p = Pair::start().await;
+    put(&p.files_a, "f.bin", &pattern(40_000, 51));
+    std::fs::create_dir_all(p.db("inbox")).unwrap();
+    p.hub.hub.state().transfer_jobs.set_finish_pause_ms(2_000);
+    let created = p.start_job("move", &["f.bin"], "inbox", None).await;
+    p.wait_job(&created.id, 30, "the trashing step", |j| {
+        j.phase == Some(keepnet_proto::api::TransferPhase::Trashing)
+    })
+    .await;
+
+    let source = p.da("f.bin");
+    let id = created.id.clone();
+    let p = p
+        .restart_hub_with(
+            |_| {},
+            |data| {
+                // The hub has stopped; this is what it left behind.
+                assert!(!source.exists(), "the source was not trashed before the stop");
+                assert_eq!(
+                    query_count(
+                        data,
+                        &format!(
+                            "SELECT COUNT(*) FROM transfer_items WHERE job_id='{id}' AND status='done'"
+                        )
+                    ),
+                    1,
+                    "the item was saved as done"
+                );
+                assert_eq!(
+                    query_count(
+                        data,
+                        "SELECT COUNT(*) FROM audit_log WHERE action='transfer.move' AND result='ok'"
+                    ),
+                    1,
+                    "its audit row was written"
+                );
+            },
+            true,
+        )
+        .await;
+    let job = p.wait_done(&created.id).await;
+    assert!(item(&job, 0).source_kept.is_none(), "{job:#?}");
+    assert_eq!(p.audit("transfer.move").await.len(), 1);
+    assert_eq!(p.trash_items("node-a").await.len(), 1);
+    p.stop().await;
+}
+
+/// A shutdown doesn't wait for a node that is away: a step that needs it is
+/// left for the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_does_not_wait_for_an_offline_node() {
+    let mut p = Pair::start().await;
+    put(&p.files_a, "f.bin", &pattern(40_000, 52));
+    std::fs::create_dir_all(p.db("inbox")).unwrap();
+    let created = p.copy(&["f.bin"], "inbox").await;
+    p.wait_done(&created.id).await;
+    p.a.stop_keeping_config().await;
+    let id = created.id.clone();
+    let started = std::time::Instant::now();
+    let p = p
+        .restart_hub_with(
+            |_| {},
+            |data| {
+                edit_db(
+                    data,
+                    &format!(
+                        "UPDATE transfer_jobs SET kind='move', state='running', finished_at=NULL \
+                         WHERE id='{id}'; \
+                         UPDATE transfer_items SET status='running' WHERE job_id='{id}';"
+                    ),
+                )
+            },
+            false,
+        )
+        .await;
+    common::agent::wait_online(&p.hub, &p.cookie, "node-b").await;
+    p.wait_job(&id, 30, "the job to wait for node-a", |j| {
+        j.state == TransferState::WaitingNode
+    })
+    .await;
+    let again = std::time::Instant::now();
+    let mut p = p.restart_hub_with(|_| {}, |_| {}, false).await;
+    assert!(
+        again.elapsed() < Duration::from_secs(20),
+        "the restart waited for the offline node: {:?} (first start {:?})",
+        again.elapsed(),
+        started.elapsed()
+    );
+    common::agent::wait_online(&p.hub, &p.cookie, "node-b").await;
+    p.a.restart(&p.hub, &p.cookie).await;
+    p.wait_done(&id).await;
+    p.stop().await;
+}
+
+// --- A move whose source is already gone -------------------------------------------
+
+/// A move job whose copy is in place and whose source is about to be trashed,
+/// as the database looks when the hub died around the trash step.
+fn become_a_move_at_the_trash_step(data: &std::path::Path, job: &str) {
+    edit_db(
+        data,
+        &format!(
+            "UPDATE transfer_jobs SET kind='move', state='running', finished_at=NULL \
+             WHERE id='{job}'; \
+             UPDATE transfer_items SET status='running' WHERE job_id='{job}';"
+        ),
+    );
+}
+
+/// The hub died after node-a trashed the source but before the item was
+/// saved. The replay finds the source gone, sees it in node-a's trash, and
+/// ends the item as a move that worked, not as "changed after it was
+/// copied".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_trashed_before_a_crash_counts_as_moved() {
+    let p = Pair::start().await;
+    put(&p.files_a, "f.bin", &pattern(40_000, 61));
+    std::fs::create_dir_all(p.db("inbox")).unwrap();
+    let created = p.copy(&["f.bin"], "inbox").await;
+    p.wait_done(&created.id).await;
+    let resp = p
+        .hub
+        .post_json(
+            &routes::fill(routes::NODE_TRASH, &[("node", "node-a")]),
+            Some(&p.cookie),
+            serde_json::json!({ "paths": [p.pa("f.bin")] }),
+        )
+        .await;
+    assert_eq!(resp.status(), 200);
+    assert!(!p.da("f.bin").exists());
+
+    let id = created.id.clone();
+    let p = p
+        .restart_hub_with(
+            |_| {},
+            |data| become_a_move_at_the_trash_step(data, &id),
+            true,
+        )
+        .await;
+    let job = p.wait_done(&id).await;
+    let it = item(&job, 0);
+    assert_eq!(it.status, TransferItemStatus::Done, "{it:?}");
+    assert!(it.source_kept.is_none(), "{it:?}");
+    let rows = p.audit("transfer.move").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].detail.contains("source moved to the trash"),
+        "{rows:?}"
+    );
+    assert_eq!(p.trash_items("node-a").await.len(), 1, "trashed once");
+    p.stop().await;
+}
+
+/// A source that is gone without a trace in the trash (deleted for good,
+/// say) is reported as gone, not as changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_that_vanished_is_reported_as_gone() {
+    let p = Pair::start().await;
+    put(&p.files_a, "f.bin", &pattern(40_000, 62));
+    std::fs::create_dir_all(p.db("inbox")).unwrap();
+    let created = p.copy(&["f.bin"], "inbox").await;
+    p.wait_done(&created.id).await;
+    std::fs::remove_file(p.da("f.bin")).unwrap();
+
+    let id = created.id.clone();
+    let p = p
+        .restart_hub_with(
+            |_| {},
+            |data| become_a_move_at_the_trash_step(data, &id),
+            true,
+        )
+        .await;
+    let job = p.wait_done(&id).await;
+    let kept = item(&job, 0).source_kept.as_ref().expect("source_kept");
+    assert_eq!(code_of(kept), "not_found", "{kept:?}");
+    assert!(kept.message.contains("no longer on node-a"), "{kept:?}");
+    assert!(!kept.message.contains("changed"), "{kept:?}");
     p.stop().await;
 }

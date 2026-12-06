@@ -91,6 +91,12 @@ pub struct ItemData {
     pub error: Option<ErrorBody>,
     pub failures: Vec<TransferFileError>,
     pub dirty: bool,
+    /// The item has ended and its audit row isn't written yet. Not stored
+    /// in a column: the row is written in the same database transaction
+    /// that saves the item as ended (see `store::save`), so the row exists
+    /// exactly when the saved item has ended, and a replay after a crash
+    /// can neither lose nor repeat it.
+    pub audit_due: bool,
 }
 
 impl ItemData {
@@ -124,6 +130,7 @@ impl ItemData {
             error: None,
             failures: Vec::new(),
             dirty: true,
+            audit_due: false,
         }
     }
 

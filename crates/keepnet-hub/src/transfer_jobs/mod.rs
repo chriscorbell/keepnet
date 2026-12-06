@@ -88,6 +88,10 @@ pub(crate) struct JobRt {
     /// Bytes of the file in flight (including what it already had).
     pub live: AtomicU64,
     pub last_persist: AtomicI64,
+    /// One database write of the job at a time: a second `persist` that
+    /// finds nothing left to write returns only after the first one has
+    /// committed, so "saved" always means saved.
+    persist_lock: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct Ctl {
@@ -106,6 +110,7 @@ impl JobRt {
             }),
             live: AtomicU64::new(0),
             last_persist: AtomicI64::new(0),
+            persist_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -241,6 +246,14 @@ impl TransferJobs {
     #[cfg(feature = "test-hooks")]
     pub fn corrupt_a_relayed_file_after(&self, files: u32) {
         self.engine.faults.corrupt_after(files);
+    }
+
+    /// Test hook: every item waits this long (milliseconds) just before its
+    /// source is trashed, so a test can shut the hub down in the middle of
+    /// the last steps. Only with the `test-hooks` feature.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_finish_pause_ms(&self, ms: u64) {
+        self.engine.faults.set_finish_pause_ms(ms);
     }
 
     /// Test hook: files relayed so far (zero-length files have no relay).
@@ -599,6 +612,7 @@ impl Engine {
 
     /// Writes what changed since the last write.
     pub async fn persist(&self, state: &AppState, rt: &JobRt) {
+        let _one_write = rt.persist_lock.lock().await;
         let live = rt.live.load(Ordering::Relaxed);
         let snap = {
             let mut d = rt.data.lock().expect("job poisoned");
@@ -620,6 +634,7 @@ impl Engine {
         };
         rt.last_persist.store(now_ms(), Ordering::Relaxed);
         let idxs: Vec<usize> = snap.items.iter().map(|i| i.idx).collect();
+        let audited: Vec<usize> = snap.audits.iter().map(|(i, _)| *i).collect();
         if let Err(e) = state.db.call(move |c| store::save(c, &snap)).await {
             tracing::debug!("transfers: saving job {} failed: {e}", rt.id);
             let mut d = rt.data.lock().expect("job poisoned");
@@ -627,6 +642,8 @@ impl Engine {
             for i in idxs {
                 if let Some(item) = d.items.get_mut(i) {
                     item.dirty = true;
+                    // Nothing was committed, so the audit row is still owed.
+                    item.audit_due = audited.contains(&i);
                 }
             }
         }
@@ -649,8 +666,7 @@ impl Engine {
             return false;
         }
         rt.live.store(0, Ordering::Relaxed);
-        let (ended, stages, audit_job) = rt.edit(|d| {
-            let mut ended = Vec::new();
+        let stages = rt.edit(|d| {
             let mut stages = Vec::new();
             for item in d.items.iter_mut() {
                 if !matches!(
@@ -660,7 +676,8 @@ impl Engine {
                     item.status = TransferItemStatus::Cancelled;
                     item.partial = 0;
                     item.dirty = true;
-                    ended.push(item.clone());
+                    // Written with the item, in one transaction.
+                    item.audit_due = true;
                 }
                 if item.stage_open {
                     stages.push((item.receive_id.clone(), item.target(&d.dest_dir)));
@@ -675,14 +692,11 @@ impl Engine {
             d.error = None;
             d.finalized = true;
             d.finished_at_ms = Some(now_ms());
-            (ended, stages, trail::JobFacts::of(d))
+            stages
         });
         let node = rt.view(|d| d.dest_node_id.clone());
         self.queue_stages(state, &node, stages).await;
         self.persist(state, rt).await;
-        for item in &ended {
-            trail::item_end(state, &audit_job, item).await;
-        }
         self.prune(state).await;
         true
     }
@@ -931,6 +945,19 @@ impl Engine {
                 if now - rt.last_persist.load(Ordering::Relaxed) >= PERSIST_EVERY_MS {
                     self.persist(state, &rt).await;
                 }
+            }
+            // A write that failed leaves the job dirty (a finished job
+            // included, with the audit rows it still owes): try again.
+            let owing: Vec<Arc<JobRt>> = self
+                .jobs
+                .lock()
+                .expect("jobs poisoned")
+                .values()
+                .filter(|rt| rt.state() != TransferState::Running && rt.view(|d| d.dirty))
+                .cloned()
+                .collect();
+            for rt in owing {
+                self.persist(state, &rt).await;
             }
             if self.cleanup_due.load(Ordering::SeqCst) && !self.cleaning.load(Ordering::Relaxed) {
                 let (engine, state) = (self.clone(), state.clone());

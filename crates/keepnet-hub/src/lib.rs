@@ -19,6 +19,7 @@ pub mod tls;
 pub mod transfer_jobs;
 pub mod user;
 pub mod util;
+pub mod work;
 pub mod zipstream;
 
 pub use config::Config;
@@ -64,9 +65,27 @@ impl RunningHub {
         let _ = (&mut self.server).await;
     }
 
-    /// Stops accepting connections, closes agent connections and waits (a
-    /// few seconds at most) for in-flight requests.
+    /// Stops the hub cleanly: first no new requests and no new file changes
+    /// (transfer jobs stop at their next safe point); then it waits, at most
+    /// `shutdown_grace_secs`, for the file changes already running to finish
+    /// with the nodes still connected (so their audit rows and library
+    /// updates are written); then it closes the agent connections and waits
+    /// (a few seconds at most) for in-flight requests.
     pub async fn shutdown(self) {
+        let grace = Duration::from_secs(self.state.config.shutdown_grace_secs);
+        self.state.begin_drain();
+        let running = self.state.work.running();
+        if running > 0 {
+            tracing::info!("waiting for {running} running file change(s) to finish");
+            if !self.state.work.wait_idle(grace).await {
+                tracing::warn!(
+                    "{} file change(s) were still running after {}s; stopping them (they can \
+                     be repeated: the audit log shows what completed)",
+                    self.state.work.running(),
+                    grace.as_secs()
+                );
+            }
+        }
         self.state.shutdown.cancel();
         self.state.agents.close_all();
         let abort = self.server.abort_handle();
@@ -164,7 +183,9 @@ pub async fn start(config: Config) -> Result<RunningHub> {
     // Copies and moves between nodes: resume what was left unfinished.
     transfer_jobs::TransferJobs::spawn(state.clone());
 
-    let shutdown = state.shutdown.clone();
+    // The server stops taking requests when the shutdown *begins*; the rest
+    // (agent connections, running jobs) stops when it ends.
+    let shutdown = state.draining.clone();
     let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
     let server = match &tls {
         Some(tls) => {

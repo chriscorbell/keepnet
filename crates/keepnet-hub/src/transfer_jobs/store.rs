@@ -2,6 +2,7 @@
 //! function takes a connection and runs inside `Db::call`.
 
 use super::model::*;
+use super::trail::{AuditRow, JobFacts};
 use keepnet_proto::api::{TransferItemStatus, TransferKind};
 use keepnet_proto::{EntryKind, ErrorBody};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -13,6 +14,9 @@ pub struct Snapshot {
     pub totals: (u64, u64, u64, u64),
     /// The source path of the item being worked on.
     pub current: Option<String>,
+    /// Audit rows of items that ended: `(item idx, row)`. Written in the
+    /// same transaction as the items.
+    pub audits: Vec<(usize, AuditRow)>,
 }
 
 /// Takes what needs saving and clears the dirty flags (the caller puts
@@ -29,8 +33,15 @@ pub fn take_snapshot(d: &mut JobData) -> Snapshot {
         .and_then(|i| d.items.get(i))
         .map(|i| i.source.clone());
     let items: Vec<ItemData> = d.items.iter().filter(|i| i.dirty).cloned().collect();
+    let facts = JobFacts::of(d);
+    let audits = items
+        .iter()
+        .filter(|i| i.audit_due)
+        .map(|i| (i.idx, AuditRow::of(&facts, i)))
+        .collect();
     for i in d.items.iter_mut() {
         i.dirty = false;
+        i.audit_due = false;
     }
     d.dirty = false;
     let mut job = d.clone();
@@ -40,6 +51,7 @@ pub fn take_snapshot(d: &mut JobData) -> Snapshot {
         items,
         totals,
         current,
+        audits,
     }
 }
 
@@ -150,6 +162,12 @@ pub fn save(c: &mut Connection, s: &Snapshot) -> rusqlite::Result<()> {
     for i in &s.items {
         write_item(&tx, &d.id, i)?;
     }
+    // An item's audit row commits together with the item as ended: after a
+    // crash either both are there (the item is never run again) or neither
+    // (the item runs again and writes the row once).
+    for (_, row) in &s.audits {
+        row.insert(&tx)?;
+    }
     tx.commit()
 }
 
@@ -187,6 +205,7 @@ fn item_from_row(r: &Row<'_>) -> rusqlite::Result<(String, ItemData)> {
             failures: from_json(r.get(25)?).unwrap_or_default(),
             finishing: r.get(26)?,
             dirty: false,
+            audit_due: false,
         },
     ))
 }
@@ -659,6 +678,51 @@ mod tests {
             finalized: false,
             dirty: false,
         }
+    }
+
+    fn audit_count(c: &Connection) -> rusqlite::Result<i64> {
+        c.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))
+    }
+
+    /// An item's audit row is written by the same transaction that saves it
+    /// as ended: once, and not at all when that save doesn't go through.
+    #[tokio::test]
+    async fn an_ended_item_and_its_audit_row_are_saved_together() {
+        let (_d, db) = db_with_nodes().await;
+        let mut j = job("j-audit");
+        let j2 = j.clone();
+        db.call(move |c| insert_job(c, &j2)).await.unwrap();
+
+        j.items[0].status = TransferItemStatus::Done;
+        j.items[0].dest = Some("/C:/data/a.bin".into());
+        j.items[0].dirty = true;
+        j.items[0].audit_due = true;
+        let snap = take_snapshot(&mut j);
+        assert_eq!(snap.audits.len(), 1);
+        assert_eq!(snap.audits[0].0, 0);
+        assert_eq!(snap.audits[0].1.action, "transfer.move");
+        assert_eq!(snap.audits[0].1.result, "ok");
+        assert!(!j.items[0].audit_due, "the snapshot took the debt");
+        db.call(move |c| save(c, &snap)).await.unwrap();
+        assert_eq!(db.call(|c| audit_count(c)).await.unwrap(), 1);
+
+        // Saving the item again (a replay, a later progress write) adds
+        // nothing: the debt was paid with the first write.
+        j.items[0].dirty = true;
+        let snap = take_snapshot(&mut j);
+        assert!(snap.audits.is_empty());
+        db.call(move |c| save(c, &snap)).await.unwrap();
+        assert_eq!(db.call(|c| audit_count(c)).await.unwrap(), 1);
+
+        // A save that fails writes no row (and the caller still owes it).
+        let mut ghost = job("j-ghost");
+        ghost.items[0].status = TransferItemStatus::Done;
+        ghost.items[0].dirty = true;
+        ghost.items[0].audit_due = true;
+        let snap = take_snapshot(&mut ghost);
+        assert_eq!(snap.audits.len(), 1);
+        assert!(db.call(move |c| save(c, &snap)).await.is_err());
+        assert_eq!(db.call(|c| audit_count(c)).await.unwrap(), 1);
     }
 
     #[tokio::test]

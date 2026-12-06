@@ -5,7 +5,6 @@
 
 use super::errors::{self, Class, MAX_FILE_FAILURES, classify};
 use super::model::*;
-use super::trail::{self, JobFacts};
 use super::{Engine, JobRt, store};
 use crate::fileops::write_request;
 use crate::state::{AppState, Shared};
@@ -161,6 +160,20 @@ impl Run {
         self.guard(tokio::time::sleep(d)).await
     }
 
+    /// True once the hub has begun a clean shutdown.
+    pub fn draining(&self) -> bool {
+        self.state.draining.is_cancelled()
+    }
+
+    /// Stops the task at a safe point when the hub is shutting down.
+    pub fn stop_if_draining(&self) -> Flow<()> {
+        if self.draining() {
+            Err(Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn set_phase(&self, phase: Option<TransferPhase>) {
         self.rt.edit(|d| d.phase = phase);
     }
@@ -179,10 +192,6 @@ impl Run {
         self.rt.view(|d| d.items[idx].clone())
     }
 
-    fn facts(&self) -> JobFacts {
-        self.rt.view(JobFacts::of)
-    }
-
     /// Waits while a node the job needs is offline (state `waiting_node`).
     pub async fn ensure_nodes(&self) -> Flow<()> {
         let mut changes = self.state.agents.subscribe();
@@ -196,6 +205,11 @@ impl Run {
             ]
             .into_iter()
             .find(|(id, _)| !self.state.agents.is_online(id));
+            if offline.is_some() && self.draining() {
+                // Nobody waits for a node while the hub is going down: the
+                // job resumes at the next start.
+                return Err(Stopped);
+            }
             let Some((id, name)) = offline else {
                 let back = self.rt.edit(|d| {
                     let was = d.state == TransferState::WaitingNode;
@@ -245,22 +259,16 @@ impl Run {
 
     /// Ends the job as failed because a node is gone for good.
     async fn fail_everything(&self, error: ErrorBody) {
-        let ended: Vec<ItemData> = self.rt.edit(|d| {
-            let mut ended = Vec::new();
+        self.rt.edit(|d| {
             for item in d.items.iter_mut().filter(|i| i.is_open()) {
                 item.status = TransferItemStatus::Failed;
                 item.error = Some(error.clone());
                 item.dirty = true;
-                ended.push(item.clone());
+                item.audit_due = true;
             }
             finalize(d);
-            ended
         });
         self.persist().await;
-        let facts = self.facts();
-        for item in &ended {
-            trail::item_end(&self.state, &facts, item).await;
-        }
         self.engine.prune(&self.state).await;
     }
 
@@ -278,6 +286,11 @@ impl Run {
                 Ok(v) => {
                     self.clear_error();
                     return Ok(Ok(v));
+                }
+                Err(e) if self.draining() && classify(&e) != Class::Permanent => {
+                    // A step that has to be tried again isn't waited for
+                    // during a shutdown; the next start does it.
+                    return Err(Stopped);
                 }
                 Err(e) => match classify(&e) {
                     Class::Offline => {
@@ -356,6 +369,9 @@ impl Run {
                 next
             });
             let Some(idx) = next else { break };
+            // A shutdown has begun: take no new item (what is under way
+            // finishes; the rest resumes at the next start).
+            self.stop_if_draining()?;
             self.process_item(idx).await?;
         }
         self.rt.live.store(0, Ordering::Relaxed);
@@ -560,6 +576,9 @@ impl Run {
         // left. The stage must not be opened again: it is gone, and a new
         // one would collide with the copy (or replace it with nothing).
         if item.dest.is_some() {
+            let Some(_work) = self.state.work.enter() else {
+                return Err(Stopped);
+            };
             return self.complete_item(idx, &item).await;
         }
         // An item whose finish was sent but not answered (and saved) skips
@@ -674,6 +693,7 @@ impl Run {
                 break;
             }
             for file in page {
+                self.stop_if_draining()?;
                 cursor = file.seq;
                 // The item may have changed (size after a stale restart).
                 *item = self.item(idx);
@@ -853,6 +873,11 @@ impl Run {
     /// happens in between (a crash, a pause, a lost reply) the next pass
     /// knows what it has to do.
     async fn finish_item(&self, idx: usize, target: &str) -> Flow<()> {
+        // From here to the audit row a shutdown waits for the item (see
+        // `work`), unless it has begun already.
+        let Some(_work) = self.state.work.enter() else {
+            return Err(Stopped);
+        };
         self.set_phase(Some(TransferPhase::Finishing));
         self.rt.edit_item(idx, |i| i.finishing = true);
         self.persist().await;
@@ -913,6 +938,7 @@ impl Run {
     async fn complete_item(&self, idx: usize, item: &ItemData) -> Flow<()> {
         let kept = if self.kind == TransferKind::Move {
             self.set_phase(Some(TransferPhase::Trashing));
+            self.engine.faults.finish_pause().await;
             self.finish_move(idx, item).await?
         } else {
             None
@@ -1055,11 +1081,12 @@ impl Run {
         Ok(())
     }
 
-    /// Saves an item that reached its end and writes its audit row.
+    /// Saves an item that reached its end. Its audit row is written by the
+    /// same database transaction (see `store::save`), so a crash can't leave
+    /// the item ended without the row, nor make a replay write it twice.
     async fn end_item(&self, idx: usize) {
+        self.rt.edit_item(idx, |i| i.audit_due = true);
         self.persist().await;
-        let item = self.item(idx);
-        trail::item_end(&self.state, &self.facts(), &item).await;
     }
 
     // --- moves ----------------------------------------------------------------
@@ -1083,8 +1110,8 @@ impl Run {
             )));
         }
         match self.retry(|| self.source_unchanged(idx, item)).await? {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Source::Same) => {}
+            Ok(Source::Changed) => {
                 return Ok(Some(ErrorBody::new(
                     ErrorCode::Stale,
                     format!(
@@ -1093,6 +1120,7 @@ impl Run {
                     ),
                 )));
             }
+            Ok(Source::Gone) => return self.gone_source(item).await,
             Err(e) => return Ok(Some(e)),
         }
         let req = WriteRequest::Trash {
@@ -1115,30 +1143,70 @@ impl Run {
         }
     }
 
-    /// True when the source is still exactly what was scanned.
-    async fn source_unchanged(&self, idx: usize, item: &ItemData) -> Result<bool, ErrorBody> {
+    /// The source of a move that is missing when its last step runs. After a
+    /// crash during the trash step (or a reply that never came) the hub asks
+    /// again, and the source is gone because the first request did trash it.
+    /// The node's trash tells: an entry that was trashed from this path since
+    /// the job began means the source did go to the trash (whoever put it
+    /// there, the move's outcome is the same). `None`: it did.
+    async fn gone_source(&self, item: &ItemData) -> Flow<Option<ErrorBody>> {
+        let since = self.rt.view(|d| d.created_at_ms);
+        let listed = self
+            .retry(|| self.write(&self.src_id, WriteRequest::TrashList))
+            .await?;
+        match listed {
+            Ok(WriteResponse::TrashItems { items, .. })
+                if items
+                    .iter()
+                    .any(|t| t.original_path == item.source && t.deleted_at_ms >= since) =>
+            {
+                Ok(None)
+            }
+            _ => Ok(Some(ErrorBody::new(
+                ErrorCode::NotFound,
+                format!(
+                    "“{}” was no longer on {} after it was copied (it was moved or deleted), \
+                     so there was nothing to move to the trash.",
+                    item.name, self.src_name
+                ),
+            ))),
+        }
+    }
+
+    /// Compares the source with what was scanned.
+    async fn source_unchanged(&self, idx: usize, item: &ItemData) -> Result<Source, ErrorBody> {
         if item.kind == EntryKind::File {
             let entry = match self.state.agents.stat(&self.src_id, &item.source).await {
                 Ok(e) => e,
-                Err(e) if e.code == ErrorCode::NotFound => return Ok(false),
+                Err(e) if e.code == ErrorCode::NotFound => return Ok(Source::Gone),
                 Err(e) => return Err(e),
             };
-            return Ok(entry.kind == EntryKind::File
-                && !entry.is_symlink
-                && entry.size == item.size
-                && entry.mtime_ms == item.mtime_ms);
+            return Ok(Source::from_same(
+                entry.kind == EntryKind::File
+                    && !entry.is_symlink
+                    && entry.size == item.size
+                    && entry.mtime_ms == item.mtime_ms,
+            ));
         }
         let handle = self
             .state
             .agents
             .get(&self.src_id)
             .ok_or_else(|| offline_error(&self.src_name))?;
-        let mut stream = handle.request_stream(AgentRequest::Tree {
+        let mut stream = match handle.request_stream(AgentRequest::Tree {
             path: item.source.clone(),
-        })?;
+        }) {
+            Ok(s) => s,
+            Err(e) if e.code == ErrorCode::NotFound => return Ok(Source::Gone),
+            Err(e) => return Err(e),
+        };
         let mut count = 0u64;
         loop {
-            let (resp, more) = stream.next().await?;
+            let (resp, more) = match stream.next().await {
+                Ok(r) => r,
+                Err(e) if e.code == ErrorCode::NotFound => return Ok(Source::Gone),
+                Err(e) => return Err(e),
+            };
             let AgentResponse::Tree { entries } = resp else {
                 return Err(unexpected("a folder walk", resp));
             };
@@ -1148,7 +1216,7 @@ impl Run {
                     || e.error.is_some()
                     || !matches!(e.kind, EntryKind::File | EntryKind::Dir)
                 {
-                    return Ok(false);
+                    return Ok(Source::Changed);
                 }
                 seen.push(store::Seen {
                     rel: e.rel,
@@ -1166,7 +1234,7 @@ impl Run {
                 .await
                 .map_err(|e| ErrorBody::new(ErrorCode::Internal, e.to_string()))?;
             if !same {
-                return Ok(false);
+                return Ok(Source::Changed);
             }
             if !more {
                 break;
@@ -1179,12 +1247,28 @@ impl Run {
             .call(move |c| store::manifest_len(c, &job, idx))
             .await
             .map_err(|e| ErrorBody::new(ErrorCode::Internal, e.to_string()))?;
-        Ok(count == total)
+        Ok(Source::from_same(count == total))
     }
 
     /// Where a file of the item sits on the source node.
     pub fn source_path(&self, item: &ItemData, rel: &str) -> String {
         join_rel(&item.source, rel)
+    }
+}
+
+/// What the source of a move looks like when its last step runs.
+enum Source {
+    /// Exactly what was scanned.
+    Same,
+    /// Something is there, but not what was copied.
+    Changed,
+    /// Nothing is there any more.
+    Gone,
+}
+
+impl Source {
+    fn from_same(same: bool) -> Source {
+        if same { Source::Same } else { Source::Changed }
     }
 }
 

@@ -3,7 +3,6 @@
 use super::errors::code_str;
 use super::model::{ItemData, JobData};
 use crate::fileops::location;
-use crate::state::AppState;
 use keepnet_proto::api::{ConflictMode, TransferItemStatus, TransferKind};
 
 /// The parts of a job an audit row needs.
@@ -97,20 +96,47 @@ pub fn detail(job: &JobFacts, item: &ItemData) -> String {
     parts.join(", ")
 }
 
-/// Records how an item ended (done, failed, skipped or cancelled).
-pub async fn item_end(state: &AppState, job: &JobFacts, item: &ItemData) {
-    let target = job.target(item);
-    let detail = detail(job, item);
-    let (result, detail) = match item.status {
-        TransferItemStatus::Done => ("ok".to_string(), detail),
-        TransferItemStatus::Skipped => ("skipped".to_string(), detail),
-        TransferItemStatus::Cancelled => ("cancelled".to_string(), detail),
-        _ => match &item.error {
-            Some(e) => (code_str(e.code), format!("{detail}; {}", e.message)),
-            None => ("io".to_string(), detail),
-        },
-    };
-    crate::audit::record(&state.db, "owner", job.action(), &target, &result, &detail).await;
+/// One audit row: how an item ended (done, failed, skipped or cancelled).
+/// It is written by `store::save`, in the transaction that saves the item as
+/// ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRow {
+    pub action: &'static str,
+    pub target: String,
+    pub result: String,
+    pub detail: String,
+}
+
+impl AuditRow {
+    pub fn of(job: &JobFacts, item: &ItemData) -> AuditRow {
+        let detail = detail(job, item);
+        let (result, detail) = match item.status {
+            TransferItemStatus::Done => ("ok".to_string(), detail),
+            TransferItemStatus::Skipped => ("skipped".to_string(), detail),
+            TransferItemStatus::Cancelled => ("cancelled".to_string(), detail),
+            _ => match &item.error {
+                Some(e) => (code_str(e.code), format!("{detail}; {}", e.message)),
+                None => ("io".to_string(), detail),
+            },
+        };
+        AuditRow {
+            action: job.action(),
+            target: job.target(item),
+            result,
+            detail,
+        }
+    }
+
+    pub fn insert(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        crate::audit::insert(
+            conn,
+            "owner",
+            self.action,
+            &self.target,
+            &self.result,
+            &self.detail,
+        )
+    }
 }
 
 #[cfg(test)]

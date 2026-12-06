@@ -94,6 +94,8 @@ pub(crate) mod hooks {
         pub started: AtomicU64,
         /// Bytes the pumps took from source uploads.
         pub taken: AtomicU64,
+        /// Milliseconds an item waits just before its source is trashed.
+        pub finish_pause_ms: AtomicU64,
     }
 }
 
@@ -113,6 +115,19 @@ impl Faults {
 
     pub fn taken(&self) -> u64 {
         self.hooks.taken.load(Ordering::SeqCst)
+    }
+
+    pub fn set_finish_pause_ms(&self, ms: u64) {
+        self.hooks.finish_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// The last steps of an item (a move trashing its source) wait here, so
+    /// a test can begin a shutdown while they are under way.
+    pub async fn finish_pause(&self) {
+        let ms = self.hooks.finish_pause_ms.load(Ordering::SeqCst);
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
     }
 
     /// A pipe starts: is this the one to corrupt?
@@ -153,6 +168,8 @@ impl Faults {
     async fn gate(&self) {}
 
     fn on_taken(&self, _: u64) {}
+
+    pub async fn finish_pause(&self) {}
 }
 
 /// Paces all transfers to `rate` bytes per second together (0: unlimited).

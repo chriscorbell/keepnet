@@ -59,7 +59,13 @@ pub fn router(state: Shared) -> Router {
     let api = Router::new()
         .merge(json)
         .merge(streams)
-        .layer(from_fn_with_state(state.clone(), api_guard));
+        .layer(from_fn_with_state(state.clone(), api_guard))
+        // Outermost: file changes that outlive their request are counted
+        // for a clean shutdown (`fileops::detached`).
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::fileops::scope_work,
+        ));
 
     Router::new()
         .merge(api)
