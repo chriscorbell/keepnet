@@ -11,6 +11,7 @@ pub mod db;
 pub mod error;
 pub mod http;
 pub mod nodes;
+pub mod preview;
 pub mod state;
 pub mod user;
 pub mod util;
@@ -90,6 +91,15 @@ pub async fn start(config: Config) -> Result<RunningHub> {
         None => tracing::info!("no web UI directory found; serving a placeholder page"),
     }
     let app = http::router(state.clone());
+
+    // Find the preview tools in the background, so the first preview
+    // doesn't wait for it.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            state.previews.tools().await;
+        });
+    }
 
     // Housekeeping: drop expired sessions and stale join tokens (also once
     // at startup, since the first interval tick fires immediately).

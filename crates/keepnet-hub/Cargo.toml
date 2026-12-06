@@ -19,7 +19,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tokio-util.workspace = true
 futures-util.workspace = true
 bytes.workspace = true
@@ -41,10 +41,13 @@ crc32fast.workspace = true
 uuid.workspace = true
 percent-encoding.workspace = true
 httpdate = "1.0.3"
+tempfile.workspace = true
+libc.workspace = true
+pdfium-render.workspace = true
+jpeg-encoder.workspace = true
 
 [dev-dependencies]
 keepnet-agent = { path = "../keepnet-agent" }
-tempfile.workspace = true
 zip.workspace = true
 tokio-tungstenite.workspace = true
 reqwest = { workspace = true, features = ["multipart", "query"] }

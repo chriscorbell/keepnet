@@ -42,6 +42,12 @@ enum UserCommand {
 }
 
 fn main() -> Result<()> {
+    // `keepnet-hub preview-worker ...`: a sandboxed subprocess for preview
+    // libraries (see keepnet_hub::preview::pdf). No config, no logging setup.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("preview-worker") {
+        std::process::exit(keepnet_hub::preview::pdf::worker_main(&args[2..]));
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

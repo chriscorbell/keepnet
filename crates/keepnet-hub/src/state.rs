@@ -4,6 +4,7 @@ use crate::agents::{AgentRegistry, Transfers};
 use crate::auth::ratelimit::RateLimiter;
 use crate::config::Config;
 use crate::db::{Db, DbError};
+use crate::preview::Previews;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -25,6 +26,7 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     /// Directory the web UI is served from, if any.
     pub ui_dir: Option<std::path::PathBuf>,
+    pub previews: Previews,
     setup_done: AtomicBool,
 }
 
@@ -34,7 +36,14 @@ impl AppState {
     pub fn new(config: Config, db: Db) -> Shared {
         let cookie_secure = config.cookie_secure();
         let ui_dir = crate::http::ui::resolve_ui_dir(config.ui_dir.as_deref());
+        let previews = Previews::new(
+            config.previews.clone(),
+            &config.data_dir,
+            db.clone(),
+            config.preview_cache_mb.saturating_mul(1024 * 1024),
+        );
         Arc::new(AppState {
+            previews,
             config,
             cookie_secure,
             db,

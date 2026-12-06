@@ -19,7 +19,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Built web UI. Unset: try `./web/dist`, else a "web UI not built" page.
     pub ui_dir: Option<PathBuf>,
-    /// Preview cache size limit (unused until previews exist).
+    /// Preview cache size limit.
     pub preview_cache_mb: u64,
     /// Days to keep trashed items (unused until trash exists).
     pub trash_days: u32,
@@ -29,6 +29,8 @@ pub struct Config {
     pub insecure_cookies: bool,
     /// Take the client IP from `X-Forwarded-For` (behind a reverse proxy).
     pub trust_forwarded_for: bool,
+    /// Preview tools and limits (`[previews]`).
+    pub previews: crate::preview::PreviewConfig,
 }
 
 impl Default for Config {
@@ -43,6 +45,7 @@ impl Default for Config {
             dev_mode: false,
             insecure_cookies: false,
             trust_forwarded_for: false,
+            previews: Default::default(),
         }
     }
 }
@@ -116,6 +119,7 @@ impl Config {
         if let Some(v) = flag("KEEPNET_TRUST_FORWARDED_FOR")? {
             self.trust_forwarded_for = v;
         }
+        self.previews.apply_env(&get)?;
         Ok(())
     }
 
@@ -125,6 +129,7 @@ impl Config {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             bail!("public_url must start with http:// or https://, got {url:?}");
         }
+        self.previews.validate()?;
         Ok(())
     }
 

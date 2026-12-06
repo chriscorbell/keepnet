@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
 /// Migrations in order. Index + 1 is the `user_version` after applying.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0003_previews.sql"),
+];
 
 const POOL_SIZE: usize = 4;
 

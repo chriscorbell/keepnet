@@ -7,6 +7,8 @@ pub mod dev;
 pub mod download;
 pub mod extract;
 pub mod nodes;
+pub mod preview;
+pub mod preview_media;
 pub mod session;
 pub mod ui;
 pub mod zip;
@@ -23,14 +25,19 @@ pub fn router(state: Shared) -> Router {
     let mut json = Router::new()
         .merge(session::routes())
         .merge(nodes::routes())
-        .merge(admin::routes());
+        .merge(admin::routes())
+        .merge(preview::json_routes());
     if state.config.dev_mode {
         json = json.merge(dev::routes());
     }
     let json = json.layer(CompressionLayer::new());
 
     // Raw bytes and zips: never compressed.
-    let streams = Router::new().merge(download::routes()).merge(zip::routes());
+    let streams = Router::new()
+        .merge(download::routes())
+        .merge(zip::routes())
+        .merge(preview::stream_routes())
+        .merge(preview_media::routes());
 
     // Everything under /api/v1 goes through the CSRF + session guard.
     let api = Router::new()
