@@ -48,8 +48,8 @@ async function selectRow(page: Page, p: string): Promise<void> {
   await expect(row).toHaveAttribute("aria-selected", "true");
 }
 
-/** The toast that says `text`. */
-const toast = (page: Page, text: string | RegExp): Locator => page.getByRole("status").filter({ hasText: text });
+/** The toast that says `text`: one notice in the stack (the stack itself is the live region). */
+const toast = (page: Page, text: string | RegExp): Locator => page.getByTestId("notices").locator(".notice").filter({ hasText: text });
 
 /** What the hub lists in a folder of node-a, by name. */
 async function listing(page: Page, dir: string): Promise<string[]> {

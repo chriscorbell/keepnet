@@ -92,6 +92,9 @@ async function openFolder(page: Page, node: string, dir: string): Promise<void> 
  * the target and let go. `whileOver` runs while the pointer hovers the target, before the drop.
  */
 async function drag(page: Page, from: Locator, to: Locator, opts: { shift?: boolean; whileOver?: () => Promise<void> } = {}): Promise<void> {
+  // An open machine's places can push the sidebar's pinned folders below the fold.
+  await to.scrollIntoViewIfNeeded();
+  await from.scrollIntoViewIfNeeded();
   const a = await from.locator(".cell-size").boundingBox();
   const b = await to.boundingBox();
   if (!a || !b) throw new Error("drag source or target isn't on screen");

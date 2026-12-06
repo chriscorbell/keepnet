@@ -50,7 +50,7 @@ test("the undo toast fits the screen, has a full-size button, and a tap puts the
 
   await trashByTap(page, scratch, name);
   expect(existsSync(file)).toBe(false);
-  const note = page.getByRole("status").filter({ hasText: "to the trash" });
+  const note = page.getByTestId("notices").locator(".notice").filter({ hasText: "to the trash" });
   await expect(note).toBeVisible();
 
   const view = page.viewportSize()!;
