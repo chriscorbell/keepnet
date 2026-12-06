@@ -100,7 +100,9 @@ node and shows it in the admin page.
 ### Start and reconciliation
 
 Where the state lives: the **hub** owns the change cursor (in `index.db`, updated
-atomically with the data) and each folder's last-listed mtime. The **agent** owns
+atomically with the data), each folder's last-listed mtime, and whether a
+reconcile it started is still owed (a flag in `index.db`, set before it asks for
+folder stamps and cleared once the agent accepted its last rescan request). The **agent** owns
 its epoch, the batches it hasn't seen acknowledged, and a small state file
 (`index-state.json` next to its config) with the settings its index was built with,
 the roots it last indexed (so a root dropped from the config is removed on the next
@@ -113,7 +115,7 @@ After the welcome, the hub sends
 
 | Mode | When | What happens |
 | --- | --- | --- |
-| `journal` | Same epoch, and the agent still holds every batch after the cursor (a reconnect without an agent restart, including one in the middle of a full walk) | The agent resends those batches, then continues where it was. |
+| `journal` | Same epoch, and the agent still holds every batch after the cursor (a reconnect without an agent restart, including one in the middle of a full walk); or a full walk is running in a new epoch the hub hasn't applied a batch of yet | The agent resends those batches (from `seq` 1 of its epoch in the second case), then continues where it was. If the hub still owes a reconcile, it runs it now. |
 | `full` | The hub has no index for the node, the ignore list or network-mount choices changed, or the daily full scan is due | The agent walks everything; listings replace what the hub has. |
 | `reconcile` | The cursor is from another epoch (the agent restarted) or older than what the agent kept (its buffer overflowed while disconnected) | Per-folder mtime comparison, below. |
 | `disabled` | Indexing is turned off in the agent config | Nothing; the node is browsable only while online. |
@@ -126,7 +128,10 @@ listed, are requested with `rescan` (up to 500 per request), and their fresh
 listings arrive through the change stream like everything else. A deleted folder
 disappears when its parent (whose mtime changed) is listed again. The same walk
 re-establishes the agent's change watches. If the connection drops before the hub
-has received every stamp, the next start asks for reconciliation again. Changes to file contents don't change a
+has received every stamp, the next start asks for reconciliation again; if it
+drops after that but before the agent accepted the last `rescan`, the hub still
+has its flag set and reconciles again after a `journal` start (a `full` start
+clears it). Changes to file contents don't change a
 folder's mtime, so reconciliation can miss them; the daily full rescan catches
 those.
 
@@ -142,8 +147,9 @@ those.
   temporary filesystems, container overlay layers and network mounts (unless the
   owner opts a mount in), minus the ignore list. `[index] roots` in the agent config
   overrides the starting points. The mount table is re-read before every walk and
-  scheduled rescan and every five minutes: a filesystem mounted inside an indexed
-  folder is cleared from it, and one unmounted from it is listed again.
+  scheduled rescan, at every `start` and settings change, and every five minutes:
+  a filesystem mounted inside an indexed folder is cleared from it, and one
+  unmounted from it is listed again.
 - Changes are watched with the `notify` crate. On Linux each folder gets its own
   inotify watch up to a cap (`max_watches`, and below the kernel's
   `max_user_watches`); folders past it, and opted-in network mounts, are rescanned

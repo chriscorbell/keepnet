@@ -9,7 +9,9 @@
 //!   reader only pushes into the channel (never waits for the database), and
 //!   the agent's window of unacknowledged batches bounds the queue; the queue
 //!   is bounded ([`EVENT_QUEUE`]) and an agent that overflows it (it ignored
-//!   the ack window) is disconnected.
+//!   the ack window) is disconnected. Statuses never take the last
+//!   `INDEX_WINDOW` slots: past that only the newest one is kept, aside, and
+//!   stored once the queue ahead of it is drained.
 //! - the **control task** sends `Start` (with the hub's settings and the
 //!   node's change cursor), runs the reconcile when the agent asks for one or
 //!   when a batch gap shows the hub missed changes, and pushes settings
@@ -34,6 +36,13 @@
 //! fully listed, or have another mtime. Requests go out in groups of at most
 //! [`RESCAN_MAX_DIRS`] as the stamps stream in, so memory stays bounded for
 //! any number of folders. The fresh listings arrive as ordinary batches.
+//!
+//! The hub owns whether a reconcile is still owed: `index_nodes.
+//! reconcile_pending` is set before the stamps are asked for and cleared once
+//! the agent accepted the last `Rescan`. A connection that drops in between
+//! leaves it set, and the next `Start` that comes back `journal` (the agent
+//! has nothing to redo on its side) reconciles again; one that comes back
+//! `full` clears it, since the walk lists everything anyway.
 
 use super::ingest::{self, ApplyStatus, Fence, ListingState};
 use super::settings;
@@ -41,8 +50,8 @@ use super::store::{node_key, split_path};
 use crate::agents::registry::{AgentHandle, Outbound};
 use crate::state::Shared;
 use keepnet_proto::agent::index::{
-    AgentIndexStatus, CAP_INDEX, DirStamp, IndexBatch, IndexRequest, IndexResponse, IndexSyncMode,
-    RESCAN_MAX_DIRS,
+    AgentIndexStatus, CAP_INDEX, DirStamp, INDEX_WINDOW, IndexBatch, IndexRequest, IndexResponse,
+    IndexSyncMode, RESCAN_MAX_DIRS,
 };
 use keepnet_proto::agent::{AgentRequest, AgentResponse, HubMessage};
 use keepnet_proto::{ErrorBody, ErrorCode};
@@ -52,7 +61,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// How many times a failing batch is retried before the hub moves on (the
@@ -61,8 +70,10 @@ const APPLY_RETRIES: u32 = 2;
 
 /// Events (batches and statuses) that may wait for the apply task per
 /// connection. A well-behaved agent has at most `INDEX_WINDOW` batches in
-/// flight, so reaching this means it ignores the ack window.
+/// flight, and statuses leave that many slots free, so reaching this means
+/// it ignores the ack window.
 pub const EVENT_QUEUE: usize = 64;
+const _: () = assert!(EVENT_QUEUE > 2 * INDEX_WINDOW);
 
 /// WebSocket close code for a policy violation.
 const CLOSE_POLICY: u16 = 1008;
@@ -70,6 +81,19 @@ const CLOSE_POLICY: u16 = 1008;
 enum SyncMsg {
     Batch(IndexBatch),
     Status(AgentIndexStatus),
+}
+
+/// The newest status that arrived while the event queue was nearly full.
+#[derive(Default)]
+struct StatusSlot {
+    latest: Mutex<Option<AgentIndexStatus>>,
+    notify: Notify,
+}
+
+impl StatusSlot {
+    fn take(&self) -> Option<AgentIndexStatus> {
+        self.latest.lock().expect("status slot poisoned").take()
+    }
 }
 
 enum Ctl {
@@ -90,6 +114,7 @@ pub struct SyncHandle {
     /// this one.
     stop: CancellationToken,
     overflowed: Arc<AtomicBool>,
+    status_slot: Arc<StatusSlot>,
 }
 
 impl SyncHandle {
@@ -102,9 +127,27 @@ impl SyncHandle {
         }
     }
 
+    /// Queues a status. Never blocks, and never takes one of the last
+    /// `INDEX_WINDOW` queue slots (a batch refused for want of room would
+    /// disconnect the agent): past that, only the newest status is kept, and
+    /// the apply task stores it once everything queued before it is handled.
+    /// Only the connection's reader calls this (and [`Self::batch`]), so the
+    /// queue can't fill up between the check and the send.
     pub fn status(&self, status: AgentIndexStatus) {
-        // Statuses are repeatable: dropping one on a full queue loses nothing.
-        let _ = self.events.try_send(SyncMsg::Status(status));
+        let mut latest = self
+            .status_slot
+            .latest
+            .lock()
+            .expect("status slot poisoned");
+        if self.events.capacity() > INDEX_WINDOW {
+            // Anything kept aside is older than this one.
+            *latest = None;
+            let _ = self.events.try_send(SyncMsg::Status(status));
+        } else {
+            *latest = Some(status);
+            drop(latest);
+            self.status_slot.notify.notify_one();
+        }
     }
 
     /// Asks the control task to push the node's settings to its agent.
@@ -275,6 +318,7 @@ pub fn start(
         ctl: ctl_tx.clone(),
         stop: CancellationToken::new(),
         overflowed: Arc::new(AtomicBool::new(false)),
+        status_slot: Arc::new(StatusSlot::default()),
     };
     state.index_sync.register(&handle.node_id, sync.clone());
     tokio::spawn(apply_task(
@@ -283,6 +327,7 @@ pub fn start(
         sync.stop.clone(),
         out,
         events_rx,
+        sync.status_slot.clone(),
         ctl_tx,
     ));
     tokio::spawn(control_task(
@@ -324,20 +369,31 @@ async fn apply_task(
     stop: CancellationToken,
     out: mpsc::UnboundedSender<Outbound>,
     mut rx: mpsc::Receiver<SyncMsg>,
+    status_slot: Arc<StatusSlot>,
     ctl: mpsc::UnboundedSender<Ctl>,
 ) {
-    let fence: Fence = {
-        let (state, id, conn) = (state.clone(), handle.node_id.clone(), handle.conn_id);
-        Arc::new(move || state.index_sync.is_live(&id, conn))
-    };
+    let fence = conn_fence(&state, &handle);
     let mut listing = ListingState::default();
     loop {
-        let msg = tokio::select! {
-            _ = handle.cancel.cancelled() => return,
-            _ = stop.cancelled() => return,
-            m = rx.recv() => match m {
-                Some(m) => m,
-                None => return,
+        if handle.cancel.is_cancelled() || stop.is_cancelled() {
+            return;
+        }
+        // The queue first; a status kept aside only once it is empty (it
+        // arrived after everything that was queued then).
+        let msg = match rx.try_recv() {
+            Ok(m) => m,
+            Err(mpsc::error::TryRecvError::Disconnected) => return,
+            Err(mpsc::error::TryRecvError::Empty) => match status_slot.take() {
+                Some(status) => SyncMsg::Status(status),
+                None => tokio::select! {
+                    _ = handle.cancel.cancelled() => return,
+                    _ = stop.cancelled() => return,
+                    () = status_slot.notify.notified() => continue,
+                    m = rx.recv() => match m {
+                        Some(m) => m,
+                        None => return,
+                    },
+                },
             },
         };
         if !fence() {
@@ -417,6 +473,12 @@ async fn apply_task(
     }
 }
 
+/// False once the node was deleted or a newer connection took over.
+fn conn_fence(state: &Shared, handle: &Arc<AgentHandle>) -> Fence {
+    let (state, id, conn) = (state.clone(), handle.node_id.clone(), handle.conn_id);
+    Arc::new(move || state.index_sync.is_live(&id, conn))
+}
+
 fn ack(out: &mpsc::UnboundedSender<Outbound>, seq: u64) {
     match serde_json::to_string(&HubMessage::IndexAck { seq }) {
         Ok(text) => {
@@ -455,11 +517,30 @@ async fn control_task(
         _ = stop.cancelled() => return,
         r = start_agent(&state, &handle) => r,
     };
+    let fence = conn_fence(&state, &handle);
     match started {
-        Ok(IndexSyncMode::Reconcile) => {
+        Ok(IndexSyncMode::Full) => {
+            // The walk lists everything: no reconcile is owed any more. (Read
+            // first, so a connect doesn't wait for the writer for nothing.)
+            let owed = ingest::reconcile_pending(&state.index, &handle.node_id)
+                .await
+                .unwrap_or(true);
+            if owed
+                && let Err(e) =
+                    ingest::set_reconcile_pending(&state.index, &handle.node_id, &fence, false)
+                        .await
+            {
+                tracing::warn!(node = %node, "clearing the reconcile flag failed: {e}");
+            }
+            tracing::debug!(node = %node, "index sync started with a full walk");
+        }
+        Ok(mode) if reconcile_owed(&state, &handle, mode).await => {
+            if mode == IndexSyncMode::Journal {
+                tracing::info!(node = %node, "finishing an interrupted index reconcile");
+            }
             let done = tokio::select! {
                 _ = stop.cancelled() => return,
-                r = reconcile(&state, &handle) => r,
+                r = reconcile(&state, &handle, &fence) => r,
             };
             if let Err(e) = done {
                 tracing::warn!(node = %node, "index reconcile failed: {e}");
@@ -494,13 +575,30 @@ async fn control_task(
                 while matches!(rx.try_recv(), Ok(Ctl::Reconcile)) {}
                 let done = tokio::select! {
                     _ = stop.cancelled() => return,
-                    r = reconcile(&state, &handle) => r,
+                    r = reconcile(&state, &handle, &fence) => r,
                 };
                 if let Err(e) = done {
                     tracing::warn!(node = %node, "index reconcile failed: {e}");
                 }
             }
         }
+    }
+}
+
+/// Whether `Start` answered with `mode` leaves a reconcile to run: always
+/// for `reconcile`, and for `journal` when an earlier connection didn't carry
+/// its reconcile through (the agent resumes its journal and has nothing to
+/// redo on its side).
+async fn reconcile_owed(state: &Shared, handle: &Arc<AgentHandle>, mode: IndexSyncMode) -> bool {
+    match mode {
+        IndexSyncMode::Reconcile => true,
+        IndexSyncMode::Journal => ingest::reconcile_pending(&state.index, &handle.node_id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(node = %handle.node_name, "reading the reconcile flag failed: {e}");
+                true
+            }),
+        IndexSyncMode::Full | IndexSyncMode::Disabled => false,
     }
 }
 
@@ -566,7 +664,17 @@ pub(crate) fn changed_dirs(
 
 /// Compares the agent's folder stamps with the index and asks for fresh
 /// listings of what differs (see the module docs).
-async fn reconcile(state: &Shared, handle: &Arc<AgentHandle>) -> Result<(), ErrorBody> {
+async fn reconcile(
+    state: &Shared,
+    handle: &Arc<AgentHandle>,
+    fence: &Fence,
+) -> Result<(), ErrorBody> {
+    // Owed until the last rescan request went through. A failure to record
+    // it only costs the retry after a dropped connection.
+    if let Err(e) = ingest::set_reconcile_pending(&state.index, &handle.node_id, fence, true).await
+    {
+        tracing::warn!(node = %handle.node_name, "recording the reconcile failed: {e}");
+    }
     let mut stream = handle.request_stream(AgentRequest::Index(IndexRequest::DirStamps))?;
     let mut pending: Vec<String> = Vec::new();
     let (mut seen, mut asked) = (0usize, 0usize);
@@ -599,6 +707,10 @@ async fn reconcile(state: &Shared, handle: &Arc<AgentHandle>) -> Result<(), Erro
     if !pending.is_empty() {
         asked += pending.len();
         send_rescan(handle, pending).await?;
+    }
+    if let Err(e) = ingest::set_reconcile_pending(&state.index, &handle.node_id, fence, false).await
+    {
+        tracing::warn!(node = %handle.node_name, "clearing the reconcile flag failed: {e}");
     }
     tracing::info!(
         node = %handle.node_name,

@@ -269,6 +269,48 @@ pub async fn cursor(store: &IndexStore, node_id: &str) -> Result<Option<IndexCur
         .await
 }
 
+/// Whether a reconcile of `node_id` was started and not carried through to
+/// its last rescan request (see [`set_reconcile_pending`]).
+pub async fn reconcile_pending(store: &IndexStore, node_id: &str) -> Result<bool, DbError> {
+    let id = node_id.to_string();
+    store
+        .read(move |c| {
+            c.query_row(
+                "SELECT reconcile_pending FROM index_nodes WHERE node_id = ?1",
+                [&id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|v| v == Some(1))
+        })
+        .await
+}
+
+/// Records that a reconcile of `node_id` is under way (`true`, before the
+/// folder stamps are asked for) or was carried through (`false`, once the
+/// agent accepted the last rescan request). Never creates the node's row: a
+/// node without one gets a full walk anyway. Nothing is written when `fence`
+/// says the connection is gone.
+pub async fn set_reconcile_pending(
+    store: &IndexStore,
+    node_id: &str,
+    fence: &Fence,
+    pending: bool,
+) -> Result<(), DbError> {
+    let (id, fence) = (node_id.to_string(), fence.clone());
+    store
+        .write(move |c| {
+            if fence() {
+                c.execute(
+                    "UPDATE index_nodes SET reconcile_pending = ?2 WHERE node_id = ?1",
+                    params![id, i64::from(pending)],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+}
+
 /// Applies one batch for `node_id`. Always returns the listing state to keep
 /// using; after a failure it is reset (so a continuing listing only upserts).
 pub async fn apply_batch(
@@ -977,16 +1019,18 @@ pub async fn remove_node(
     counts: &EntryCounts,
     node_id: &str,
 ) -> Result<(), DbError> {
-    let id = node_id.to_string();
-    let Some(nkey) = store.read(move |c| node_key(c, &id, false)).await? else {
-        counts.forget(node_id);
-        return Ok(());
-    };
     loop {
         let (id, counts2) = (node_id.to_string(), counts.clone());
         let done = store
             .write(move |c| {
                 let tx = c.transaction()?;
+                // Looked up on the writer, in every chunk: a batch that got
+                // past the fence before the node was deleted may still be
+                // committing its first rows (and the node's row) ahead of us.
+                let Some(nkey) = node_key(&tx, &id, false)? else {
+                    counts2.forget(&id);
+                    return Ok(true);
+                };
                 let n = tx.execute(
                     "DELETE FROM entries WHERE id IN (SELECT id FROM entries WHERE nkey = ?1 LIMIT ?2)",
                     params![nkey, DELETE_CHUNK],
@@ -1097,6 +1141,7 @@ pub async fn entry_count(
 mod tests {
     use super::*;
     use keepnet_proto::EntryKind;
+    use std::time::Duration;
 
     fn file(name: &str, size: u64) -> IndexEntry {
         IndexEntry {
@@ -1869,6 +1914,69 @@ mod tests {
         assert_eq!(row_count(&s).await, 0);
         assert_eq!(cursor(&s, "n1").await.unwrap(), None);
         assert_eq!(entry_count(&s, &counts, "n1").await.unwrap(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn removing_a_node_waits_for_a_first_batch_already_in_the_writer_queue() {
+        let (_d, s, counts) = store().await;
+        // The writer is busy; the node's first batch (which creates its row)
+        // queues behind it, and the removal behind that.
+        let hold = {
+            let s = s.clone();
+            tokio::spawn(async move {
+                s.write(|_| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first = {
+            let (s, counts) = (s.clone(), counts.clone());
+            tokio::spawn(async move {
+                apply_batch(
+                    &s,
+                    &counts,
+                    "n1",
+                    ListingState::default(),
+                    batch("e", 1, vec![listing("/", 0, true, many_files("f", 10))]),
+                )
+                .await
+                .1
+                .unwrap();
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        remove_node(&s, &counts, "n1").await.unwrap();
+        hold.await.unwrap();
+        first.await.unwrap();
+        assert_eq!(row_count(&s).await, 0, "no orphaned rows");
+        assert_eq!(cursor(&s, "n1").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_reconcile_flag_lives_on_the_node_row() {
+        let (_d, s, counts) = store().await;
+        let fence = open_fence();
+        // No row yet: nothing is created.
+        set_reconcile_pending(&s, "n1", &fence, true).await.unwrap();
+        assert!(!reconcile_pending(&s, "n1").await.unwrap());
+        assert_eq!(cursor(&s, "n1").await.unwrap(), None);
+        fill(&s, &counts, 1, "/a", 10).await;
+        set_reconcile_pending(&s, "n1", &fence, true).await.unwrap();
+        assert!(reconcile_pending(&s, "n1").await.unwrap());
+        // A closed fence writes nothing.
+        let closed: Fence = Arc::new(|| false);
+        set_reconcile_pending(&s, "n1", &closed, false)
+            .await
+            .unwrap();
+        assert!(reconcile_pending(&s, "n1").await.unwrap());
+        set_reconcile_pending(&s, "n1", &fence, false)
+            .await
+            .unwrap();
+        assert!(!reconcile_pending(&s, "n1").await.unwrap());
     }
 
     /// Rough throughput check; prints rows per second. Run with

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
 /// Bump when `schema.sql` or [`super::search::SEARCH_SCHEMA`] changes.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 const SCHEMA: &str = include_str!("schema.sql");
 const READERS: usize = 4;
 

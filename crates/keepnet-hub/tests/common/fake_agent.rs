@@ -70,6 +70,9 @@ pub struct IndexScript {
     pub stamps: Vec<DirStamp>,
     /// Stamps per `DirStamps` frame.
     pub stamps_chunk: usize,
+    /// `Rescan` requests are recorded but never answered (an agent whose
+    /// connection is about to drop).
+    pub hold_rescans: bool,
 }
 
 impl Default for IndexScript {
@@ -79,6 +82,7 @@ impl Default for IndexScript {
             epoch: "epoch-1".into(),
             stamps: vec![],
             stamps_chunk: 2000,
+            hold_rescans: false,
         }
     }
 }
@@ -477,6 +481,7 @@ impl Ctx {
                     );
                 }
             }
+            IndexRequest::Rescan { .. } if script.hold_rescans => {}
             IndexRequest::Settings { .. }
             | IndexRequest::Rescan { .. }
             | IndexRequest::FullRescan => {

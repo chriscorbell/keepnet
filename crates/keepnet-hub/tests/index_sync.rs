@@ -6,8 +6,8 @@ mod common;
 use common::fake_agent::{FakeAgent, FakeOpts, IndexScript, idir, ifile, ilisting, stamp};
 use common::*;
 use keepnet_proto::agent::index::{
-    AgentIndexStatus, ExcludedMount, ExclusionReason, IndexCursor, IndexPhase, IndexRequest,
-    IndexSyncMode, NetworkMount, RESCAN_MAX_DIRS, WalkProgress,
+    AgentIndexStatus, ExcludedMount, ExclusionReason, INDEX_WINDOW, IndexCursor, IndexPhase,
+    IndexRequest, IndexSyncMode, NetworkMount, RESCAN_MAX_DIRS, WalkProgress,
 };
 use keepnet_proto::ignore::DEFAULT_IGNORE;
 
@@ -135,6 +135,117 @@ async fn a_missed_batch_triggers_the_same_comparison() {
     let agent = &env.agent;
     eventually(5, "the rescan", || !agent.rescans().is_empty()).await;
     assert_eq!(env.agent.rescans(), [vec!["/a"]]);
+    env.hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reconcile_cut_short_before_its_last_rescan_runs_again_after_a_journal_start() {
+    let mut env = IndexEnv::start(IndexSyncMode::Full).await;
+    seed(&env).await;
+    let stamps = vec![
+        stamp("/", Some(10)),
+        stamp("/a", Some(21)), // changed
+        stamp("/b", Some(30)),
+    ];
+    let dir_stamps = |env: &IndexEnv| {
+        env.agent
+            .index_requests()
+            .iter()
+            .filter(|r| matches!(r, IndexRequest::DirStamps))
+            .count()
+    };
+    // The agent restarted; the hub gets every stamp and asks for the
+    // rescan, but the connection drops before the agent accepts it.
+    env.reconnect_scripted(IndexScript {
+        mode: IndexSyncMode::Reconcile,
+        epoch: "e2".into(),
+        stamps: stamps.clone(),
+        hold_rescans: true,
+        ..IndexScript::default()
+    })
+    .await;
+    let agent = &env.agent;
+    eventually(5, "the rescan request", || !agent.rescans().is_empty()).await;
+    assert!(
+        keepnet_hub::index::ingest::reconcile_pending(env.store(), &env.node_id)
+            .await
+            .unwrap()
+    );
+
+    // Same agent process, so it resumes its journal: the hub still owes the
+    // reconcile and runs it again.
+    env.reconnect_scripted(IndexScript {
+        mode: IndexSyncMode::Journal,
+        epoch: "e2".into(),
+        stamps: stamps.clone(),
+        ..IndexScript::default()
+    })
+    .await;
+    let agent = &env.agent;
+    eventually(5, "the rescan, again", || !agent.rescans().is_empty()).await;
+    assert_eq!(env.agent.rescans(), [vec!["/a"]]);
+    let store = env.store().clone();
+    let id = env.node_id.clone();
+    let mut cleared = false;
+    for _ in 0..100 {
+        if !keepnet_hub::index::ingest::reconcile_pending(&store, &id)
+            .await
+            .unwrap()
+        {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert!(cleared, "the flag is cleared once the last rescan went out");
+
+    // Carried through: the next journal start doesn't reconcile.
+    env.reconnect_scripted(IndexScript {
+        mode: IndexSyncMode::Journal,
+        epoch: "e2".into(),
+        stamps,
+        ..IndexScript::default()
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(dir_stamps(&env), 0, "nothing owed");
+    env.hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_start_settles_an_owed_reconcile() {
+    let mut env = IndexEnv::start(IndexSyncMode::Full).await;
+    seed(&env).await;
+    env.reconnect_scripted(IndexScript {
+        mode: IndexSyncMode::Reconcile,
+        stamps: vec![stamp("/a", Some(21))],
+        hold_rescans: true,
+        ..IndexScript::default()
+    })
+    .await;
+    let agent = &env.agent;
+    eventually(5, "the rescan request", || !agent.rescans().is_empty()).await;
+    env.reconnect(IndexSyncMode::Full).await;
+    let store = env.store().clone();
+    let id = env.node_id.clone();
+    let mut cleared = false;
+    for _ in 0..100 {
+        if !keepnet_hub::index::ingest::reconcile_pending(&store, &id)
+            .await
+            .unwrap()
+        {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert!(cleared, "a full walk lists everything");
+    assert!(
+        !env.agent
+            .index_requests()
+            .iter()
+            .any(|r| matches!(r, IndexRequest::DirStamps))
+    );
     env.hub.shutdown().await;
 }
 
@@ -342,6 +453,43 @@ async fn an_agent_that_ignores_the_ack_window_is_disconnected_alone() {
     assert!(env.hub.hub.state().agents.is_online(&other.node_id));
     agent_b.push_batch("b1", 2, vec![]);
     eventually(5, "node-b's next batch", || agent_b.acks() == [1, 2]).await;
+    env.hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statuses_never_crowd_batches_out_of_the_queue() {
+    let env = IndexEnv::start(IndexSyncMode::Full).await;
+    let status = |n: u64| AgentIndexStatus {
+        phase: IndexPhase::Walking,
+        watched_dirs: n,
+        ..Default::default()
+    };
+    // The writer is busy (a long prune, say): the first batch waits for it,
+    // and the agent keeps reporting its progress meanwhile.
+    let hold = hold_writer(&env, 1500);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    env.agent.push_batch("e1", 1, vec![]);
+    for n in 1..=200 {
+        env.agent.push_index_status(status(n));
+    }
+    // The rest of the agent's window still fits.
+    for seq in 2..=INDEX_WINDOW as u64 {
+        env.agent.push_batch("e1", seq, vec![]);
+    }
+    hold.await.unwrap();
+    env.wait_ack(INDEX_WINDOW as u64).await;
+    assert!(env.hub.hub.state().agents.is_online(&env.node_id));
+    // The newest status is the one that stays.
+    let mut last = None;
+    for _ in 0..100 {
+        let s = env.index_status().await;
+        last = s.nodes[0].agent.clone();
+        if last.as_ref().is_some_and(|a| a.watched_dirs == 200) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert_eq!(last, Some(status(200)));
     env.hub.shutdown().await;
 }
 

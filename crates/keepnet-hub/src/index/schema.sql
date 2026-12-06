@@ -14,7 +14,11 @@ CREATE TABLE index_nodes (
     node_id     TEXT NOT NULL UNIQUE,        -- nodes.id in the main database
     epoch       TEXT,                        -- change cursor: agent epoch ...
     seq         INTEGER NOT NULL DEFAULT 0,  -- ... and last applied batch
-    last_update INTEGER                      -- Unix ms of the last applied batch
+    last_update INTEGER,                     -- Unix ms of the last applied batch
+    -- 1 from the moment the hub asks for folder stamps until its last rescan
+    -- request was answered: a start that comes back `journal` meanwhile
+    -- reconciles again.
+    reconcile_pending INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE entries (
