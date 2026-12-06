@@ -852,7 +852,7 @@ pub fn overflow_targets(scope: &Scope, within: &Path) -> Vec<String> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::index::scope::ScopeSpec;
@@ -890,13 +890,13 @@ mod tests {
     }
 
     fn scope_for(root: &Path) -> Scope {
-        let roots = vec![root.to_str().unwrap().to_string()];
+        let roots = vec![w(root)];
         let st = IndexSettings {
             ignore: vec!["node_modules/".into(), "*.tmp".into()],
             network_mounts: vec![],
         };
         Scope::build(ScopeSpec {
-            flavor: Flavor::Unix,
+            flavor: Flavor::CURRENT,
             configured_roots: &roots,
             mounts: vec![],
             settings: &st,
@@ -909,7 +909,7 @@ mod tests {
     }
 
     fn w(p: &Path) -> String {
-        p.to_str().unwrap().to_string()
+        crate::paths::wire(p)
     }
 
     fn upserts(p: &Processed) -> Vec<(String, String, EntryKind)> {
@@ -1056,7 +1056,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let r = t.path();
         std::fs::create_dir(r.join("real")).unwrap();
-        std::os::unix::fs::symlink(r.join("real"), r.join("link")).unwrap();
+        crate::paths::symlink(r.join("real"), r.join("link")).unwrap();
         let sc = scope_for(r);
         let p = process_events(&sc, None, ev(&[(&r.join("link"), CREATED)]), false);
         assert!(p.rescan.is_empty());

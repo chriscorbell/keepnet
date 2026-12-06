@@ -1671,7 +1671,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod actor_tests {
     use super::*;
     use keepnet_proto::agent::index::INDEX_WINDOW;
@@ -1820,7 +1820,7 @@ mod actor_tests {
     async fn mounts_that_appear_later_are_cleared_and_ones_that_go_are_listed_again() {
         let h = harness(fake_mounts, Duration::from_millis(100));
         first_walk(&h).await;
-        let mnt = h.root.join("mnt").to_str().unwrap().to_string();
+        let mnt = crate::paths::wire(&h.root.join("mnt"));
 
         // A temporary filesystem is mounted over a folder that was indexed.
         *MOUNTS.lock().unwrap() = vec![Mount {
@@ -1845,10 +1845,10 @@ mod actor_tests {
     }
 
     fn listed(changes: &[IndexChange], dir: &Path) -> bool {
-        let dir = dir.to_str().unwrap();
+        let dir = crate::paths::wire(dir);
         changes
             .iter()
-            .any(|c| matches!(c, IndexChange::Listing { dir: d, .. } if d == dir))
+            .any(|c| matches!(c, IndexChange::Listing { dir: d, .. } if *d == dir))
     }
 
     #[tokio::test]
@@ -1881,12 +1881,12 @@ mod actor_tests {
         assert!(listed(&seen, &h.root), "{seen:?}");
         assert!(listed(&seen, &h.root.join("docs")), "{seen:?}");
         assert!(!listed(&seen, &docs), "{seen:?}");
+        let (docs_wire, root_wire) = (crate::paths::wire(&docs), crate::paths::wire(&h.root));
         assert!(
             seen.iter().all(|c| match c {
                 IndexChange::Listing { dir, entries, .. } =>
-                    !dir.starts_with(docs.to_str().unwrap())
-                        && (dir != h.root.to_str().unwrap()
-                            || entries.iter().any(|e| e.name == "Documents")),
+                    !dir.starts_with(&docs_wire)
+                        && (*dir != root_wire || entries.iter().any(|e| e.name == "Documents")),
                 _ => true,
             }),
             "{seen:?}"
@@ -1898,7 +1898,7 @@ mod actor_tests {
         wait_for(&h, "Documents listed after the grant", |c| {
             c.iter().any(|c| match c {
                 IndexChange::Listing { dir, entries, .. } => {
-                    dir == docs.to_str().unwrap() && entries.iter().any(|e| e.name == "secret.txt")
+                    *dir == docs_wire && entries.iter().any(|e| e.name == "secret.txt")
                 }
                 _ => false,
             })
@@ -1909,7 +1909,6 @@ mod actor_tests {
         // read from it.
         guard.set_granted(false);
         h.idx.protection_changed();
-        let docs_wire = docs.to_str().unwrap().to_string();
         wait_for(&h, "the clear after the grant went", |c| {
             c.contains(&IndexChange::Clear {
                 dir: docs_wire.clone(),
@@ -1955,7 +1954,7 @@ mod actor_tests {
         );
         first_walk(&h).await;
         let docs = h.root.join("docs");
-        let wire = |p: &Path| p.to_str().unwrap().to_string();
+        let wire = crate::paths::wire;
 
         // A new file, a new folder with a file in it, and a partial file
         // that must never show up.
@@ -2010,7 +2009,7 @@ mod actor_tests {
         // Out of scope: nothing is listed for a folder outside the roots.
         let h = harness(Vec::new, Duration::from_secs(3600));
         first_walk(&h).await;
-        let wire = |p: &Path| p.to_str().unwrap().to_string();
+        let wire = crate::paths::wire;
         let docs = h.root.join("docs");
         let other = tempfile::tempdir().unwrap();
         std::fs::write(other.path().join("x.txt"), b"x").unwrap();
@@ -2047,7 +2046,7 @@ mod actor_tests {
     async fn the_hubs_rescan_is_answered_only_while_the_backlog_has_room() {
         let h = harness(Vec::new, Duration::from_secs(3600));
         first_walk(&h).await;
-        let dir = h.root.to_str().unwrap().to_string();
+        let dir = crate::paths::wire(&h.root);
         h.idx
             .shared
             .queued_dirs
@@ -2075,7 +2074,7 @@ mod actor_tests {
         while let Some(chunk) = rx.recv().await {
             paths.extend(chunk.into_iter().map(|s| s.path));
         }
-        assert!(paths.contains(&h.root.to_str().unwrap().to_string()));
+        assert!(paths.contains(&crate::paths::wire(&h.root)));
         assert_eq!(shared.progress.dirs.load(Ordering::Relaxed), 123);
         assert_eq!(shared.progress.entries.load(Ordering::Relaxed), 4567);
         assert!(done.complete.load(Ordering::SeqCst));
@@ -2098,7 +2097,7 @@ mod actor_tests {
         // reads the mount table.
         let mut h = harness(mounts_at_reconnect, Duration::from_secs(3600));
         first_walk(&h).await;
-        let mnt = h.root.join("mnt").to_str().unwrap().to_string();
+        let mnt = crate::paths::wire(&h.root.join("mnt"));
         let epoch = lock(&h.idx.shared.journal).epoch().to_string();
         let reconnect = |h: &Harness| {
             let j = lock(&h.idx.shared.journal);

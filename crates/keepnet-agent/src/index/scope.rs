@@ -959,24 +959,23 @@ garbage line
         assert!(Scope::chain_to("/").is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_root_behind_a_symlink_maps_real_paths_back() {
         let t = tempfile::tempdir().unwrap();
         let real = t.path().join("real");
         std::fs::create_dir(&real).unwrap();
         let link = t.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let link_wire = link.to_str().unwrap().to_string();
+        crate::paths::symlink(&real, &link).unwrap();
+        let link_wire = crate::paths::wire(&link);
         let s = Scope::build(ScopeSpec {
-            flavor: Flavor::Unix,
+            flavor: Flavor::CURRENT,
             configured_roots: std::slice::from_ref(&link_wire),
             mounts: vec![],
             settings: &IndexSettings::default(),
             home: None,
         });
         let canon = std::fs::canonicalize(&real).unwrap();
-        let reported = format!("{}/docs/a.txt", canon.display());
+        let reported = format!("{}/docs/a.txt", crate::paths::wire(&canon));
         assert_eq!(s.unalias(reported), format!("{link_wire}/docs/a.txt"));
         assert_eq!(s.unalias("/elsewhere/x".into()), "/elsewhere/x");
     }
@@ -990,7 +989,6 @@ garbage line
         assert!(!is_within("/a/b", "/a"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn relevance_ignores_ignored_and_excluded_paths_without_knowing_the_kind() {
         let settings = IndexSettings {
@@ -1029,7 +1027,6 @@ garbage line
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn internal_names_are_never_indexed_whatever_the_ignore_list_says() {
         let settings = IndexSettings {
@@ -1200,7 +1197,6 @@ garbage line
         assert!(!sc.left_out(docs));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_configured_root_that_is_a_link_into_a_protected_place_is_not_walked() {
         let dir = tempfile::tempdir().unwrap();
@@ -1208,11 +1204,11 @@ garbage line
         let home = base.join("home");
         std::fs::create_dir_all(home.join("Documents/work")).unwrap();
         std::fs::create_dir_all(base.join("srv/data")).unwrap();
-        std::os::unix::fs::symlink(home.join("Documents/work"), base.join("srv/shortcut")).unwrap();
-        let home_wire = home.to_str().unwrap().to_string();
+        crate::paths::symlink(home.join("Documents/work"), base.join("srv/shortcut")).unwrap();
+        let home_wire = crate::paths::wire(&home);
         let roots = [
-            base.join("srv/data").to_str().unwrap().to_string(),
-            base.join("srv/shortcut").to_str().unwrap().to_string(),
+            crate::paths::wire(&base.join("srv/data")),
+            crate::paths::wire(&base.join("srv/shortcut")),
         ];
         let build = |granted: bool| {
             Scope::build_with(

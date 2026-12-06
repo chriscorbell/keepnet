@@ -615,14 +615,14 @@ fn cur_push<S: Sink>(
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::index::scope::{Mount, MountKind, ScopeSpec};
     use crate::paths::Flavor;
+    use crate::paths::symlink;
     use keepnet_proto::agent::index::IndexSettings;
     use std::collections::BTreeSet;
-    use std::os::unix::fs::symlink;
     use std::path::Path;
 
     #[derive(Default)]
@@ -635,7 +635,7 @@ mod tests {
     }
 
     fn w(p: &Path) -> String {
-        p.to_str().unwrap().to_string()
+        crate::paths::wire(p)
     }
 
     fn settings(ignore: &[&str], net: &[&str]) -> IndexSettings {
@@ -648,7 +648,7 @@ mod tests {
     fn scope(roots: &[&Path], mounts: Vec<Mount>, st: &IndexSettings) -> Scope {
         let roots: Vec<String> = roots.iter().map(|p| w(p)).collect();
         Scope::build(ScopeSpec {
-            flavor: Flavor::Unix,
+            flavor: Flavor::CURRENT,
             configured_roots: &roots,
             mounts,
             settings: st,
@@ -1310,6 +1310,9 @@ mod tests {
         assert_eq!(walk.full(&mut out), Err(Stop));
     }
 
+    // Unix only: a folder is made unreadable with a permission mode, which
+    // Windows has no equivalent of short of editing ACLs.
+    #[cfg(unix)]
     #[test]
     fn unreadable_folders_are_counted_and_not_listed() {
         use std::os::unix::fs::PermissionsExt;

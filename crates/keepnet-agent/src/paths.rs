@@ -14,6 +14,29 @@ pub(crate) fn wire(p: &std::path::Path) -> String {
     native_to_wire(Flavor::CURRENT, p.to_str().unwrap()).unwrap()
 }
 
+/// Makes a symlink for tests on any OS: a folder link or a file link on
+/// Windows (which needs to know; a dangling link is a file link), a plain
+/// symlink elsewhere.
+#[cfg(test)]
+pub(crate) fn symlink(
+    target: impl AsRef<std::path::Path>,
+    link: impl AsRef<std::path::Path>,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let target = target.as_ref();
+        if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+}
+
 /// Which OS's path rules to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavor {
