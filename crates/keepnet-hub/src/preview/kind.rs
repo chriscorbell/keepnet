@@ -16,6 +16,8 @@ pub enum ThumbSource {
     Tiff,
     /// PSD: ImageMagick.
     Psd,
+    /// BMP: ImageMagick's `bmp` coder (libvips has no BMP loader).
+    Bmp,
     /// A video poster frame: ffmpeg.
     Video,
     /// Embedded cover art: ffmpeg.
@@ -27,8 +29,11 @@ pub enum ThumbSource {
 /// Images the browser shows as they are and vips thumbnails.
 const IMAGE: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "avif"];
 /// Images the browser shows as they are but no tool here thumbnails: SVG
-/// (the loaders that read it are blocked on purpose), ICO and BMP.
-const IMAGE_NO_THUMB: &[&str] = &["svg", "ico", "bmp"];
+/// (the loaders that read it are blocked on purpose, and it is never
+/// rasterized) and ICO.
+const IMAGE_NO_THUMB: &[&str] = &["svg", "ico"];
+/// Images the browser shows as they are and ImageMagick thumbnails.
+const BMP: &[&str] = &["bmp"];
 const HEIC: &[&str] = &["heic", "heif", "hif"];
 const TIFF: &[&str] = &["tif", "tiff"];
 const PSD: &[&str] = &["psd", "psb"];
@@ -384,7 +389,7 @@ fn is_text_name(name: &str) -> bool {
 pub fn classify(name: &str) -> PreviewKind {
     if let Some(ext) = extension(name) {
         let e = ext.as_str();
-        if in_list(IMAGE, e) || in_list(IMAGE_NO_THUMB, e) {
+        if in_list(IMAGE, e) || in_list(BMP, e) || in_list(IMAGE_NO_THUMB, e) {
             return PreviewKind::Image;
         }
         if in_list(HEIC, e) || in_list(TIFF, e) || in_list(PSD, e) || in_list(RAW, e) {
@@ -430,6 +435,8 @@ pub fn thumb_source(name: &str) -> Option<ThumbSource> {
         ThumbSource::Raw
     } else if in_list(PSD, e) {
         ThumbSource::Psd
+    } else if in_list(BMP, e) {
+        ThumbSource::Bmp
     } else if in_list(VIDEO, e) {
         ThumbSource::Video
     } else if in_list(AUDIO, e) {
@@ -449,6 +456,7 @@ pub fn source_extensions(src: ThumbSource) -> Vec<&'static str> {
         ThumbSource::Tiff => TIFF.to_vec(),
         ThumbSource::Raw => RAW.to_vec(),
         ThumbSource::Psd => PSD.to_vec(),
+        ThumbSource::Bmp => BMP.to_vec(),
         ThumbSource::Video => VIDEO.to_vec(),
         ThumbSource::Audio => AUDIO.to_vec(),
         ThumbSource::Pdf => PDF.to_vec(),
@@ -584,12 +592,15 @@ mod tests {
         assert_eq!(thumb_source("a.tiff"), Some(T::Tiff));
         assert_eq!(thumb_source("a.nef"), Some(T::Raw));
         assert_eq!(thumb_source("a.psd"), Some(T::Psd));
+        assert_eq!(thumb_source("a.bmp"), Some(T::Bmp));
+        assert_eq!(thumb_source("A.BMP"), Some(T::Bmp));
         assert_eq!(thumb_source("a.mkv"), Some(T::Video));
         assert_eq!(thumb_source("a.mp3"), Some(T::Audio));
         assert_eq!(thumb_source("a.pdf"), Some(T::Pdf));
-        // No tool here thumbnails these, and nothing thumbnails the rest.
+        // No tool here thumbnails these (SVG is never rasterized), and
+        // nothing thumbnails the rest.
         for n in [
-            "a.svg", "a.ico", "a.bmp", "a.docx", "a.txt", "a.md", "README", "a.zip",
+            "a.svg", "a.ico", "a.docx", "a.txt", "a.md", "README", "a.zip",
         ] {
             assert_eq!(thumb_source(n), Option::None, "{n}");
         }
@@ -604,6 +615,7 @@ mod tests {
             T::Raw,
             T::Tiff,
             T::Psd,
+            T::Bmp,
             T::Video,
             T::Audio,
             T::Pdf,

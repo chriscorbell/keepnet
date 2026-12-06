@@ -8,11 +8,14 @@
 //! - `vips` always runs with `VIPS_BLOCK_UNTRUSTED=1`, which turns off its
 //!   ImageMagick, SVG and PDF loaders, so a file with a misleading name or
 //!   header can't reach a bigger attack surface.
-//! - `magick` is only given an explicit coder prefix (`dng:file`, `psd:file`)
-//!   so it never guesses a format from content, and runs under the
-//!   restrictive policy shipped in `deploy/hub/imagemagick-policy.xml`. Every
-//!   camera RAW format goes through the `dng` coder: it is libraw, which
-//!   recognizes CR2, NEF, ARW and the rest from the file's content.
+//! - `magick` is only given an explicit coder prefix (`dng:file`, `psd:file`,
+//!   `bmp:file`) so it never guesses a format from content, and runs under
+//!   the restrictive policy shipped in `deploy/hub/imagemagick-policy.xml`.
+//!   Every camera RAW format goes through the `dng` coder: it is libraw, which
+//!   recognizes CR2, NEF, ARW and the rest from the file's content. BMP
+//!   thumbnails come from ImageMagick because libvips has no BMP loader of
+//!   its own (its ImageMagick loader is blocked on purpose); a `.bmp` that
+//!   isn't a BMP fails in the `bmp` coder and goes no further.
 
 use super::kind::{ThumbSource, extension};
 use super::process::{self, Limits, ToolError};
@@ -31,7 +34,7 @@ const IMAGE_QUALITY: u8 = 85;
 pub async fn detect(cfg: &PreviewConfig) -> (ImageTools, Vec<ToolStatus>) {
     let (vips, magick) = tokio::join!(detect_vips(cfg), detect_magick(cfg));
     let (vips_tool, vips_heif, vips_status) = vips;
-    let (magick_tool, magick_raw, magick_psd, magick_status) = magick;
+    let (magick_tool, magick_raw, magick_psd, magick_bmp, magick_status) = magick;
     (
         ImageTools {
             vips: vips_tool,
@@ -39,6 +42,7 @@ pub async fn detect(cfg: &PreviewConfig) -> (ImageTools, Vec<ToolStatus>) {
             magick: magick_tool,
             magick_raw,
             magick_psd,
+            magick_bmp,
         },
         vec![vips_status, magick_status],
     )
@@ -78,12 +82,13 @@ async fn vips_has_heif(program: &str) -> bool {
     }
 }
 
-async fn detect_magick(cfg: &PreviewConfig) -> (Option<Tool>, bool, bool, ToolStatus) {
+async fn detect_magick(cfg: &PreviewConfig) -> (Option<Tool>, bool, bool, bool, ToolStatus) {
     let first = match process::first_line(&cfg.magick, &["-version"]).await {
         Ok(v) => v,
         Err(e) => {
             return (
                 None,
+                false,
                 false,
                 false,
                 missing("magick", why_missing(&cfg.magick, &e)),
@@ -100,6 +105,7 @@ async fn detect_magick(cfg: &PreviewConfig) -> (Option<Tool>, bool, bool, ToolSt
     if !version.as_deref().is_some_and(|v| v.starts_with('7')) {
         return (
             None,
+            false,
             false,
             false,
             missing(
@@ -125,6 +131,7 @@ async fn detect_magick(cfg: &PreviewConfig) -> (Option<Tool>, bool, bool, ToolSt
     let has = |f: &str| formats.iter().any(|x| x == f);
     let raw = has("DNG");
     let psd = has("PSD");
+    let bmp = has("BMP");
     let mut status = found("magick", &tool);
     let mut notes = Vec::new();
     if !raw {
@@ -133,10 +140,13 @@ async fn detect_magick(cfg: &PreviewConfig) -> (Option<Tool>, bool, bool, ToolSt
     if !psd {
         notes.push("no PSD support");
     }
+    if !bmp {
+        notes.push("no BMP support");
+    }
     if !notes.is_empty() {
         status.detail = Some(format!("{}; {}", tool.program.display(), notes.join(", ")));
     }
-    (Some(tool), raw, psd, status)
+    (Some(tool), raw, psd, bmp, status)
 }
 
 fn why_missing(program: &str, e: &ToolError) -> String {
@@ -210,11 +220,14 @@ async fn render(
             }
             vips_command(vips, input, out, px, quality)
         }
-        ThumbSource::Raw | ThumbSource::Psd => {
+        ThumbSource::Raw | ThumbSource::Psd | ThumbSource::Bmp => {
             let magick = tools
                 .magick
                 .as_ref()
                 .ok_or_else(|| ToolError::Missing("magick".into()))?;
+            if src == ThumbSource::Bmp && !tools.magick_bmp {
+                return Err(ToolError::Missing("ImageMagick with BMP support".into()).into());
+            }
             magick_command(cfg, magick, src, input, out, px, quality)
         }
         ThumbSource::Video | ThumbSource::Audio | ThumbSource::Pdf => {
@@ -294,6 +307,7 @@ fn magick_command(
 ) -> tokio::process::Command {
     let coder = match src {
         ThumbSource::Psd => "psd",
+        ThumbSource::Bmp => "bmp",
         // libraw reads every camera format through the `dng` coder.
         _ => "dng",
     };
@@ -306,7 +320,8 @@ fn magick_command(
         .args(["-limit", "memory", "1GiB", "-limit", "map", "2GiB"])
         .args(["-limit", "disk", "2GiB", "-limit", "time"])
         .arg(cfg.timeout_secs.max(1).to_string())
-        // `[0]`: the first frame, or a PSD's flattened composite.
+        // `[0]`: the first frame, or a PSD's flattened composite. The coder
+        // prefix is what keeps a misnamed file from reaching any other coder.
         .arg(format!("{coder}:{}[0]", input.display()))
         .args(["-auto-orient", "-strip"])
         .arg(if px >= CONVERTED_MAX_PX {
@@ -403,6 +418,42 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
             assert!(args.contains(&format!("dng:{path}[0]")), "{name}: {args:?}");
+        }
+    }
+
+    #[test]
+    fn bmp_goes_through_the_bmp_coder_only() {
+        let tool = Tool {
+            program: "magick".into(),
+            version: None,
+        };
+        let cfg = PreviewConfig::default();
+        for name in ["a.bmp", "A.BMP", "noext", "evil.svg"] {
+            let path = format!("/t/{name}");
+            let cmd = magick_command(
+                &cfg,
+                &tool,
+                ThumbSource::Bmp,
+                Path::new(&path),
+                Path::new("/t/o.webp"),
+                320,
+                75,
+            );
+            let args: Vec<_> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(args.contains(&format!("bmp:{path}[0]")), "{name}: {args:?}");
+            assert!(args.contains(&"320x320>".to_string()));
+            assert_eq!(args.last().unwrap(), "webp:/t/o.webp");
+            // Every path-like argument carries an explicit coder prefix.
+            for a in &args {
+                assert!(
+                    !a.starts_with('/'),
+                    "a bare path would let ImageMagick guess the format: {a}"
+                );
+            }
         }
     }
 

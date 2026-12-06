@@ -30,6 +30,8 @@ pub struct ImageTools {
     pub magick_raw: bool,
     /// ImageMagick can read PSD.
     pub magick_psd: bool,
+    /// ImageMagick can read BMP (libvips can't, so BMP thumbnails need it).
+    pub magick_bmp: bool,
 }
 
 /// ffmpeg, ffprobe and the hardware encoder found for them.
@@ -231,12 +233,16 @@ pub fn capabilities(tools: &Tools, mut statuses: Vec<ToolStatus>) -> PreviewCapa
         ThumbSource::Raw,
         ThumbSource::Tiff,
         ThumbSource::Psd,
+        ThumbSource::Bmp,
         ThumbSource::Video,
         ThumbSource::Audio,
         ThumbSource::Pdf,
     ]
     .into_iter()
-    .filter(|src| enabled.contains(&source_feature(*src)))
+    .filter(|src| match source_feature(*src) {
+        Some(feature) => enabled.contains(&feature),
+        None => bmp_thumbnails(img),
+    })
     .flat_map(kind::source_extensions)
     .map(str::to_string)
     .collect();
@@ -255,23 +261,51 @@ pub fn capabilities(tools: &Tools, mut statuses: Vec<ToolStatus>) -> PreviewCapa
     }
 }
 
-/// The feature a thumbnail source depends on.
-pub fn source_feature(src: ThumbSource) -> PreviewFeature {
-    match src {
+/// The feature a thumbnail source depends on. BMP has none: it is only a
+/// thumbnail (the browser shows the file itself), so it has no entry in the
+/// feature list; see [`Tools::source_enabled`].
+pub fn source_feature(src: ThumbSource) -> Option<PreviewFeature> {
+    Some(match src {
         ThumbSource::Image => PreviewFeature::ImageThumbnails,
         ThumbSource::Heic => PreviewFeature::Heic,
         ThumbSource::Raw => PreviewFeature::Raw,
         ThumbSource::Tiff => PreviewFeature::Tiff,
         ThumbSource::Psd => PreviewFeature::Psd,
+        ThumbSource::Bmp => return None,
         ThumbSource::Video | ThumbSource::Audio => PreviewFeature::VideoThumbnails,
         ThumbSource::Pdf => PreviewFeature::PdfThumbnails,
-    }
+    })
+}
+
+/// BMP thumbnails come from ImageMagick (libvips has no BMP loader).
+fn bmp_thumbnails(img: &ImageTools) -> bool {
+    img.magick.is_some() && img.magick_bmp
 }
 
 impl Tools {
     /// Whether a feature works on this hub.
     pub fn enabled(&self, feature: PreviewFeature) -> bool {
         self.capabilities.enabled.contains(&feature)
+    }
+
+    /// Whether thumbnails (or conversions) from this source work here.
+    pub fn source_enabled(&self, src: ThumbSource) -> bool {
+        match source_feature(src) {
+            Some(feature) => self.enabled(feature),
+            None => bmp_thumbnails(&self.image),
+        }
+    }
+
+    /// Why this source doesn't work here, in words for the UI (`None` when
+    /// it does).
+    pub fn source_disabled_reason(&self, src: ThumbSource) -> Option<String> {
+        match source_feature(src) {
+            Some(feature) => self.disabled_reason(feature).map(str::to_string),
+            None if bmp_thumbnails(&self.image) => None,
+            None => {
+                Some("BMP thumbnails need ImageMagick 7, which this hub doesn't have".to_string())
+            }
+        }
     }
 
     /// Why a feature is off, in words for the UI (`None` when it's on).
@@ -415,6 +449,8 @@ mod tests {
         assert!(ext("tif") && ext("cr2") && ext("dng") && ext("mp4") && ext("mp3"));
         assert!(!ext("heic") && !ext("psd") && !ext("pdf") && !ext("docx"));
         assert!(!ext("svg") && !ext("txt"));
+        // No BMP reader was found: no BMP thumbnails, even with ImageMagick.
+        assert!(!ext("bmp"));
         let mut sorted = caps.thumbnail_extensions.clone();
         sorted.sort();
         sorted.dedup();
@@ -450,12 +486,61 @@ mod tests {
     fn source_features() {
         assert_eq!(
             source_feature(ThumbSource::Audio),
-            PreviewFeature::VideoThumbnails
+            Some(PreviewFeature::VideoThumbnails)
         );
-        assert_eq!(source_feature(ThumbSource::Psd), PreviewFeature::Psd);
+        assert_eq!(source_feature(ThumbSource::Psd), Some(PreviewFeature::Psd));
         assert_eq!(
             source_feature(ThumbSource::Pdf),
-            PreviewFeature::PdfThumbnails
+            Some(PreviewFeature::PdfThumbnails)
+        );
+        assert_eq!(source_feature(ThumbSource::Bmp), None);
+    }
+
+    #[test]
+    fn bmp_thumbnails_need_imagemagick_with_bmp_and_nothing_else() {
+        let ext = |caps: &PreviewCapabilities| caps.thumbnail_extensions.iter().any(|x| x == "bmp");
+        // Nothing found: no BMP thumbnails, and the reason says why.
+        let none = Tools::none();
+        assert!(!ext(&none.capabilities));
+        assert!(!none.source_enabled(ThumbSource::Bmp));
+        assert!(
+            none.source_disabled_reason(ThumbSource::Bmp)
+                .unwrap()
+                .contains("ImageMagick")
+        );
+
+        // libvips alone doesn't help: it can't read BMP.
+        let mut t = Tools::none();
+        t.image.vips = Some(tool("vips"));
+        t.capabilities = capabilities(&t, Vec::new());
+        assert!(!ext(&t.capabilities));
+        assert!(!t.source_enabled(ThumbSource::Bmp));
+
+        // ImageMagick that can't read BMP doesn't either.
+        let mut t = Tools::none();
+        t.image.magick = Some(tool("magick"));
+        t.capabilities = capabilities(&t, Vec::new());
+        assert!(!ext(&t.capabilities));
+
+        // ImageMagick with BMP does, with or without libvips.
+        let mut t = Tools::none();
+        t.image.magick = Some(tool("magick"));
+        t.image.magick_bmp = true;
+        t.capabilities = capabilities(&t, Vec::new());
+        assert!(ext(&t.capabilities));
+        assert!(t.source_enabled(ThumbSource::Bmp));
+        assert!(t.source_disabled_reason(ThumbSource::Bmp).is_none());
+        // It isn't a feature of its own: the feature list is unchanged.
+        assert_eq!(
+            t.capabilities.enabled.len() + t.capabilities.disabled.len(),
+            9
+        );
+        // ICO and SVG never get thumbnails.
+        assert!(
+            !t.capabilities
+                .thumbnail_extensions
+                .iter()
+                .any(|x| x == "ico" || x == "svg")
         );
     }
 }

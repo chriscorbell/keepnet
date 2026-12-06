@@ -12,7 +12,7 @@
 
 use super::cache::{CacheKey, CachedFile, Lookup, Variant};
 use super::kind::{self, ThumbSource};
-use super::tools::{Tools, source_feature};
+use super::tools::Tools;
 use super::{FILE_FAILED_MESSAGE, THUMB_PX, image, pdf, source, video};
 use crate::error::{ApiErr, ApiResult};
 use crate::state::Shared;
@@ -198,7 +198,7 @@ pub type Flights = SingleFlight<CacheKey, ApiResult<Derived>>;
 /// The error for a feature this hub can't provide, with the reason from the
 /// capabilities.
 pub fn check_supported(tools: &Tools, src: ThumbSource) -> ApiResult<()> {
-    match tools.disabled_reason(source_feature(src)) {
+    match tools.source_disabled_reason(src) {
         Some(reason) => Err(ApiErr::new(ErrorCode::Unsupported, reason)),
         None => Ok(()),
     }

@@ -15,7 +15,8 @@ found and what is disabled.
 | Type | How it's shown | Needs |
 | --- | --- | --- |
 | JPEG, PNG, GIF, WebP, AVIF | The original file in the browser. Grid thumbnails (320 px WebP) are made by the hub. | libvips for thumbnails |
-| BMP, ICO | The original file in the browser, as is; no thumbnail | nothing |
+| BMP | The original file in the browser. Grid thumbnails (320 px WebP) are made by the hub through ImageMagick's BMP reader (libvips has no BMP loader) | ImageMagick for thumbnails |
+| ICO | The original file in the browser, as is; no thumbnail | nothing |
 | HEIC / HEIF | Converted to WebP (up to 4096 px) | libvips with libheif |
 | Camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, PEF, SRW and more) | Converted to WebP | ImageMagick with libraw |
 | PSD, PSB | Converted to WebP (the flattened image) | ImageMagick |
@@ -35,7 +36,7 @@ found and what is disabled.
 | --- | --- | --- |
 | ffmpeg 8 | `ffmpeg`, `ffprobe` | media details, video posters, audio cover art, transcoding |
 | libvips 8.17 | `vips` | thumbnails, HEIC, TIFF; always run with `VIPS_BLOCK_UNTRUSTED=1` |
-| ImageMagick 7 | `magick` | camera RAW (libraw) and PSD, under a restrictive policy |
+| ImageMagick 7 | `magick` | camera RAW (libraw), PSD and BMP thumbnails, under a restrictive policy |
 | pdfium | `libpdfium.so` | PDF first-page thumbnails, in a separate worker process |
 | LibreOffice | `soffice` | Office documents to PDF (`full` image only) |
 
@@ -145,12 +146,15 @@ hostile-input-facing:
   again" answer.
 - **No loader surprises.** libvips runs with `VIPS_BLOCK_UNTRUSTED=1`, which blocks
   its ImageMagick, SVG and PDF loaders, so a file with a misleading name can't reach
-  them. ImageMagick is always given an explicit format (`dng:file`, `psd:file`) and
-  runs under `deploy/hub/imagemagick-policy.xml`: only the `dng` (every camera RAW
-  format) and PSD readers and the WebP/PNG/JPEG/TIFF writers (write-only) are
-  allowed, with no SVG, MSL, MVG, text, URL, PDF or PostScript handling, no
+  them. ImageMagick is always given an explicit format (`dng:file`, `psd:file`,
+  `bmp:file`) and runs under `deploy/hub/imagemagick-policy.xml`: only the `dng`
+  (every camera RAW format), PSD and BMP readers and the WebP/PNG/JPEG/TIFF writers
+  (write-only) are allowed, with no SVG, MSL, MVG, text, URL, PDF or PostScript handling, no
   delegates (external programs), no `@file` indirection, and memory, disk, size and
-  time limits.
+  time limits. BMP is read this way because libvips can't read it without its
+  ImageMagick loader, which stays blocked: a file named `.bmp` that is really
+  an SVG, a PNG or anything else fails in the BMP reader as a damaged file and is
+  never handed to another coder. SVG is never rasterized.
 - **Media from agents stays on loopback.** ffmpeg and ffprobe read the file through
   a loopback-only HTTP URL guarded by a random token that exists only while the
   transcode runs. They are started with `-protocol_whitelist http,tcp` and a list of

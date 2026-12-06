@@ -19,7 +19,7 @@ use crate::error::{ApiErr, ApiResult};
 use crate::preview::cache::{CacheKey, CachedFile, Lookup, Variant};
 use crate::preview::kind::{self, ThumbSource};
 use crate::preview::thumbs::{self, check_supported, failure_err};
-use crate::preview::tools::{Tools, source_feature};
+use crate::preview::tools::Tools;
 use crate::preview::{source, video};
 use crate::state::Shared;
 use axum::body::Body;
@@ -114,7 +114,7 @@ async fn describe(state: &Shared, tools: &Tools, node_id: &str, out: &mut Previe
     // Whether a thumbnail can be made with these tools, for this size.
     let can_thumb = |src: Option<ThumbSource>| {
         src.is_some_and(|s| {
-            tools.enabled(source_feature(s))
+            tools.source_enabled(s)
                 && (matches!(s, ThumbSource::Video | ThumbSource::Audio)
                     || size <= cfg.max_input_bytes())
         })
@@ -123,8 +123,8 @@ async fn describe(state: &Shared, tools: &Tools, node_id: &str, out: &mut Previe
         PreviewKind::Image | PreviewKind::Pdf => out.thumbnail = can_thumb(src),
         PreviewKind::ConvertedImage => {
             if let Some(s) = src {
-                if let Some(reason) = tools.disabled_reason(source_feature(s)) {
-                    out.unavailable = Some(reason.to_string());
+                if let Some(reason) = tools.source_disabled_reason(s) {
+                    out.unavailable = Some(reason);
                 } else if size > cfg.max_input_bytes() {
                     out.unavailable = Some(source::too_large(cfg.max_input_bytes()).0.message);
                 }

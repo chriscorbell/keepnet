@@ -1,6 +1,6 @@
 //! Previews end to end with a real agent: capabilities, thumbnails and the
-//! cache, converted images (HEIC, RAW, TIFF, PSD), EXIF orientation and the
-//! info endpoint.
+//! cache, converted images (HEIC, RAW, TIFF, PSD), BMP thumbnails, EXIF
+//! orientation and the info endpoint.
 //!
 //! Tests that need libvips or ImageMagick skip (with a note on stderr) when
 //! the hub doesn't find them, unless `KEEPNET_REQUIRE_TOOLS=1`, which makes a
@@ -163,6 +163,17 @@ const ALL_IMAGES: &[&str] = &[
     "sample.dng",
     "broken.heic",
     "not-an-image.jpg",
+];
+
+/// Real BMPs (24-bit, 8-bit palette, 32-bit, and a wide one), and files
+/// named `.bmp` that are something else.
+const BMP_FIXTURES: &[&str] = &[
+    "sample24.bmp",
+    "sample8.bmp",
+    "sample32.bmp",
+    "wide640.bmp",
+    "svg-as.bmp",
+    "png-as.bmp",
 ];
 
 fn enc(path: &str) -> String {
@@ -364,7 +375,11 @@ async fn capabilities_lists_the_tools_in_order() {
         ext("pdf"),
         caps.enabled.contains(&PreviewFeature::PdfThumbnails)
     );
-    assert!(!ext("svg") && !ext("txt") && !ext("docx"));
+    assert!(!ext("svg") && !ext("ico") && !ext("txt") && !ext("docx"));
+    // BMP thumbnails come from ImageMagick (libvips can't read BMP) and are
+    // listed only when it's here.
+    let magick = caps.tools.iter().any(|t| t.name == "magick" && t.available);
+    assert_eq!(ext("bmp"), magick, "bmp needs ImageMagick");
 
     // The endpoint needs a session.
     let anon = env
@@ -403,10 +418,11 @@ async fn capabilities_with_the_image_tools_present() {
     }
     let ext = |e: &str| caps.thumbnail_extensions.iter().any(|x| x == e);
     for e in [
-        "jpg", "png", "gif", "webp", "avif", "heic", "tif", "cr2", "dng", "psd",
+        "jpg", "png", "gif", "webp", "avif", "heic", "tif", "cr2", "dng", "psd", "bmp",
     ] {
         assert!(ext(e), "{e}");
     }
+    assert!(!ext("svg") && !ext("ico"));
     env.finish().await;
 }
 
@@ -422,7 +438,10 @@ async fn missing_tools_turn_features_off_with_reasons() {
             p.soffice = "/nonexistent/keepnet-soffice".into();
             p.pdfium_lib = Some("/nonexistent/libpdfium.so".into());
         },
-        |dir| copy_fixtures(dir, ALL_IMAGES),
+        |dir| {
+            copy_fixtures(dir, ALL_IMAGES);
+            copy_fixtures(dir, BMP_FIXTURES);
+        },
     )
     .await;
     let caps = env.capabilities().await;
@@ -448,6 +467,16 @@ async fn missing_tools_turn_features_off_with_reasons() {
         .get(&env.thumb_url("photo.jpg", Some(&v["photo.jpg"])))
         .await;
     assert_eq!(error_code(resp).await, (501, "unsupported".into()));
+    // BMP thumbnails need ImageMagick: without it they say so too.
+    let resp = env
+        .get(&env.thumb_url("sample24.bmp", Some(&v["sample24.bmp"])))
+        .await;
+    let (status, message) = error_message(resp).await;
+    assert_eq!(status, 501);
+    assert!(message.contains("ImageMagick"), "{message}");
+    let info = env.info("sample24.bmp").await;
+    assert_eq!(info.kind, PreviewKind::Image);
+    assert!(!info.thumbnail);
     let resp = env
         .get(&env.image_url("sample.heic", Some(&v["sample.heic"])))
         .await;
@@ -718,6 +747,106 @@ async fn heic_raw_tiff_and_psd_convert_to_webp() {
         .await;
     assert_eq!(error_code(resp).await, (500, "io".into()));
     env.finish().await;
+}
+
+/// True when ImageMagick here can make BMP thumbnails; otherwise skips (or,
+/// with `KEEPNET_REQUIRE_TOOLS=1`, fails the test).
+async fn has_bmp(env: &Env) -> bool {
+    let caps = env.capabilities().await;
+    if caps.thumbnail_extensions.iter().any(|e| e == "bmp") {
+        return true;
+    }
+    assert!(
+        !require_tools(),
+        "KEEPNET_REQUIRE_TOOLS=1 but BMP thumbnails are off (ImageMagick missing or without BMP)"
+    );
+    eprintln!("skipping: ImageMagick with BMP support is missing");
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bmp_thumbnails_come_from_imagemagick() {
+    let env = env_with(
+        |_| {},
+        |dir| {
+            copy_fixtures(dir, BMP_FIXTURES);
+            std::fs::write(dir.join("icon.ico"), b"\0\0\x01\0\0\0").unwrap();
+            std::fs::write(
+                dir.join("logo.svg"),
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"/>",
+            )
+            .unwrap();
+        },
+    )
+    .await;
+    if !has_bmp(&env).await {
+        return env.finish().await;
+    }
+    let v = env.versions().await;
+    // 24-bit, palette and 32-bit BMPs keep their aspect; the wide one is
+    // shrunk to 320 on its long edge, the others are never enlarged.
+    for (name, expect) in [
+        ("sample24.bmp", (120, 60)),
+        ("sample8.bmp", (120, 60)),
+        ("sample32.bmp", (120, 60)),
+        ("wide640.bmp", (320, 20)),
+    ] {
+        let info = env.info(name).await;
+        assert_eq!(info.kind, PreviewKind::Image, "{name}");
+        assert!(info.thumbnail, "{name} has a thumbnail");
+        assert!(info.unavailable.is_none(), "{name}");
+        let resp = env.get(&env.thumb_url(name, Some(&v[name]))).await;
+        assert_eq!(header(&resp, "cache-control"), IMMUTABLE, "{name}");
+        let (bytes, size) = webp(resp).await;
+        assert_eq!(size, expect, "{name}");
+        assert!(!webp_animated(&bytes), "{name} is a still image");
+    }
+
+    // ICO and SVG still have no thumbnail, and SVG is never rasterized.
+    for name in ["icon.ico", "logo.svg"] {
+        let info = env.info(name).await;
+        assert_eq!(info.kind, PreviewKind::Image, "{name}");
+        assert!(!info.thumbnail, "{name}");
+        let resp = env.get(&env.thumb_url(name, None)).await;
+        assert_eq!(
+            error_code(resp).await,
+            (501, "unsupported".into()),
+            "{name}"
+        );
+    }
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_misnamed_bmp_fails_as_a_file_problem() {
+    let env = env_with(|_| {}, |dir| copy_fixtures(dir, BMP_FIXTURES)).await;
+    if !has_bmp(&env).await {
+        return env.finish().await;
+    }
+    let v = env.versions().await;
+    let state = env.hub.hub.state().clone();
+    let before = state.previews.cache.stats().await.1;
+    // SVG text and a PNG with a `.bmp` name: ImageMagick is told to read a
+    // BMP and nothing else, so neither is rendered or decoded by another
+    // coder (the PNG would thumbnail fine if it were).
+    for name in ["svg-as.bmp", "png-as.bmp"] {
+        let resp = env.get(&env.thumb_url(name, Some(&v[name]))).await;
+        assert_eq!(
+            error_message(resp).await,
+            (500, "couldn't make a preview of this file".into()),
+            "{name}"
+        );
+    }
+    // The file is the problem, so the failures are remembered.
+    assert_eq!(state.previews.cache.stats().await.1, before + 2);
+    env.agent.shutdown.cancel();
+    wait_online(&env.hub, &env.cookie, "node-a", false).await;
+    for name in ["svg-as.bmp", "png-as.bmp"] {
+        let resp = env.get(&env.thumb_url(name, Some(&v[name]))).await;
+        assert_eq!(error_code(resp).await, (500, "io".into()), "{name} offline");
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(5), env.agent.task).await;
+    env.hub.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -23,9 +23,15 @@
 #   orient6.tif      the same, with TIFF Orientation=6 (displayed 120x240)
 #   wide4200.tif     4200x100 TIFF (to check the 4096 px cap)
 #   sample.psd       120x60 PSD
+#   sample24.bmp     120x60 BMP, 24-bit
+#   sample8.bmp      120x60 BMP, 8-bit palette
+#   sample32.bmp     120x60 BMP, 32-bit with alpha
+#   wide640.bmp      640x40 BMP, 8-bit palette (to check the 320 px cap)
 #   sample.dng       96x64 camera RAW (an uncompressed Bayer DNG)
 #   broken.heic      bytes that are not a HEIC file
 #   not-an-image.jpg a text file named like a JPEG
+#   svg-as.bmp       SVG text named like a BMP
+#   png-as.bmp       a PNG named like a BMP
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -71,6 +77,21 @@ magick base.png -orient RightTop -compress Zip orient6.tif
 test "$(magick identify -format %[orientation] orient6.tif)" = RightTop
 magick -size 4200x100 gradient:'#c8323c-#3246c8' -compress Zip wide4200.tif
 magick base.png -resize 120x60 -compress RLE sample.psd
+
+# BMP: 24-bit, 8-bit palette, and 32-bit with an alpha channel.
+magick base.png -resize 120x60 -type TrueColor -define bmp:format=bmp3 BMP3:sample24.bmp
+magick base.png -resize 120x60 -colors 32 -type Palette -define bmp:format=bmp3 BMP3:sample8.bmp
+magick base.png -resize 120x60 -alpha set -channel A -evaluate set 80% +channel \
+  -define bmp:format=bmp4 BMP:sample32.bmp
+magick -size 640x40 gradient:'#c8323c-#3246c8' -colors 200 -type Palette BMP3:wide640.bmp
+test "$(head -c 2 sample24.bmp)" = BM
+# Bits per pixel are the 16-bit value at offset 28 of the file.
+bpp() { od -An -tu2 -j28 -N2 "$1" | tr -d ' '; }
+test "$(bpp sample24.bmp)" = 24
+test "$(bpp sample8.bmp)" = 8
+test "$(bpp wide640.bmp)" = 8
+test "$(bpp sample32.bmp)" = 32
+test "$(wc -c < sample8.bmp)" -lt 12000
 
 # A tiny Bayer (RGGB) DNG: uncompressed 16-bit, 96x64.
 python3 -I - sample.dng <<'PY'
@@ -135,9 +156,12 @@ magick identify dng:sample.dng >/dev/null
 # Files that are not what their names say.
 head -c 2048 /dev/urandom > broken.heic
 printf 'This is plain text, not a JPEG.\n' > not-an-image.jpg
+printf '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>\n' > svg-as.bmp
+cp sample.png png-as.bmp
 
 for f in photo.jpg orient6.jpg sample.png anim.gif sample.webp sample.avif sample.heic \
-  sample.tif orient6.tif wide4200.tif sample.psd sample.dng broken.heic not-an-image.jpg; do
+  sample.tif orient6.tif wide4200.tif sample.psd sample.dng broken.heic not-an-image.jpg \
+  sample24.bmp sample8.bmp sample32.bmp wide640.bmp svg-as.bmp png-as.bmp; do
   size=$(wc -c < "$f")
   [ "$size" -lt 200000 ] || { echo "$f is too big ($size bytes)" >&2; exit 1; }
   cp "$f" /out/"$f"

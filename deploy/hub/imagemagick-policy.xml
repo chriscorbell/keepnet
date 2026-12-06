@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- ImageMagick policy for the Keepnet hub. Deny by default: only the coders
      Keepnet uses can run. Camera RAW (every format goes
-     through the `dng` coder, which is libraw) and PSD can be read; WebP (the
+     through the `dng` coder, which is libraw), PSD and BMP (libvips can't read
+     BMP, and its ImageMagick loader is blocked) can be read; WebP (the
      hub's output) and PNG, JPEG and TIFF can only be written, never read, so a hostile file can't reach SVG, MSL, MVG, text, URL, PDF or
      PostScript handling, delegates (external programs), `@file` indirection or
      filters, and a misnamed JPEG or PNG can't be decoded through ImageMagick.
-     The hub always passes an explicit coder prefix (`dng:file`, `psd:file`)
+     The hub always passes an explicit coder prefix (`dng:file`, `psd:file`, `bmp:file`)
      and runs ImageMagick under its own memory, CPU and time limits as well;
      the resource limits here are a second line. -->
 <!DOCTYPE policymap [
@@ -33,8 +34,8 @@
   <policy domain="path" rights="none" pattern="@*"/>
   <policy domain="filter" rights="none" pattern="*"/>
   <policy domain="module" rights="none" pattern="*"/>
-  <policy domain="module" rights="read | write" pattern="{DNG,PSD,WEBP,PNG,JPEG,TIFF}"/>
+  <policy domain="module" rights="read | write" pattern="{DNG,PSD,BMP,WEBP,PNG,JPEG,TIFF}"/>
   <policy domain="coder" rights="none" pattern="*"/>
-  <policy domain="coder" rights="read" pattern="{DNG,PSD,PSB}"/>
+  <policy domain="coder" rights="read" pattern="{DNG,PSD,PSB,BMP}"/>
   <policy domain="coder" rights="write" pattern="{WEBP,PNG,JPEG,JPG,TIFF,TIF}"/>
 </policymap>
