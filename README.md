@@ -36,7 +36,8 @@ Early development. Working today (milestones M0 and M1):
   handle 100,000-entry folders
 - Downloads relayed through the hub with full HTTP Range support (video seeking
   works), and folders or multi-selections as zips streamed on the fly
-- Drag-out to the desktop in Chrome-family browsers
+- Drag-out to the desktop in Chrome-family browsers (one file, or a selection as a
+  zip), pending hands-on checks on macOS and Windows
 
 Planned: index and search, previews (images incl. HEIC/RAW, video, PDF, Office,
 code), file management with trash, verified transfers between nodes, packaging
