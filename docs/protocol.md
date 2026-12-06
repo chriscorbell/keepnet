@@ -43,7 +43,8 @@ message.
 The hub pings every 20 s; 60 s of silence means the connection is dead.
 
 Operations in protocol version 1 (`fs.read` capability): `list_dir`, `stat`,
-`volumes`, `read_range`.
+`volumes`, `read_range`. Agents with the `index` capability also take `index`
+requests and send index events (next section).
 
 ## File bytes
 
@@ -54,11 +55,108 @@ that body straight into the browser's response, so a download is never buffered
 in full. Browser Range requests map to `read_range` offsets, which is how video
 seeking works through the relay.
 
+## Index (`index` capability)
+
+The agent walks its filesystem, watches it for changes, and sends the results to
+the hub, which keeps every node's entries in its own SQLite database
+(`index.db`) for search and for browsing nodes that are offline. Types are in
+`crates/keepnet-proto/src/agent/index.rs`.
+
+### Change stream
+
+Everything that changes the hub's index arrives as one ordered stream of
+`index_batch` events:
+
+```json
+{"type":"event","event":"index_batch","epoch":"9f2c...","seq":42,"changes":[
+  {"change":"listing","dir":"/srv/data","dir_mtime_ms":1733400000000,"part":0,"last":true,
+   "entries":[{"name":"a.txt","kind":"file","size":3,"mtime_ms":1733300000000}]},
+  {"change":"upsert","parent":"/srv/data","entry":{"name":"b.txt","kind":"file","size":9}},
+  {"change":"remove","path":"/srv/data/old"},
+  {"change":"clear","dir":"/mnt/share"}
+]}
+```
+
+- A **listing** is the complete set of a folder's children (after ignore rules),
+  sent in parts of at most 2,000 entries. When the last part is applied, children
+  the hub has that the listing didn't name are removed with everything below them,
+  and the hub records the folder's mtime as read just before it was listed.
+- **upsert** adds or updates one entry, **remove** deletes a path and its subtree,
+  **clear** empties a folder the index no longer descends into (an excluded mount
+  point) but keeps the folder itself.
+- `epoch` is random and new for every agent process; `seq` counts batches within
+  it. The hub applies each batch in one transaction, stores `(epoch, seq)` as the
+  node's **change cursor** in the same transaction, and answers
+  `{"type":"index_ack","seq":42}`. The agent keeps at most 8 batches unacknowledged,
+  so a walk runs at the pace the hub can absorb and memory stays bounded on both
+  sides. Duplicates (same epoch, `seq` at or below the cursor) are acknowledged and
+  skipped.
+
+The agent also pushes `index_status` events (phase, roots, excluded mounts,
+network mounts, watched and unwatched folder counts, walk progress, last full scan,
+errors such as an exhausted inotify watch limit). The hub keeps the last one per
+node and shows it in the admin page.
+
+### Start and reconciliation
+
+Where the state lives: the **hub** owns the change cursor (in `index.db`, updated
+atomically with the data) and each folder's last-listed mtime. The **agent** owns
+its epoch, the batches it hasn't seen acknowledged, and a small state file
+(`index-state.json` next to its config) with the settings its index was built with
+and the time of its last full scan. Neither side keeps a second copy of the tree.
+
+After the welcome, the hub sends
+`{"op":"index","index_op":"start","settings":{...},"cursor":{"epoch":"...","seq":42}}`
+(`cursor` is omitted when the hub has nothing for the node). The agent answers
+`{"kind":"index","index_kind":"started","epoch":"...","mode":"..."}`:
+
+| Mode | When | What happens |
+| --- | --- | --- |
+| `journal` | Same epoch, and the agent still holds every batch after the cursor (a reconnect without an agent restart) | The agent resends those batches, then continues live. |
+| `full` | The hub has no index for the node, the ignore list or network-mount choices changed, or the daily full scan is due | The agent walks everything; listings replace what the hub has. |
+| `reconcile` | The cursor is from another epoch (the agent restarted) or older than what the agent kept (its buffer overflowed while disconnected) | Per-folder mtime comparison, below. |
+| `disabled` | Indexing is turned off in the agent config | Nothing; the node is browsable only while online. |
+
+Reconciliation is driven by the hub. It asks for `dir_stamps`: the agent walks the
+folders in scope (reading folders only, not stat-ing files) and streams every
+folder's current mtime. The hub compares each with the mtime it recorded when it
+last applied that folder's listing; folders that differ, or that it has never
+listed, are requested with `rescan` (up to 500 per request), and their fresh
+listings arrive through the change stream like everything else. A deleted folder
+disappears when its parent (whose mtime changed) is listed again. The same walk
+re-establishes the agent's change watches. Changes to file contents don't change a
+folder's mtime, so reconciliation can miss them; the daily full rescan catches
+those.
+
+### Walking and watching
+
+- The walk runs on one background thread at low priority (nice 19 and the idle I/O
+  class on Linux, background QoS on macOS, background mode on Windows), streams
+  each folder in chunks, and never follows symlinks.
+- Scope: every local filesystem the agent's user can read, minus pseudo and
+  temporary filesystems, container overlay layers and network mounts (unless the
+  owner opts a mount in), minus the ignore list. `[index] roots` in the agent config
+  overrides the starting points.
+- Changes are watched with the `notify` crate. On Linux each folder gets its own
+  inotify watch up to a cap (`max_watches`, and below the kernel's
+  `max_user_watches`); folders past it, and opted-in network mounts, are rescanned
+  on a schedule instead. A full rescan runs daily.
+
+### Settings
+
+Settings live on the hub and are pushed to agents: the ignore list (hub-wide) and
+the network mounts each node may index. They travel in `start` and, when changed
+while the agent is connected, in `{"op":"index","index_op":"settings",...}`. The
+agent caches the last settings it received, so a restarted agent can work before
+the hub is reachable. Machine-level knobs (turning indexing off, roots, watch cap,
+rescan intervals) are in the agent's config file instead.
+
 ## Compatibility
 
 - New fields are optional, and unknown fields are ignored.
 - New operations are new `op` values, sent only to agents that advertise the
-  matching capability (`fs.write`, `index` and `hash` are reserved for later).
+  matching capability (`index` since M2; `fs.write` and `hash` are reserved for
+  later).
 - A request an agent can't decode is answered with `unsupported`.
 - Breaking changes bump the protocol version; the hub accepts a range of versions.
 
@@ -68,3 +166,10 @@ The hub's JSON API lives under `/api/v1`; route constants are in
 `crates/keepnet-proto/src/routes.rs` and request/response types in
 `crates/keepnet-proto/src/api`. Every request that changes something must send the
 header `x-keepnet-csrf: 1`.
+
+Search: `GET /api/v1/search?q=<terms>&node=<name>&kind=image&min_size=...&max_size=...&modified_after=<ms>&modified_before=<ms>&limit=50`
+(`node` and `kind` repeat). Every whitespace-separated term must occur in the
+entry's path. Results are ranked exact name, name prefix, substring, then path
+match, newest first within each, and include offline nodes marked `online: false`.
+Terms shorter than three characters only match at the start of a name.
+Index status and settings are under `/api/v1/index/...` (see `routes.rs`).

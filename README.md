@@ -11,7 +11,7 @@ it, as an ordinary file in an ordinary folder.
  Browser ── HTTPS ──▶ Hub ◀── WSS (agent dials out) ── Agent on node-a
  (React UI)           │ Rust: axum + tokio       ◀── Agent on node-b
                       │ SQLite: sessions, nodes,
-                      └ audit log
+                      └ audit log, file index
 ```
 
 - **Agents dial out** to the hub over one TLS WebSocket and listen on no ports, so
@@ -26,7 +26,7 @@ internet.
 
 ## Status
 
-Early development. Working today (milestones M0, M1 and M3):
+Early development. Working today (milestones M0 through M3):
 
 - Agent enrollment with one-time join tokens, rename, revoke and re-enroll
 - Owner login (Argon2id, 30-day sliding sessions, sign out everywhere, rate-limited
@@ -38,6 +38,12 @@ Early development. Working today (milestones M0, M1 and M3):
   works), and folders or multi-selections as zips streamed on the fly
 - Drag-out to the desktop in Chrome-family browsers (one file, or a selection as a
   zip), pending hands-on checks on macOS and Windows
+- Indexing: agents walk their filesystems at low priority, watch for changes and
+  send batched updates; reconnects reconcile from a change cursor or per-folder
+  mtimes; an editable ignore list and per-mount opt-in for network filesystems
+- Search across every node (Cmd/Ctrl+K), ranked by exact name, prefix, substring
+  and path, with node, kind, size and date filters
+- Browsing offline nodes from the index, clearly marked as cached
 - Previews (press Space on a file): thumbnails in the grid; images including HEIC,
   camera RAW, TIFF and PSD; video and audio, played directly when the browser can
   and transcoded on the fly (with hardware encoding where available) when not; PDF
@@ -47,8 +53,8 @@ Early development. Working today (milestones M0, M1 and M3):
 - Hub container images (`standard` and `full`) with the preview tools included, see
   [deploy/README.md](deploy/README.md)
 
-Planned: index and search, file management with trash, verified transfers between
-nodes, the agent's service install and container image, and a self-hosting guide.
+Planned: file management with trash, verified transfers between nodes, the
+agent's service install and container image, and a self-hosting guide.
 
 ## Repository layout
 

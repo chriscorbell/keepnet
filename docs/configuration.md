@@ -9,7 +9,7 @@ The hub reads a TOML file (`keepnet-hub serve --config hub.toml`, or the path in
 | --- | --- | --- | --- |
 | `listen` | `KEEPNET_LISTEN` | `127.0.0.1:7340` | Address and port to listen on. Use `0.0.0.0:7340` in a container. |
 | `public_url` | `KEEPNET_PUBLIC_URL` | `http://127.0.0.1:7340` | The URL browsers and agents use to reach the hub. Shown in join commands. |
-| `data_dir` | `KEEPNET_DATA_DIR` | `./data` | Holds the SQLite database (`keepnet.db`) and the preview cache (`previews/`). |
+| `data_dir` | `KEEPNET_DATA_DIR` | `./data` | Holds the SQLite databases, `keepnet.db` (accounts, nodes, settings, audit log) and `index.db` (the file index), and the preview cache (`previews/`). |
 | `ui_dir` | `KEEPNET_UI_DIR` | `./web/dist` if present | The built web UI. |
 | `preview_cache_mb` | `KEEPNET_PREVIEW_CACHE_MB` | `10240` | Preview cache size limit in MB. The least recently used previews are removed when it's exceeded. |
 | `trash_days` | `KEEPNET_TRASH_DAYS` | `30` | Days trash is kept (used once trash exists). |
@@ -70,6 +70,27 @@ printf '%s\n' "$PW" | keepnet-hub user set-password --password-stdin
 
 Setting a password signs out every session.
 
+### The index
+
+`index.db` holds every node's file entries for search and offline browsing. It is
+derived data: delete it (with the hub stopped) and agents send everything again
+on their next connect. Plan for roughly 300 to 500 bytes of disk per indexed
+entry.
+
+Index settings are edited in the web UI (**Admin → Indexing**) and pushed to
+agents:
+
+- **Ignore list** (all nodes): names and paths left out of the index and search.
+  Browsing ignored folders still works. One pattern per line: `node_modules/`
+  (a trailing `/` matches folders only), `*.tmp` (a name anywhere), `/srv/data/scratch`
+  (a full path), `~/Library/Caches` (under the agent user's home folder). `*` and
+  `?` match within one path segment. Lines starting with `#` are comments.
+  Matching ignores case on Windows and macOS agents.
+- **Network mounts** (per node): NFS, SMB and other network filesystems are left
+  out by default, so a share mounted on several machines isn't indexed several
+  times. Turn a mount on for the one node that should index it. Network mounts
+  are rescanned on a schedule rather than watched.
+
 **Serve the UI over HTTPS.** Session cookies are `Secure`, so login only works over
 HTTPS (or plain HTTP on `localhost`/`127.0.0.1` for development). Put the hub
 behind a reverse proxy or a VPN that provides TLS.
@@ -95,5 +116,26 @@ Override it with `--config <path>` or `KEEPNET_AGENT_CONFIG`.
 | `allow_insecure_http` | Allow `http://`/`ws://` to the hub. Only honored for loopback hub URLs (development). |
 | `ca_cert` | Extra CA certificate (PEM) to trust for the hub, e.g. a private CA. Set with `join --ca-cert`. |
 | `read_only_paths` | Paths the agent refuses to write under, enforced by the agent itself. |
+| `[index]` | Indexing knobs for this machine (below). `join` keeps this table when it rewrites the file. |
+
+```toml
+[index]
+enabled = true              # false turns indexing off; the node is browsable only while online
+roots = ["/srv/data"]       # index only these folders instead of every local filesystem
+max_watches = 65536         # Linux: most per-folder change watches; the rest are rescanned on a schedule
+rescan_interval_mins = 60   # how often unwatched folders and opted-in network mounts are rescanned
+full_scan_hours = 24        # full rescan interval, to catch anything the watcher missed
+```
+
+By default the agent indexes every local filesystem its user can read, minus
+pseudo and temporary filesystems (proc, sysfs, tmpfs, cgroup, ...), container
+overlay layers, network mounts that weren't opted in, and the ignore list. It
+keeps a small `index-state.json` next to its config file.
+
+On Linux, each watched folder uses one inotify watch. If the kernel limit
+(`/proc/sys/fs/inotify/max_user_watches`) is reached, the admin page says so and
+the remaining folders are rescanned on a schedule; raise the limit with
+`sysctl fs.inotify.max_user_watches=524288` (and persist it in `/etc/sysctl.d/`)
+for real-time updates everywhere.
 
 Log verbosity follows `RUST_LOG` (default `info`).
