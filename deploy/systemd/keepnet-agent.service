@@ -1,14 +1,12 @@
-# User unit: ~/.config/systemd/user/keepnet-agent.service
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now keepnet-agent
-#   loginctl enable-linger "$USER"   # keep running after logout
+# Reference copy of what `keepnet-agent install` generates for the user alice
+# (placeholder paths: edit them, or let `keepnet-agent install` write the real file).
 [Unit]
 Description=Keepnet agent
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/keepnet-agent run
+ExecStart=/usr/local/bin/keepnet-agent run --config /home/alice/.config/keepnet/agent.toml
 Restart=always
 RestartSec=5
 Nice=10
