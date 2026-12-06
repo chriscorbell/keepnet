@@ -67,6 +67,46 @@
   color: var(--accent);
 }
 
+.text-savebar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.text-savebar-state {
+  flex: 1;
+}
+.text-savebar .spinner-ring {
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
+}
+.text-savebar .btn {
+  gap: 6px;
+}
+.text-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--danger-bg);
+  color: var(--text);
+  font-size: 13px;
+}
+.text-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .text-body {
   position: relative;
   flex: 1;

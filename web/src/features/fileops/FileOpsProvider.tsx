@@ -1,23 +1,96 @@
-// STUB (owner: W2a). Final exports and signatures; W2a replaces the bodies.
-import type { ReactNode } from 'react'
-import type { ConflictResolver } from './conflictTypes'
+import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
+import { ConfirmDialog, type ConfirmQuestion } from './ConfirmDialog'
+import { ConflictDialog } from './ConflictDialog'
+import type { ConflictChoice, ConflictInfo, ConflictResolver } from './conflictTypes'
+import { NoticeStack, type Notice } from './Notices'
+
+type Confirm = (q: ConfirmQuestion) => Promise<boolean>
+type Notices = { error(message: string): void; info(message: string): void }
+
+interface Value {
+  resolver: ConflictResolver
+  notices: Notices
+  confirm: Confirm
+}
+
+type Pending =
+  | { id: number; kind: 'conflict'; info: ConflictInfo; resolve(choice: ConflictChoice): void }
+  | { id: number; kind: 'confirm'; question: ConfirmQuestion; resolve(yes: boolean): void }
+
+/** Without a provider (a component test, say) nothing is asked: conflicts cancel and confirmations say no. */
+const fallback: Value = {
+  resolver: async () => ({ mode: 'cancel' }),
+  notices: { error: () => undefined, info: () => undefined },
+  confirm: async () => false,
+}
+
+const Ctx = createContext<Value>(fallback)
+
+const MAX_NOTICES = 4
+let nextId = 1
 
 /** Mounts the conflict dialog, the confirm dialog and the notices; inside TransferProvider. */
 export function FileOpsProvider({ children }: { children: ReactNode }) {
-  return <>{children}</>
+  // One dialog at a time: later questions wait in line.
+  const [queue, setQueue] = useState<Pending[]>([])
+  const [notices, setNotices] = useState<Notice[]>([])
+
+  const enqueue = useCallback((make: (id: number) => Pending) => setQueue((q) => [...q, make(nextId++)]), [])
+  const done = useCallback((id: number) => setQueue((q) => q.filter((p) => p.id !== id)), [])
+
+  const value = useMemo<Value>(() => {
+    const push = (kind: Notice['kind'], message: string) =>
+      setNotices((list) => [...list, { id: nextId++, kind, message }].slice(-MAX_NOTICES))
+    return {
+      resolver: (info) =>
+        new Promise<ConflictChoice>((resolve) => enqueue((id) => ({ id, kind: 'conflict', info, resolve }))),
+      confirm: (question) => new Promise<boolean>((resolve) => enqueue((id) => ({ id, kind: 'confirm', question, resolve }))),
+      notices: { error: (m) => push('error', m), info: (m) => push('info', m) },
+    }
+  }, [enqueue])
+
+  const dismiss = useCallback((id: number) => setNotices((list) => list.filter((n) => n.id !== id)), [])
+  const current = queue[0]
+
+  return (
+    <Ctx.Provider value={value}>
+      {children}
+      {current?.kind === 'conflict' && (
+        <ConflictDialog
+          key={current.id}
+          info={current.info}
+          onChoose={(choice) => {
+            done(current.id)
+            current.resolve(choice)
+          }}
+        />
+      )}
+      {current?.kind === 'confirm' && (
+        <ConfirmDialog
+          key={current.id}
+          question={current.question}
+          onAnswer={(yes) => {
+            done(current.id)
+            current.resolve(yes)
+          }}
+        />
+      )}
+      <NoticeStack notices={notices} onDismiss={dismiss} />
+    </Ctx.Provider>
+  )
 }
 
 /** Shows the conflict dialog (replace / keep both / skip, "apply to all"). */
 export function useConflictResolver(): ConflictResolver {
-  return async () => ({ mode: 'cancel' })
+  return useContext(Ctx).resolver
 }
 
 /** Short messages at the bottom of the window. Errors stay until dismissed. */
-export function useNotices(): { error(message: string): void; info(message: string): void } {
-  return { error: () => undefined, info: () => undefined }
+export function useNotices(): Notices {
+  return useContext(Ctx).notices
 }
 
 /** A modal yes/no question; resolves true when confirmed. */
-export function useConfirm(): (q: { title: string; body: string; confirmLabel: string; danger?: boolean }) => Promise<boolean> {
-  return async () => false
+export function useConfirm(): Confirm {
+  return useContext(Ctx).confirm
 }

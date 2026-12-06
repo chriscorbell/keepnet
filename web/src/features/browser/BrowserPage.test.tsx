@@ -5,6 +5,13 @@ import { NodesProvider } from '../nodes/nodes'
 import { BrowserPage } from './BrowserPage'
 import { entry, folder } from './testData'
 
+vi.mock('../fileops/useFileOps', async () => ({ useFileOps: (await import('./testDoubles')).useFakeFileOps }))
+vi.mock('../fileops/dnd', async (orig) => ({
+  ...(await orig<object>()),
+  useDropTarget: (await import('./testDoubles')).useIdleDropTarget,
+}))
+vi.mock('../upload/UploadButton', async () => ({ UploadButton: (await import('./testDoubles')).FakeUploadButton }))
+
 beforeAll(() => {
   for (const [prop, value] of [
     ['clientHeight', 600],

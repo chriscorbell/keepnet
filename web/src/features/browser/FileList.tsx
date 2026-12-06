@@ -3,13 +3,16 @@ import { ArrowDown, ArrowUp } from 'lucide-react'
 import { memo, useEffect, useId, useImperativeHandle, useRef } from 'react'
 import { CATEGORY_LABEL, formatDate, formatSize } from '../../app/format'
 import type { FileEntry } from '../../proto/generated'
+import { useDropTarget } from '../fileops/dnd'
 import { EntryName } from './EntryName'
 import type { SortKey, SortState } from './sort'
-import type { EntryViewProps } from './viewTypes'
+import { noop, refuseRename, type EntryViewProps, type RenameState } from './viewTypes'
 
 export const LIST_OVERSCAN = 10
 
-interface RowProps extends Pick<EntryViewProps, 'node' | 'onEntryClick' | 'onEntryOpen' | 'onEntryDragStart'> {
+interface RowProps
+  extends Pick<EntryViewProps, 'node' | 'onEntryClick' | 'onEntryOpen' | 'onEntryDragStart'>,
+    Required<Pick<EntryViewProps, 'onEntryDragEnd' | 'onRenameCommit' | 'onRenameCancel'>> {
   entry: FileEntry
   id: string
   index: number
@@ -18,10 +21,18 @@ interface RowProps extends Pick<EntryViewProps, 'node' | 'onEntryClick' | 'onEnt
   selected: boolean
   focused: boolean
   disabled: boolean
+  /** Set only for the row being renamed. */
+  rename: RenameState | null
 }
 
 const Row = memo(function Row(p: RowProps) {
   const { entry } = p
+  // Folders take drops of Keepnet items (moves and copies); the hook says when one would be refused.
+  const drop = useDropTarget(entry.kind === 'dir' ? { node: p.node, dir: entry.path } : null)
+  const { onRenameCommit, onRenameCancel } = p
+  const renaming = p.rename
+    ? { error: p.rename.error, onCommit: (name: string) => onRenameCommit(entry, name), onCancel: onRenameCancel }
+    : null
   return (
     <div
       id={p.id}
@@ -31,17 +42,20 @@ const Row = memo(function Row(p: RowProps) {
       data-testid="file-row"
       data-path={entry.path}
       data-kind={entry.kind}
-      className={`row${p.selected ? ' is-selected' : ''}${p.focused ? ' is-focused' : ''}${entry.hidden ? ' is-hidden-file' : ''}${entry.unreadable ? ' is-unreadable' : ''}`}
+      className={`row${p.selected ? ' is-selected' : ''}${p.focused ? ' is-focused' : ''}${entry.hidden ? ' is-hidden-file' : ''}${entry.unreadable ? ' is-unreadable' : ''}${drop.state === 'valid' ? ' is-drop-valid' : ''}${drop.state === 'invalid' ? ' is-drop-invalid' : ''}`}
+      title={drop.state === 'invalid' ? (drop.reason ?? undefined) : undefined}
       style={{ height: p.height, transform: `translateY(${p.top}px)` }}
-      draggable={entry.kind !== 'other' && !p.disabled}
+      draggable={entry.kind !== 'other' && !p.disabled && !renaming}
       onClick={(e) => p.onEntryClick(e, entry)}
       onDoubleClick={(e) => {
-        if (!(e.target as HTMLElement).closest('a')) p.onEntryOpen(entry)
+        if (!(e.target as HTMLElement).closest('a, input')) p.onEntryOpen(entry)
       }}
       onDragStart={(e) => p.onEntryDragStart(e, entry)}
+      onDragEnd={p.onEntryDragEnd}
+      {...drop.handlers}
     >
-      <div role="gridcell" className="cell cell-name">
-        <EntryName node={p.node} entry={entry} disabled={p.disabled} />
+      <div role="gridcell" className={`cell cell-name${renaming ? ' is-renaming' : ''}`}>
+        <EntryName node={p.node} entry={entry} disabled={p.disabled} rename={renaming} />
       </div>
       <div role="gridcell" className="cell cell-size">
         {entry.kind === 'dir' ? '—' : formatSize(entry.size)}
@@ -86,6 +100,10 @@ export function FileList({
   onEntryClick,
   onEntryOpen,
   onEntryDragStart,
+  onEntryDragEnd = noop,
+  rename = null,
+  onRenameCommit = refuseRename,
+  onRenameCancel = noop,
   ref,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -162,6 +180,10 @@ export function FileList({
                 onEntryClick={onEntryClick}
                 onEntryOpen={onEntryOpen}
                 onEntryDragStart={onEntryDragStart}
+                onEntryDragEnd={onEntryDragEnd}
+                rename={rename?.path === entry.path ? rename : null}
+                onRenameCommit={onRenameCommit}
+                onRenameCancel={onRenameCancel}
               />
             )
           })}

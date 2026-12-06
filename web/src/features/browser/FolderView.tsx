@@ -10,22 +10,32 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react'
+import { describeError } from '../../api/client'
 import { browseHref, rawHref } from '../../api/urls'
 import { navigate } from '../../app/location'
 import { parentPath } from '../../app/paths'
-import type { FileEntry } from '../../proto/generated'
+import type { FileEntry, NodeSummary } from '../../proto/generated'
 import { EmptyState } from '../../ui/EmptyState'
 import { usePhone } from '../../ui/hooks'
+import { pasteDecision, useClipboard } from '../fileops/clipboard'
+import { endInternalDrag, startInternalDrag } from '../fileops/dnd'
+import { useFolderChanged } from '../fileops/changes'
+import { useNotices } from '../fileops/FileOpsProvider'
+import { entryBlockReason, writeBlockReason } from '../fileops/permissions'
+import { useFileOps } from '../fileops/useFileOps'
+import { recordRecent } from '../library/api'
 import { QuickLook } from '../preview/QuickLook'
 import { triggerDownload } from './download'
 import { applyDragPayload, buildDragPayload } from './dragOut'
 import { FileGrid } from './FileGrid'
 import { FileList } from './FileList'
+import { newFolderName, validateName } from './newFolder'
 import { emptySelection, NAV_KEYS, nextIndex, reduceSelection, type NavKey, type SelectionAction } from './selection'
+import { fileShortcut, isApplePlatform, type FileShortcut } from './shortcuts'
 import { sortEntries, toggleSort, type SortKey, type SortState } from './sort'
 import { Toolbar } from './Toolbar'
 import { getViewMode, loadSort, saveSort, setViewMode, type ViewMode } from './viewPrefs'
-import type { ViewHandle } from './viewTypes'
+import type { RenameState, ViewHandle } from './viewTypes'
 
 export const ROW_HEIGHT = 36
 export const ROW_HEIGHT_PHONE = 48
@@ -36,9 +46,17 @@ function isEditable(el: Element | null): boolean {
   return el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
 }
 
+/** The first reason any of `reasons` gives, or null when none does. */
+function firstReason(reasons: Iterable<string | null>): string | null {
+  for (const r of reasons) if (r) return r
+  return null
+}
+
 interface Props {
   node: string
   path: string
+  /** The node's summary: whether it is online, writable and which paths are read-only. */
+  summary: NodeSummary
   entries: readonly FileEntry[]
   /** The node is offline: keep what's on screen, but downloads can't start. */
   disabled: boolean
@@ -49,7 +67,7 @@ interface Props {
 }
 
 /** A loaded folder: sorting, selection, keyboard, drag-out and the list/grid views. */
-export function FolderView({ node, path, entries, disabled, cached = false, banner, onReload }: Props) {
+export function FolderView({ node, path, summary, entries, disabled, cached = false, banner, onReload }: Props) {
   const [sort, setSort] = useState<SortState>(loadSort)
   const [view, setView] = useState<ViewMode>(() => getViewMode(node, path))
   const [sel, setSel] = useState(emptySelection)
@@ -57,6 +75,13 @@ export function FolderView({ node, path, entries, disabled, cached = false, bann
   const phone = usePhone()
   const handle = useRef<ViewHandle>(null)
   const columns = useRef(1)
+  const [rename, setRename] = useState<RenameState | null>(null)
+  /** A path to scroll into view as soon as it shows up in the listing (a new folder, a renamed item). */
+  const scrollPending = useRef<string | null>(null)
+  const orderRef = useRef<readonly string[]>([])
+  const fileOps = useFileOps()
+  const clipboard = useClipboard()
+  const notices = useNotices()
 
   const sorted = useMemo(() => sortEntries(entries, sort), [entries, sort])
   const order = useMemo(() => sorted.map((e) => e.path), [sorted])
@@ -74,9 +99,182 @@ export function FolderView({ node, path, entries, disabled, cached = false, bann
   const open = useCallback(
     (entry: FileEntry) => {
       if (entry.kind === 'dir') navigate(browseHref(node, entry.path))
-      else if (entry.kind === 'file' && !disabled) triggerDownload(rawHref(node, entry.path, { download: true }), entry.name)
+      else if (entry.kind === 'file' && !disabled) {
+        triggerDownload(rawHref(node, entry.path, { download: true }), entry.name)
+        recordRecent(node, entry.path, 'downloaded')
+      }
     },
     [node, disabled],
+  )
+
+  // Why changes can't be made: the node (offline, read-only paths) or a cached listing.
+  const offlineReason = disabled
+    ? summary.online
+      ? `${node} is reconnecting. Changes need the listing to be live.`
+      : `${node} is offline. Changes need the node online.`
+    : null
+  const writeReason = writeBlockReason(summary, path) ?? offlineReason
+  const entryReason = useCallback((entry: FileEntry) => entryBlockReason(summary, entry) ?? offlineReason, [summary, offlineReason])
+  const selectionReason = useMemo(
+    () => (selection.length === 0 ? writeReason : firstReason(selection.map(entryReason))),
+    [selection, writeReason, entryReason],
+  )
+  const decision = pasteDecision(clipboard.clip, { node, dir: path })
+
+  // Reload when uploads, moves, trash or restore touch this folder. The old listing stays up (and
+  // with it the selection and scroll position) until the new one arrives.
+  useFolderChanged(node, path, onReload)
+
+  const flushScroll = useCallback(() => {
+    const path = scrollPending.current
+    const index = path === null ? -1 : orderRef.current.indexOf(path)
+    if (index === -1) return
+    scrollPending.current = null
+    handle.current?.scrollToIndex(index)
+  }, [])
+  useEffect(() => {
+    orderRef.current = order
+    flushScroll()
+  }, [order, flushScroll])
+
+  /** Selects a name that was just created or renamed, and brings it into view once it's listed. */
+  const reveal = useCallback(
+    (path: string) => {
+      dispatch({ type: 'click', path, mode: 'replace' })
+      scrollPending.current = path
+      flushScroll()
+    },
+    [dispatch, flushScroll],
+  )
+
+  const focusList = useCallback(() => {
+    // After an inline field goes away, give the keyboard back to the list, unless the user went elsewhere.
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body || document.activeElement === null) {
+        document.querySelector<HTMLElement>('[data-focus-scope="files"]')?.focus({ preventScroll: true })
+      }
+    })
+  }, [])
+
+  const startRename = (entry: FileEntry) => {
+    const reason = entryReason(entry)
+    if (reason) {
+      notices.error(reason)
+      return
+    }
+    scrollPending.current = entry.path
+    flushScroll()
+    setRename({ path: entry.path, error: null })
+  }
+
+  const commitRename = useCallback(
+    async (entry: FileEntry, name: string): Promise<boolean> => {
+      const problem = validateName(
+        name,
+        entries.map((e) => e.name),
+        entry.name,
+      )
+      if (problem) {
+        setRename({ path: entry.path, error: problem })
+        return false
+      }
+      if (name === entry.name) {
+        setRename(null)
+        focusList()
+        return true
+      }
+      try {
+        const renamed = await fileOps.rename(node, entry, name)
+        setRename(null)
+        reveal(renamed.path)
+        focusList()
+        return true
+      } catch (e) {
+        setRename({ path: entry.path, error: describeError(e) })
+        return false
+      }
+    },
+    [entries, fileOps, node, focusList, reveal],
+  )
+
+  const cancelRename = useCallback(() => {
+    setRename(null)
+    focusList()
+  }, [focusList])
+
+  const newFolder = async () => {
+    if (writeReason) {
+      notices.error(writeReason)
+      return
+    }
+    try {
+      const made = await fileOps.mkdir(node, path, newFolderName(entries.map((e) => e.name)))
+      reveal(made.path)
+      setRename({ path: made.path, error: null })
+    } catch (e) {
+      notices.error(describeError(e))
+    }
+  }
+
+  const trash = () => {
+    if (selection.length === 0) return
+    if (selectionReason) notices.error(selectionReason)
+    else void fileOps.trash(node, selection).catch(() => undefined)
+  }
+  const cut = () => {
+    if (selection.length === 0) return
+    if (selectionReason) notices.error(selectionReason)
+    else clipboard.cut(node, path, selection)
+  }
+  const copy = () => {
+    if (selection.length === 0) return
+    if (offlineReason) notices.error(offlineReason)
+    else clipboard.copy(node, path, selection)
+  }
+  const paste = () => {
+    if (writeReason) notices.error(writeReason)
+    else if (!decision.ok) (clipboard.clip ? notices.error : notices.info)(decision.reason)
+    else void fileOps.paste({ node, dir: path }).catch(() => undefined)
+  }
+
+  /** The entry F2 renames: the one under the keyboard cursor, or a lone selected one. */
+  const renameTarget = sorted[focusIndex] ?? (selection.length === 1 ? selection[0] : undefined)
+
+  const runShortcut = (action: FileShortcut): boolean => {
+    switch (action) {
+      case 'rename':
+        if (!renameTarget) return false
+        startRename(renameTarget)
+        return true
+      case 'trash':
+        if (selection.length === 0) return false
+        trash()
+        return true
+      case 'cut':
+      case 'copy':
+        // With text selected on the page, the browser's own copy is what's wanted.
+        if (selection.length === 0 || window.getSelection()?.toString()) return false
+        if (action === 'cut') cut()
+        else copy()
+        return true
+      case 'paste':
+        paste()
+        return true
+      case 'newFolder':
+        void newFolder()
+        return true
+    }
+  }
+
+  // Quick look's "discard unsaved edits?" check, for the list's own ways of leaving the previewed file.
+  const quickLookGuard = useRef<((action: () => void) => void) | null>(null)
+  const guarded = useCallback(
+    (action: () => void) => {
+      const guard = quickLook ? quickLookGuard.current : null
+      if (guard) guard(action)
+      else action()
+    },
+    [quickLook],
   )
 
   const closeQuickLook = useCallback(() => {
@@ -98,11 +296,13 @@ export function FolderView({ node, path, entries, disabled, cached = false, bann
   const onEntryClick = useCallback(
     (e: MouseEvent, entry: FileEntry) => {
       const mode = e.shiftKey ? 'range' : e.ctrlKey || e.metaKey ? 'toggle' : 'replace'
-      dispatch({ type: 'click', path: entry.path, mode })
-      // Phones have no Space key: tapping a file previews it.
-      if (phone && mode === 'replace' && entry.kind === 'file') setQuickLook(true)
+      guarded(() => {
+        dispatch({ type: 'click', path: entry.path, mode })
+        // Phones have no Space key: tapping a file previews it.
+        if (phone && mode === 'replace' && entry.kind === 'file') setQuickLook(true)
+      })
     },
-    [dispatch, phone],
+    [dispatch, phone, guarded],
   )
 
   const onEntryDragStart = useCallback(
@@ -115,16 +315,14 @@ export function FolderView({ node, path, entries, disabled, cached = false, bann
         origin: window.location.origin,
         node,
         dragged: entry,
-        selected: sorted.filter((x) => sel.selected.has(x.path)),
+        selected: selection,
         folder: { path, total: sorted.length },
       })
-      if (payload.tooLarge) {
-        e.preventDefault()
-        return
-      }
-      applyDragPayload(e.dataTransfer, payload)
+      // Too big for one zip: there's nothing to drag out to the desktop, but moving inside Keepnet still works.
+      if (!payload.tooLarge) applyDragPayload(e.dataTransfer, payload)
+      startInternalDrag(e.dataTransfer, node, path, sel.selected.has(entry.path) ? selection : [entry])
     },
-    [disabled, node, path, sorted, sel.selected],
+    [disabled, node, path, sorted.length, selection, sel.selected],
   )
 
   const onKey = useEffectEvent((e: KeyboardEvent) => {
@@ -134,8 +332,14 @@ export function FolderView({ node, path, entries, disabled, cached = false, bann
     const inScope = target === null || target === document.body || target.closest('[data-focus-scope="files"]') !== null
     const plain = !e.ctrlKey && !e.metaKey && !e.altKey
 
+    const action = inScope ? fileShortcut(e, isApplePlatform()) : null
+    if (action && runShortcut(action)) {
+      e.preventDefault()
+      return
+    }
+
     if (e.key === 'Escape') {
-      if (quickLook) closeQuickLook()
+      if (quickLook) guarded(closeQuickLook)
       else if (sel.selected.size > 0) dispatch({ type: 'clear' })
     } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'a') {
       if (!inScope) return
@@ -159,8 +363,11 @@ export function FolderView({ node, path, entries, disabled, cached = false, bann
         page: PAGE,
       })
       if (next === null) return
-      dispatch({ type: 'moveTo', index: next, extend: e.shiftKey })
-      handle.current?.scrollToIndex(next)
+      const extend = e.shiftKey
+      guarded(() => {
+        dispatch({ type: 'moveTo', index: next, extend })
+        handle.current?.scrollToIndex(next)
+      })
     } else if (e.key === 'Enter' && plain && inScope) {
       // Links and buttons outside the list (toolbar, breadcrumb) keep their own Enter. Inside it, an
       // element still holding focus is one the user just tabbed to or clicked (navigation keys move
@@ -177,7 +384,7 @@ export function FolderView({ node, path, entries, disabled, cached = false, bann
       e.preventDefault()
       const scope = target?.closest<HTMLElement>('[data-focus-scope="files"]')
       if (scope && document.activeElement !== scope) scope.focus({ preventScroll: true })
-      if (quickLook) closeQuickLook()
+      if (quickLook) guarded(closeQuickLook)
       else if (quickEntry) setQuickLook(true)
     }
   })
@@ -206,6 +413,10 @@ export function FolderView({ node, path, entries, disabled, cached = false, bann
     onEntryClick,
     onEntryOpen: open,
     onEntryDragStart,
+    onEntryDragEnd: endInternalDrag,
+    rename,
+    onRenameCommit: commitRename,
+    onRenameCancel: cancelRename,
     ref: handle,
   }
 
@@ -223,6 +434,19 @@ export function FolderView({ node, path, entries, disabled, cached = false, bann
         onSortDir={() => changeSort({ ...sort, dir: sort.dir === 'asc' ? 'desc' : 'asc' })}
         onReload={onReload}
         disabled={disabled}
+        actions={{
+          writeReason,
+          selectionReason,
+          copyReason: offlineReason,
+          clip: clipboard.clip,
+          paste: decision,
+          onNewFolder: () => void newFolder(),
+          onRename: () => selection[0] && startRename(selection[0]),
+          onCut: cut,
+          onCopy: copy,
+          onTrash: trash,
+          onPaste: paste,
+        }}
       />
       {banner}
       <div className="folder-body">
@@ -248,6 +472,7 @@ export function FolderView({ node, path, entries, disabled, cached = false, bann
             canNext={focusIndex >= 0 && focusIndex < order.length - 1}
             onStep={stepQuickLook}
             onClose={closeQuickLook}
+            guardRef={quickLookGuard}
           />
         )}
       </div>

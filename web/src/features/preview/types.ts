@@ -16,10 +16,21 @@ export interface ViewerProps {
    */
   src: string
   /**
-   * Quick edits arrive in M4. When set, the text viewer may offer editing for files up to
-   * `capabilities.text_edit_max_bytes` and calls this to save. `baseline` is the size and
-   * mtime the viewer loaded, so the hub can refuse a save if the file changed on disk.
-   * Not passed in M3: every viewer is read-only.
+   * Set when the file can be saved (the node is online, the path isn't read-only, the agent
+   * can write). The text viewer then offers editing for files up to
+   * `capabilities.text_edit_max_bytes` and calls this to save. `baseline` is the size and mtime
+   * the viewer last read or saved, so the hub can refuse a save if the file changed on disk
+   * (a `stale` error); `force` skips that check. Resolves to the file as it is now, which
+   * becomes the next baseline.
    */
-  onSave?: (text: string, baseline: { size: number; mtime_ms?: number }) => Promise<void>
+  onSave?: (text: string, baseline: SaveBaseline, opts?: { force?: boolean }) => Promise<SaveBaseline>
+  /** Why `onSave` isn't set, as a short phrase ("this node is offline"). */
+  readOnlyReason?: string | null
+  /** Called with true while the viewer holds edits that aren't saved, and false otherwise. */
+  onDirtyChange?: (dirty: boolean) => void
+}
+
+export interface SaveBaseline {
+  size: number
+  mtime_ms?: number
 }

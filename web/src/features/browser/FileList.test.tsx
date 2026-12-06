@@ -5,6 +5,13 @@ import { FileGrid } from './FileGrid'
 import { entry } from './testData'
 import type { EntryViewProps } from './viewTypes'
 
+vi.mock('../fileops/useFileOps', async () => ({ useFileOps: (await import('./testDoubles')).useFakeFileOps }))
+vi.mock('../fileops/dnd', async (orig) => ({
+  ...(await orig<object>()),
+  useDropTarget: (await import('./testDoubles')).useIdleDropTarget,
+}))
+vi.mock('../upload/UploadButton', async () => ({ UploadButton: (await import('./testDoubles')).FakeUploadButton }))
+
 // jsdom has no layout: give every element a 600 x 800 box so the virtualizer has a viewport.
 beforeAll(() => {
   for (const [prop, value] of [

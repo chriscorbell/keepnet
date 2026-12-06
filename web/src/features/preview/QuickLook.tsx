@@ -1,11 +1,19 @@
 import { ChevronLeft, ChevronRight, Download, ExternalLink, Eye, X } from 'lucide-react'
-import { useEffect, useRef, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { rawHref, zipHref } from '../../api/urls'
+import { parentPath } from '../../app/paths'
 import { usePhone } from '../../ui/hooks'
 import type { FileEntry } from '../../proto/generated'
 import { CategoryIcon } from '../browser/icons'
+import { notifyFolderChanged } from '../fileops/changes'
+import { useConfirm } from '../fileops/FileOpsProvider'
+import { writeBlockReason } from '../fileops/permissions'
+import { recordRecent } from '../library/api'
+import { useNodes } from '../nodes/nodes'
 import { usePreviewCapabilities } from './capabilities'
 import { PreviewBody } from './PreviewBody'
+import { saveText } from './saveText'
+import type { ViewerProps } from './types'
 import { usePreviewInfo } from './usePreviewInfo'
 import { canOpenRaw } from './viewerChoice'
 import './preview.css'
@@ -31,6 +39,11 @@ interface Props {
   canNext: boolean
   onStep: (delta: -1 | 1) => void
   onClose: () => void
+  /**
+   * Filled with a function that runs an action after asking to discard unsaved edits (if any), for
+   * the file list's own ways of leaving the file (arrow keys, clicks, Escape and Space there).
+   */
+  guardRef?: { current: ((action: () => void) => void) | null }
 }
 
 /**
@@ -38,12 +51,81 @@ interface Props {
  * phone it covers the screen. The file list keeps keyboard focus on a desktop, so arrows keep
  * moving through files; focus inside a viewer (marked `data-quicklook-content`) keeps its own keys.
  */
-export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep, onClose }: Props) {
+/** "Node is offline." -> "node is offline", for the middle of a sentence. */
+function phrase(reason: string): string {
+  const trimmed = reason.replace(/\.$/, '')
+  return /^[A-Z][a-z]/.test(trimmed) ? trimmed.charAt(0).toLowerCase() + trimmed.slice(1) : trimmed
+}
+
+export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: step, onClose: close, guardRef }: Props) {
   const phone = usePhone()
+  const { nodes } = useNodes()
+  const confirm = useConfirm()
   const caps = usePreviewCapabilities()
   const root = useRef<HTMLElement>(null)
   const isFile = entry?.kind === 'file'
-  const info = usePreviewInfo(node, entry, isFile && !disabled)
+  // After a quick-edit save the folder reloads and this file's size and mtime change. That's our own
+  // write, not a change on disk, so the viewer keeps the entry it opened with (no re-fetch, no
+  // remount that would drop the cursor and anything typed since).
+  const [saved, setSaved] = useState<{ original: FileEntry; size: number; mtime_ms?: number } | null>(null)
+  const viewEntry =
+    entry && saved && saved.original.path === entry.path && saved.size === entry.size && (saved.mtime_ms ?? 0) === (entry.mtime_ms ?? 0)
+      ? saved.original
+      : entry
+  const info = usePreviewInfo(node, viewEntry, isFile && !disabled)
+
+  // Unsaved edits in the text viewer: closing or moving on asks first.
+  const dirty = useRef(false)
+  const onDirtyChange = useCallback((value: boolean) => {
+    dirty.current = value
+  }, [])
+  const entryName = entry?.name ?? 'this file'
+  const guard = useCallback(
+    async (action: () => void) => {
+      if (dirty.current) {
+        const ok = await confirm({
+          title: 'Discard unsaved changes?',
+          body: `Your edits to ${entryName} haven't been saved.`,
+          confirmLabel: 'Discard changes',
+          danger: true,
+        })
+        if (!ok) return
+      }
+      action()
+    },
+    [confirm, entryName],
+  )
+  useEffect(() => {
+    if (!guardRef) return
+    guardRef.current = (action) => void guard(action)
+    return () => {
+      guardRef.current = null
+    }
+  }, [guardRef, guard])
+  const onClose = () => void guard(close)
+  const onStep = (delta: -1 | 1) => void guard(() => step(delta))
+
+  // Saving a quick edit: the hub refuses when the file changed on disk since it was loaded.
+  const entryPath = entry?.path ?? null
+  const summary = nodes.find((n) => n.name === node)
+  const blocked = isFile && entryPath !== null ? (writeBlockReason(summary, entryPath) ?? (disabled ? 'This node is offline.' : null)) : null
+  const writable = isFile && entryPath !== null && blocked === null
+  const onSave = useCallback<NonNullable<ViewerProps['onSave']>>(
+    async (text, baseline, opts) => {
+      if (entryPath === null) throw new Error('Nothing to save.')
+      const result = await saveText(node, entryPath, text, baseline, opts)
+      if (viewEntry) setSaved({ original: viewEntry, size: result.size, mtime_ms: result.mtime_ms })
+      notifyFolderChanged(node, parentPath(entryPath))
+      return result
+    },
+    [node, entryPath, viewEntry],
+  )
+
+  // A file that is actually shown counts as recent (not every file the cursor flies past).
+  const shownPath = info.status === 'ready' ? entryPath : null
+  useEffect(() => {
+    if (shownPath !== null) recordRecent(node, shownPath, 'previewed')
+  }, [node, shownPath])
 
   // A full-screen overlay is modal: focus moves in, and goes back to where it was on close.
   useEffect(() => {
@@ -142,7 +224,16 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep, onC
       </header>
       <div className="ql-body">
         {entry ? (
-          <PreviewBody node={node} entry={entry} info={info} capabilities={caps} offline={offline} />
+          <PreviewBody
+            node={node}
+            entry={viewEntry ?? entry}
+            info={info}
+            capabilities={caps}
+            offline={offline}
+            onSave={writable ? onSave : undefined}
+            readOnlyReason={blocked ? phrase(blocked) : null}
+            onDirtyChange={onDirtyChange}
+          />
         ) : (
           <div className="ql-center muted">Select a file to preview it.</div>
         )}

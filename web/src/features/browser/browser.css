@@ -159,6 +159,40 @@
   background: var(--accent);
 }
 
+/* File-management buttons */
+.tool-btn.has-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  padding: 0 8px;
+}
+.tool-label {
+  font-size: 13px;
+  white-space: nowrap;
+}
+.tool-btn[aria-pressed='true'] {
+  color: var(--accent);
+}
+.tool-btn.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.tool-btn.is-disabled:hover {
+  background: transparent;
+  color: var(--text-dim);
+}
+@media (max-width: 1099px) {
+  .tool-btn.has-label .tool-label {
+    display: none;
+  }
+  .tool-btn.has-label {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+}
+
 .banner {
   display: flex;
   align-items: center;
@@ -409,6 +443,63 @@
 .tile-meta {
   font-size: 11.5px;
   color: var(--text-faint);
+}
+
+/* Drag and drop of Keepnet items onto folders and breadcrumb segments */
+.row.is-drop-valid,
+.tile.is-drop-valid,
+.breadcrumb a.is-drop-valid {
+  background: var(--accent-bg-strong);
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+.row.is-drop-invalid,
+.tile.is-drop-invalid,
+.breadcrumb a.is-drop-invalid {
+  outline: 2px dashed var(--danger);
+  outline-offset: -2px;
+  background: var(--danger-bg);
+  cursor: not-allowed;
+}
+
+/* Inline rename */
+.cell-name.is-renaming {
+  overflow: visible;
+}
+.rename {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+.rename-input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  font: inherit;
+}
+.tile-name.is-renaming {
+  position: relative;
+}
+.tile-name .rename-input {
+  text-align: center;
+}
+.rename-error {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 4px);
+  left: 0;
+  max-width: 320px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: normal;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 0.35);
 }
 
 /* Phone */

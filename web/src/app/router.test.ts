@@ -8,10 +8,12 @@ describe('parseRoute', () => {
     expect(parseRoute('')).toEqual({ name: 'home' })
     expect(parseRoute('/admin')).toEqual({ name: 'admin' })
     expect(parseRoute('/admin/')).toEqual({ name: 'admin' })
-    expect(parseRoute('/dev/upload-probe')).toEqual({ name: 'devUploadProbe' })
+    expect(parseRoute('/dev/upload-probe')).toEqual({ name: 'notFound', pathname: '/dev/upload-probe' })
     expect(parseRoute('/pinned')).toEqual({ name: 'pinned' })
     expect(parseRoute('/recent')).toEqual({ name: 'recent' })
     expect(parseRoute('/trash')).toEqual({ name: 'trash' })
+    expect(parseRoute('/audit')).toEqual({ name: 'audit' })
+    expect(parseRoute('/audit/')).toEqual({ name: 'audit' })
   })
 
   it('parses browse routes with and without a path', () => {
@@ -52,6 +54,8 @@ describe('parseRoute', () => {
     expect(parseRoute('/nope')).toEqual({ name: 'notFound', pathname: '/nope' })
     expect(parseRoute('/admin/x')).toEqual({ name: 'notFound', pathname: '/admin/x' })
     expect(parseRoute('/dev/other')).toEqual({ name: 'notFound', pathname: '/dev/other' })
+    expect(parseRoute('/trash/x')).toEqual({ name: 'notFound', pathname: '/trash/x' })
+    expect(parseRoute('/audit/x')).toEqual({ name: 'notFound', pathname: '/audit/x' })
   })
 })
 
@@ -67,8 +71,10 @@ describe('formatRoute', () => {
   it('formats the fixed routes', () => {
     expect(formatRoute({ name: 'home' })).toBe('/')
     expect(formatRoute({ name: 'admin' })).toBe('/admin')
-    expect(formatRoute({ name: 'devUploadProbe' })).toBe('/dev/upload-probe')
     expect(formatRoute({ name: 'trash' })).toBe('/trash')
+    expect(formatRoute({ name: 'pinned' })).toBe('/pinned')
+    expect(formatRoute({ name: 'recent' })).toBe('/recent')
+    expect(formatRoute({ name: 'audit' })).toBe('/audit')
   })
 
   it('reads naturally', () => {

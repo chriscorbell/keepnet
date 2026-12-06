@@ -1,4 +1,4 @@
-// STUB (owner: W2a).
+import { useMemo, useSyncExternalStore } from 'react'
 import type { FileEntry } from '../../proto/generated'
 
 export interface ClipboardState {
@@ -10,10 +10,21 @@ export interface ClipboardState {
 
 export type PasteDecision = { ok: true; op: 'copy' | 'move' } | { ok: false; reason: string }
 
+/** Whether `dir` is `folder` or inside it (wire paths, whole segments). */
+export function isInsideOrSame(dir: string, folder: string): boolean {
+  const base = folder.replace(/\/+$/, '')
+  return dir === folder || dir === base || dir.startsWith(`${base}/`)
+}
+
 /** Whether the clipboard can be pasted into `target`, and as what. Cross-node pastes arrive in a later version. */
 export function pasteDecision(clip: ClipboardState | null, target: { node: string; dir: string }): PasteDecision {
-  void target
-  return clip ? { ok: true, op: clip.mode === 'cut' ? 'move' : 'copy' } : { ok: false, reason: 'Nothing to paste.' }
+  if (!clip || clip.items.length === 0) return { ok: false, reason: 'Nothing to paste.' }
+  if (clip.node !== target.node) return { ok: false, reason: 'Copying between nodes arrives in a later version.' }
+  if (clip.items.some((e) => e.kind === 'dir' && isInsideOrSame(target.dir, e.path))) {
+    return { ok: false, reason: "A folder can't be pasted into itself." }
+  }
+  if (clip.mode === 'cut' && target.dir === clip.sourceDir) return { ok: false, reason: "They're already in this folder." }
+  return { ok: true, op: clip.mode === 'cut' ? 'move' : 'copy' }
 }
 
 export interface Clipboard {
@@ -23,7 +34,41 @@ export interface Clipboard {
   clear(): void
 }
 
+// One clipboard for the whole app: it survives navigating between folders.
+let current: ClipboardState | null = null
+const listeners = new Set<() => void>()
+
+function set(next: ClipboardState | null): void {
+  current = next
+  for (const l of [...listeners]) l()
+}
+
+const subscribe = (l: () => void) => {
+  listeners.add(l)
+  return () => {
+    listeners.delete(l)
+  }
+}
+
+/** The clipboard right now (for code that isn't a component). */
+export function getClipboard(): ClipboardState | null {
+  return current
+}
+
+export function copyToClipboard(node: string, sourceDir: string, items: readonly FileEntry[]): void {
+  set(items.length === 0 ? null : { mode: 'copy', node, sourceDir, items: [...items] })
+}
+
+export function cutToClipboard(node: string, sourceDir: string, items: readonly FileEntry[]): void {
+  set(items.length === 0 ? null : { mode: 'cut', node, sourceDir, items: [...items] })
+}
+
+export function clearClipboard(): void {
+  if (current) set(null)
+}
+
 /** The app-wide Keepnet clipboard (not the system clipboard). */
 export function useClipboard(): Clipboard {
-  return { clip: null, copy: () => undefined, cut: () => undefined, clear: () => undefined }
+  const clip = useSyncExternalStore(subscribe, getClipboard, getClipboard)
+  return useMemo(() => ({ clip, copy: copyToClipboard, cut: cutToClipboard, clear: clearClipboard }), [clip])
 }

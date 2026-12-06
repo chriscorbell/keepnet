@@ -1,22 +1,73 @@
-import { Clock, Pin, Settings2, Sun, Moon, Trash2, Layers, X } from 'lucide-react'
+import { Activity, Folder, Settings2, Sun, Moon, Trash2, Layers, X } from 'lucide-react'
 import { browseHref } from '../../api/urls'
 import { useTheme } from '../../app/theme'
 import { formatRelative } from '../../app/format'
+import { parentPath } from '../../app/paths'
 import type { Route } from '../../app/router'
+import type { NodeSummary, Pin } from '../../proto/generated'
 import { Link } from '../../ui/Link'
 import { useNow } from '../../ui/hooks'
 import { AccountMenu } from '../auth/AccountMenu'
+import { CategoryIcon } from '../browser/icons'
+import { useDropTarget } from '../fileops/dnd'
+import { usePins } from '../library/pins'
+import { useRecent } from '../library/recent'
 import { SearchButton } from '../search/SearchProvider'
 import { useNodes } from './nodes'
 import { VolumeBars } from './VolumeBars'
 import './sidebar.css'
 
-function Placeholder({ icon, label }: { icon: React.ReactNode; label: string }) {
+const RECENT_IN_SIDEBAR = 6
+
+/** A node in the list; also a drop target for items dragged from a folder on the same node. */
+function NodeItem({ n, active, now }: { n: NodeSummary; active: boolean; now: number }) {
+  const drop = useDropTarget({ node: n.name, dir: '/' })
   return (
-    <span className="side-link is-disabled" aria-disabled="true" title="Coming in a later version">
-      {icon}
-      <span>{label}</span>
-    </span>
+    <li className={n.online ? '' : 'is-offline'}>
+      <Link
+        href={browseHref(n.name, '/')}
+        className={`node-item${drop.state === 'idle' ? '' : ` is-drop-${drop.state}`}`}
+        data-testid="node-item"
+        data-node={n.name}
+        data-online={n.online ? 'true' : 'false'}
+        aria-current={active ? 'page' : undefined}
+        title={drop.state === 'invalid' ? (drop.reason ?? undefined) : undefined}
+        {...drop.handlers}
+      >
+        <span className={`dot ${n.online ? 'is-online' : ''}`} role="img" aria-label={n.online ? 'Online' : 'Offline'} />
+        <span className="node-name">{n.name}</span>
+        {!n.online && (
+          <span className="node-seen" title={n.revoked ? 'Credential revoked' : undefined}>
+            {n.revoked ? 'revoked' : formatRelative(n.last_seen_ms, now)}
+          </span>
+        )}
+      </Link>
+      <VolumeBars node={n.name} volumes={n.volumes} />
+    </li>
+  )
+}
+
+/** A pinned folder: a link, its node in muted text, an unpin button on hover, and a drop target. */
+function PinItem({ pin, active, onUnpin }: { pin: Pin; active: boolean; onUnpin: (id: number) => void }) {
+  const drop = useDropTarget({ node: pin.node, dir: pin.path })
+  return (
+    <li className="pin-item">
+      <Link
+        href={browseHref(pin.node, pin.path)}
+        className={`side-link${drop.state === 'idle' ? '' : ` is-drop-${drop.state}`}`}
+        data-testid="pin-item"
+        aria-current={active ? 'page' : undefined}
+        title={drop.state === 'invalid' ? (drop.reason ?? undefined) : `${pin.node}:${pin.path}`}
+        {...drop.handlers}
+      >
+        <Folder size={16} aria-hidden="true" />
+        <span className="side-link-name">{pin.name}</span>
+        <span className="side-link-node">{pin.node}</span>
+      </Link>
+      <button type="button" className="icon-btn pin-x" aria-label={`Unpin ${pin.name}`} title="Unpin" onClick={() => onUnpin(pin.id)}>
+        <X size={14} aria-hidden="true" />
+      </button>
+    </li>
   )
 }
 
@@ -25,6 +76,8 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
   const [theme, setTheme] = useTheme()
   const now = useNow()
   const activeNode = route.name === 'browse' ? route.node : null
+  const { pins, unpin } = usePins()
+  const recent = useRecent(RECENT_IN_SIDEBAR)
 
   return (
     <nav className="sidebar" aria-label="Sidebar">
@@ -51,33 +104,62 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
         )}
         <ul className="node-list">
           {nodes.map((n) => (
-            <li key={n.id} className={n.online ? '' : 'is-offline'}>
-              <Link
-                href={browseHref(n.name, '/')}
-                className="node-item"
-                data-testid="node-item"
-                data-node={n.name}
-                data-online={n.online ? 'true' : 'false'}
-                aria-current={activeNode === n.name ? 'page' : undefined}
-              >
-                <span className={`dot ${n.online ? 'is-online' : ''}`} role="img" aria-label={n.online ? 'Online' : 'Offline'} />
-                <span className="node-name">{n.name}</span>
-                {!n.online && (
-                  <span className="node-seen" title={n.revoked ? 'Credential revoked' : undefined}>
-                    {n.revoked ? 'revoked' : formatRelative(n.last_seen_ms, now)}
-                  </span>
-                )}
-              </Link>
-              <VolumeBars node={n.name} volumes={n.volumes} />
-            </li>
+            <NodeItem key={n.id} n={n} active={activeNode === n.name} now={now} />
           ))}
         </ul>
 
+        {pins.length > 0 && (
+          <>
+            <h2 className="side-heading">
+              <Link href="/pinned" className="side-heading-link">
+                Pinned
+              </Link>
+            </h2>
+            <ul className="side-items" data-testid="sidebar-pins">
+              {pins.map((p) => (
+                <PinItem
+                  key={p.id}
+                  pin={p}
+                  active={route.name === 'browse' && route.node === p.node && route.path === p.path}
+                  onUnpin={(id) => void unpin(id)}
+                />
+              ))}
+            </ul>
+          </>
+        )}
+
+        {recent.items.length > 0 && (
+          <>
+            <h2 className="side-heading side-heading-row">
+              <span>Recent</span>
+              <Link href="/recent" className="side-more" aria-current={route.name === 'recent' ? 'page' : undefined}>
+                Show all
+              </Link>
+            </h2>
+            <ul className="side-items" data-testid="sidebar-recent">
+              {recent.items.map((r) => (
+                <li key={`${r.node}\n${r.path}`}>
+                  <Link href={browseHref(r.node, parentPath(r.path))} className="side-link" title={`${r.node}:${r.path}`}>
+                    <CategoryIcon category={r.category} size={16} />
+                    <span className="side-link-name">{r.name}</span>
+                    <span className="side-link-node">{r.node}</span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+
         <h2 className="side-heading">Library</h2>
         <div className="side-links">
-          <Placeholder icon={<Pin size={16} aria-hidden="true" />} label="Pinned" />
-          <Placeholder icon={<Clock size={16} aria-hidden="true" />} label="Recent" />
-          <Placeholder icon={<Trash2 size={16} aria-hidden="true" />} label="Trash" />
+          <Link href="/trash" className="side-link" aria-current={route.name === 'trash' ? 'page' : undefined}>
+            <Trash2 size={16} aria-hidden="true" />
+            <span>Trash</span>
+          </Link>
+          <Link href="/audit" className="side-link" aria-current={route.name === 'audit' ? 'page' : undefined}>
+            <Activity size={16} aria-hidden="true" />
+            <span>Activity</span>
+          </Link>
         </div>
       </div>
 

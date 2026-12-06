@@ -84,6 +84,7 @@ function FolderContents({ node, path, summary }: { node: string; path: string; s
     <FolderView
       node={node}
       path={path}
+      summary={summary}
       entries={listing.data.entries}
       disabled={cached}
       cached={cached}

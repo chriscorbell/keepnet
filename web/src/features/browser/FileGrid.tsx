@@ -2,10 +2,11 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { memo, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { formatSize } from '../../app/format'
 import type { FileEntry } from '../../proto/generated'
+import { useDropTarget } from '../fileops/dnd'
 import { Thumb, useThumbExtensions, wantsThumb } from '../preview/Thumb'
 import { EntryName } from './EntryName'
 import { CategoryIcon } from './icons'
-import type { EntryViewProps } from './viewTypes'
+import { noop, refuseRename, type EntryViewProps, type RenameState } from './viewTypes'
 
 export const TILE_MIN_WIDTH = 132
 export const TILE_GAP = 10
@@ -17,17 +18,26 @@ export function gridColumns(width: number): number {
   return Math.max(1, Math.floor((width - GRID_PADDING * 2 + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)))
 }
 
-interface TileProps extends Pick<EntryViewProps, 'node' | 'onEntryClick' | 'onEntryOpen' | 'onEntryDragStart'> {
+interface TileProps
+  extends Pick<EntryViewProps, 'node' | 'onEntryClick' | 'onEntryOpen' | 'onEntryDragStart'>,
+    Required<Pick<EntryViewProps, 'onEntryDragEnd' | 'onRenameCommit' | 'onRenameCancel'>> {
   entry: FileEntry
   selected: boolean
   focused: boolean
   disabled: boolean
   /** Extensions the hub can thumbnail, or null while that's unknown. */
   thumbs: ReadonlySet<string> | null
+  /** Set only for the tile being renamed. */
+  rename: RenameState | null
 }
 
 const Tile = memo(function Tile(p: TileProps) {
   const { entry } = p
+  const drop = useDropTarget(entry.kind === 'dir' ? { node: p.node, dir: entry.path } : null)
+  const { onRenameCommit, onRenameCancel } = p
+  const renaming = p.rename
+    ? { error: p.rename.error, onCommit: (name: string) => onRenameCommit(entry, name), onCancel: onRenameCancel }
+    : null
   return (
     <div
       role="gridcell"
@@ -35,13 +45,16 @@ const Tile = memo(function Tile(p: TileProps) {
       data-testid="file-tile"
       data-path={entry.path}
       data-kind={entry.kind}
-      className={`tile${p.selected ? ' is-selected' : ''}${p.focused ? ' is-focused' : ''}${entry.hidden ? ' is-hidden-file' : ''}`}
-      draggable={entry.kind !== 'other' && !p.disabled}
+      className={`tile${p.selected ? ' is-selected' : ''}${p.focused ? ' is-focused' : ''}${entry.hidden ? ' is-hidden-file' : ''}${drop.state === 'valid' ? ' is-drop-valid' : ''}${drop.state === 'invalid' ? ' is-drop-invalid' : ''}`}
+      title={drop.state === 'invalid' ? (drop.reason ?? undefined) : undefined}
+      draggable={entry.kind !== 'other' && !p.disabled && !renaming}
       onClick={(e) => p.onEntryClick(e, entry)}
       onDoubleClick={(e) => {
-        if (!(e.target as HTMLElement).closest('a')) p.onEntryOpen(entry)
+        if (!(e.target as HTMLElement).closest('a, input')) p.onEntryOpen(entry)
       }}
       onDragStart={(e) => p.onEntryDragStart(e, entry)}
+      onDragEnd={p.onEntryDragEnd}
+      {...drop.handlers}
     >
       <div className="tile-thumb">
         {(() => {
@@ -51,8 +64,8 @@ const Tile = memo(function Tile(p: TileProps) {
           return wantsThumb(entry, p.thumbs) ? <Thumb node={p.node} entry={entry} fallback={icon} /> : icon
         })()}
       </div>
-      <div className="tile-name">
-        <EntryName node={p.node} entry={entry} disabled={p.disabled} icon={false} />
+      <div className={`tile-name${renaming ? ' is-renaming' : ''}`}>
+        <EntryName node={p.node} entry={entry} disabled={p.disabled} icon={false} rename={renaming} />
       </div>
       <div className="tile-meta">{entry.kind === 'dir' ? 'Folder' : formatSize(entry.size)}</div>
     </div>
@@ -74,6 +87,10 @@ export function FileGrid({
   onEntryClick,
   onEntryOpen,
   onEntryDragStart,
+  onEntryDragEnd = noop,
+  rename = null,
+  onRenameCommit = refuseRename,
+  onRenameCancel = noop,
   onColumns,
   ref,
 }: Props) {
@@ -140,6 +157,10 @@ export function FileGrid({
                     onEntryClick={onEntryClick}
                     onEntryOpen={onEntryOpen}
                     onEntryDragStart={onEntryDragStart}
+                    onEntryDragEnd={onEntryDragEnd}
+                    rename={rename?.path === entry.path ? rename : null}
+                    onRenameCommit={onRenameCommit}
+                    onRenameCancel={onRenameCancel}
                   />
                 ))}
               </div>

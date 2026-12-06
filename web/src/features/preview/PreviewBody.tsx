@@ -37,10 +37,15 @@ interface Props {
   capabilities: CapabilitiesState
   /** The node is offline: only what's already known can be shown. */
   offline: boolean
+  /** Saves edited text; set only when the file can be written. */
+  onSave?: ViewerProps['onSave']
+  /** Why `onSave` is missing, as a short phrase. */
+  readOnlyReason?: string | null
+  onDirtyChange?: ViewerProps['onDirtyChange']
 }
 
 /** Picks and renders the viewer for a file. Folders, special files and failures get the metadata panel. */
-export function PreviewBody({ node, entry, info, capabilities, offline }: Props) {
+export function PreviewBody({ node, entry, info, capabilities, offline, onSave, readOnlyReason, onDirtyChange }: Props) {
   if (entry.kind === 'dir') return <MetadataPanel node={node} entry={entry} offline={offline} />
   if (entry.kind === 'other') {
     return <MetadataPanel node={node} entry={entry} message="This isn’t a regular file, so there’s nothing to preview." offline={offline} />
@@ -71,7 +76,7 @@ export function PreviewBody({ node, entry, info, capabilities, offline }: Props)
     return <MetadataPanel node={node} entry={entry} tone="error" message="Couldn’t load this hub’s preview settings." />
   }
 
-  const props: ViewerProps = { node, entry, info: data, capabilities: caps, src: viewerSrc(node, entry, data) }
+  const props: ViewerProps = { node, entry, info: data, capabilities: caps, src: viewerSrc(node, entry, data), onSave, readOnlyReason, onDirtyChange }
   const reason = viewer === 'pdf' && data.kind === 'office' ? disabledReason(caps, 'office') : null
   if (reason) return <MetadataPanel node={node} entry={entry} message={reason} />
   const fallback = <MetadataPanel node={node} entry={entry} tone="error" message="Couldn’t load the viewer. Reload the page and try again." />

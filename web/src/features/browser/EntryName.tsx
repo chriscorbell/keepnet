@@ -4,8 +4,10 @@ import { browseHref, rawHref } from '../../api/urls'
 import type { FileEntry } from '../../proto/generated'
 import { usePhone } from '../../ui/hooks'
 import { Link } from '../../ui/Link'
+import { recordRecent } from '../library/api'
 import { CategoryIcon } from './icons'
-import { offlineTitle } from './viewTypes'
+import { RenameInput } from './RenameInput'
+import { offlineTitle, type EntryRename } from './viewTypes'
 
 /** Clicks with Ctrl, Cmd or Shift are selection gestures, not navigation or downloads. */
 const isSelectionClick = (e: MouseEvent) => e.ctrlKey || e.metaKey || e.shiftKey
@@ -17,13 +19,15 @@ interface Props {
   /** Show the category icon before the name. */
   icon?: boolean
   iconSize?: number
+  /** Set while this entry is being renamed: the name becomes an input. */
+  rename?: EntryRename | null
 }
 
 /**
  * A file's name is a real download link, a folder's name a router link. Both survive
  * "Save link as" and "Open in new tab".
  */
-export function EntryName({ node, entry, disabled, icon = true, iconSize = 18 }: Props) {
+export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, rename = null }: Props) {
   const phone = usePhone()
   const glyph = icon ? <CategoryIcon category={entry.category} size={iconSize} /> : null
   const tail = entry.is_symlink ? (
@@ -37,6 +41,15 @@ export function EntryName({ node, entry, disabled, icon = true, iconSize = 18 }:
     </span>
   ) : null
 
+  if (rename) {
+    return (
+      <>
+        {glyph}
+        <RenameInput name={entry.name} isDir={entry.kind === 'dir'} error={rename.error} onCommit={rename.onCommit} onCancel={rename.onCancel} />
+        {tail}
+      </>
+    )
+  }
   if (entry.kind === 'dir') {
     return (
       <>
@@ -96,6 +109,7 @@ export function EntryName({ node, entry, disabled, icon = true, iconSize = 18 }:
           // Selection gestures and the second click of a double-click must not start more downloads.
           // On a phone a tap opens quick look instead (its header has the download button).
           if (isSelectionClick(e) || e.detail > 1 || phone) e.preventDefault()
+          else recordRecent(node, entry.path, 'downloaded')
         }}
       >
         {entry.name}

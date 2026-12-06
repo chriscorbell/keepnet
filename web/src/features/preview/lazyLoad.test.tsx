@@ -3,6 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetCapabilities } from './capabilities'
 import { mockHub, mount, press, installLayoutBox } from './testHub'
 
+vi.mock('../fileops/useFileOps', async () => ({ useFileOps: (await import('../browser/testDoubles')).useFakeFileOps }))
+vi.mock('../fileops/dnd', async (orig) => ({
+  ...(await orig<object>()),
+  useDropTarget: (await import('../browser/testDoubles')).useIdleDropTarget,
+}))
+vi.mock('../upload/UploadButton', async () => ({ UploadButton: (await import('../browser/testDoubles')).FakeUploadButton }))
+
 // Each heavy viewer module's factory runs the first time something imports it, so these counters
 // show exactly when quick look pulls a viewer in. (This lives in its own file so the module
 // registry starts empty.)

@@ -74,6 +74,8 @@ export interface RequestOptions {
   /** JSON body. */
   json?: unknown
   form?: FormData
+  /** A raw body (for example text sent as-is) with its Content-Type. */
+  raw?: { body: BodyInit; contentType: string }
   signal?: AbortSignal
   /** Don't treat 401/428 as "session lost" (login, setup and the session probe). */
   anonymous?: boolean
@@ -87,6 +89,9 @@ export async function request<T>(url: string, opts: RequestOptions = {}): Promis
   if (method !== 'GET') headers[CSRF_HEADER] = CSRF_HEADER_VALUE
   if (opts.form) {
     body = opts.form
+  } else if (opts.raw) {
+    body = opts.raw.body
+    headers['Content-Type'] = opts.raw.contentType
   } else if (opts.json !== undefined) {
     headers['Content-Type'] = 'application/json'
     body = JSON.stringify(opts.json)

@@ -3,7 +3,9 @@ import { beforeAll, vi } from 'vitest'
 import type { FileEntry, NodeSummary, PreviewCapabilities, PreviewInfo } from '../../proto/generated'
 import { BrowserPage } from '../browser/BrowserPage'
 import { entry, folder } from '../browser/testData'
+import { FileOpsProvider } from '../fileops/FileOpsProvider'
 import { NodesProvider } from '../nodes/nodes'
+import { TransferProvider } from '../transfers/TransferProvider'
 
 /** Shared setup for the quick look tests: a mocked hub serving one folder of four entries. */
 
@@ -74,6 +76,8 @@ export function mockHub(over: (path: string) => Partial<PreviewInfo> | null = ()
       if (u.startsWith('/api/v1/nodes?') || u === '/api/v1/nodes') return json(200, { nodes: [node] })
       if (u.includes('/list?')) return json(200, { node: 'node-a', path: '/data', entries: files, cached: false })
       if (u === '/api/v1/previews/capabilities') return json(200, caps)
+      if (u === '/api/v1/recent') return new Response(null, { status: 204 })
+      if (u === '/api/v1/pins') return json(200, { pins: [] })
       if (u.includes('/preview/info?')) {
         const path = decodeURIComponent(u.split('path=')[1]!)
         hub.infoRequests.push({ path, signal: init?.signal ?? undefined })
@@ -92,7 +96,11 @@ export function mockHub(over: (path: string) => Partial<PreviewInfo> | null = ()
 export const mount = () =>
   render(
     <NodesProvider>
-      <BrowserPage node="node-a" path="/data" />
+      <TransferProvider>
+        <FileOpsProvider>
+          <BrowserPage node="node-a" path="/data" />
+        </FileOpsProvider>
+      </TransferProvider>
     </NodesProvider>,
   )
 

@@ -4,6 +4,13 @@ import { resetCapabilities } from './capabilities'
 import { mockHub, mount, press, quickName, selected, installLayoutBox } from './testHub'
 import { thumbQueue } from './thumbQueue'
 
+vi.mock('../fileops/useFileOps', async () => ({ useFileOps: (await import('../browser/testDoubles')).useFakeFileOps }))
+vi.mock('../fileops/dnd', async (orig) => ({
+  ...(await orig<object>()),
+  useDropTarget: (await import('../browser/testDoubles')).useIdleDropTarget,
+}))
+vi.mock('../upload/UploadButton', async () => ({ UploadButton: (await import('../browser/testDoubles')).FakeUploadButton }))
+
 vi.mock('./viewers/pdf/PdfViewer', () => ({ default: () => <div data-testid="pdf-viewer" data-quicklook-content /> }))
 vi.mock('./viewers/text/TextViewer', () => ({
   default: () => <input data-testid="text-viewer" data-quicklook-content aria-label="Fake editor" />,

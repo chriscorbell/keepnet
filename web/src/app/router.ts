@@ -4,10 +4,10 @@ export type Route =
   | { name: 'home' }
   | { name: 'browse'; node: string; path: string }
   | { name: 'admin' }
-  | { name: 'devUploadProbe' }
   | { name: 'pinned' }
   | { name: 'recent' }
   | { name: 'trash' }
+  | { name: 'audit' }
   | { name: 'notFound'; pathname: string }
 
 function decode(s: string): string {
@@ -30,13 +30,10 @@ export function parseRoute(pathname: string): Route {
     }
     case 'admin':
       return parts.length === 2 ? { name: 'admin' } : { name: 'notFound', pathname }
-    case 'dev':
-      return parts[2] === 'upload-probe' && parts.length === 3
-        ? { name: 'devUploadProbe' }
-        : { name: 'notFound', pathname }
     case 'pinned':
     case 'recent':
     case 'trash':
+    case 'audit':
       return parts.length === 2 ? { name: parts[1] } : { name: 'notFound', pathname }
     default:
       return { name: 'notFound', pathname }
@@ -52,14 +49,14 @@ export function formatRoute(route: Route): string {
       return browseHref(route.node, route.path)
     case 'admin':
       return '/admin'
-    case 'devUploadProbe':
-      return '/dev/upload-probe'
     case 'pinned':
       return '/pinned'
     case 'recent':
       return '/recent'
     case 'trash':
       return '/trash'
+    case 'audit':
+      return '/audit'
     case 'notFound':
       return route.pathname
   }

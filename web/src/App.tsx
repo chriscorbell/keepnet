@@ -1,12 +1,17 @@
-import { Clock, Compass, Menu as MenuIcon, Pin, Plus, SearchX, Trash2 } from 'lucide-react'
+import { Compass, Menu as MenuIcon, Plus, SearchX } from 'lucide-react'
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import { browseHref } from './api/urls'
 import { navigate, useLocationKey, useRoute } from './app/location'
-import { AuthGate, useSession } from './features/auth/session'
+import { AuthGate } from './features/auth/session'
 import { BrowserPage } from './features/browser/BrowserPage'
+import { FileOpsProvider } from './features/fileops/FileOpsProvider'
+import { writeBlockReason } from './features/fileops/permissions'
 import { NodesProvider, useNodes } from './features/nodes/nodes'
 import { Sidebar } from './features/nodes/Sidebar'
 import { SearchIconButton, SearchProvider } from './features/search/SearchProvider'
+import { TransferPanel } from './features/transfers/TransferPanel'
+import { TransferProvider } from './features/transfers/TransferProvider'
+import { UploadDropZone, type UploadTarget } from './features/upload/UploadDropZone'
 import { VolumeBars } from './features/nodes/VolumeBars'
 import { EmptyState } from './ui/EmptyState'
 import { Link } from './ui/Link'
@@ -15,16 +20,10 @@ import { useDocumentTitle } from './ui/hooks'
 import './styles/app.css'
 
 const AdminPage = lazy(() => import('./features/admin/AdminPage'))
-const UploadProbe = lazy(() => import('./dev/UploadProbe'))
-
-function Placeholder({ title, icon }: { title: string; icon: typeof Pin }) {
-  useDocumentTitle(`${title} — Keepnet`)
-  return (
-    <EmptyState icon={icon} title={title} testId="placeholder">
-      <p>Coming in a later version.</p>
-    </EmptyState>
-  )
-}
+const PinnedPage = lazy(() => import('./features/library/PinnedPage'))
+const RecentPage = lazy(() => import('./features/library/RecentPage'))
+const TrashPage = lazy(() => import('./features/trash/TrashPage'))
+const AuditPage = lazy(() => import('./features/audit/AuditPage'))
 
 function NotFound() {
   useDocumentTitle('Not found — Keepnet')
@@ -85,7 +84,6 @@ function Home() {
 
 function Routes() {
   const route = useRoute()
-  const { devMode } = useSession()
   let page: ReactNode
   switch (route.name) {
     case 'home':
@@ -97,17 +95,17 @@ function Routes() {
     case 'admin':
       page = <AdminPage />
       break
-    case 'devUploadProbe':
-      page = devMode ? <UploadProbe /> : <NotFound />
-      break
     case 'pinned':
-      page = <Placeholder title="Pinned" icon={Pin} />
+      page = <PinnedPage />
       break
     case 'recent':
-      page = <Placeholder title="Recent" icon={Clock} />
+      page = <RecentPage />
       break
     case 'trash':
-      page = <Placeholder title="Trash" icon={Trash2} />
+      page = <TrashPage />
+      break
+    case 'audit':
+      page = <AuditPage />
       break
     case 'notFound':
       page = <NotFound />
@@ -126,8 +124,18 @@ function Routes() {
   )
 }
 
+/** Where dropped desktop files would go: the folder on screen, or nowhere off the browse pages. */
+function useUploadTarget(): UploadTarget | null {
+  const route = useRoute()
+  const { nodes } = useNodes()
+  if (route.name !== 'browse') return null
+  const summary = nodes.find((n) => n.name === route.node)
+  return { node: route.node, dir: route.path, disabledReason: writeBlockReason(summary, route.path) }
+}
+
 function Shell() {
   const route = useRoute()
+  const uploadTarget = useUploadTarget()
   const locationKey = useLocationKey()
   // The drawer closes by itself when the location changes.
   const [openAt, setOpenAt] = useState<string | null>(null)
@@ -147,6 +155,8 @@ function Shell() {
       <main className="main" id="main">
         <Routes />
       </main>
+      <TransferPanel />
+      <UploadDropZone target={uploadTarget} />
     </div>
   )
 }
@@ -156,7 +166,11 @@ export default function App() {
     <AuthGate>
       <NodesProvider>
         <SearchProvider>
-          <Shell />
+          <TransferProvider>
+            <FileOpsProvider>
+              <Shell />
+            </FileOpsProvider>
+          </TransferProvider>
         </SearchProvider>
       </NodesProvider>
     </AuthGate>

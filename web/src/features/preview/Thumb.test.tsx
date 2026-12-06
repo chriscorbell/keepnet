@@ -4,8 +4,19 @@ import { entry } from '../browser/testData'
 import { resetCapabilities } from './capabilities'
 import { json, mockHub, mount, installLayoutBox } from './testHub'
 import { FileGrid } from '../browser/FileGrid'
+import { NodesProvider } from '../nodes/nodes'
+import { TransferProvider } from '../transfers/TransferProvider'
+import { FileOpsProvider } from '../fileops/FileOpsProvider'
 import { Thumb, thumbExtensionSet, wantsThumb } from './Thumb'
 import { thumbQueue } from './thumbQueue'
+
+vi.mock('../fileops/useFileOps', async () => ({ useFileOps: (await import('../browser/testDoubles')).useFakeFileOps }))
+vi.mock('../fileops/dnd', async (orig) => ({
+  ...(await orig<object>()),
+  useDropTarget: (await import('../browser/testDoubles')).useIdleDropTarget,
+}))
+vi.mock('../library/pins', async () => ({ usePins: (await import('../browser/testDoubles')).useIdlePins }))
+vi.mock('../upload/UploadButton', async () => ({ UploadButton: (await import('../browser/testDoubles')).FakeUploadButton }))
 
 installLayoutBox()
 
@@ -118,17 +129,23 @@ describe('grid thumbnails on an offline node', () => {
     )
     const png = entry('a.png', { size: 10, mtime_ms: 5 }, '/data')
     render(
-      <FileGrid
-        node="node-a"
-        entries={[png]}
-        selected={new Set()}
-        focusPath={null}
-        disabled
-        onEntryClick={() => undefined}
-        onEntryOpen={() => undefined}
-        onEntryDragStart={() => undefined}
-        onColumns={() => undefined}
-      />,
+      <NodesProvider>
+        <TransferProvider>
+          <FileOpsProvider>
+            <FileGrid
+              node="node-a"
+              entries={[png]}
+              selected={new Set()}
+              focusPath={null}
+              disabled
+              onEntryClick={() => undefined}
+              onEntryOpen={() => undefined}
+              onEntryDragStart={() => undefined}
+              onColumns={() => undefined}
+            />
+          </FileOpsProvider>
+        </TransferProvider>
+      </NodesProvider>,
     )
     await screen.findByTestId('thumb-img')
     expect(hub.other).toEqual(['/api/v1/nodes/node-a/thumb/data/a.png?v=10-5'])

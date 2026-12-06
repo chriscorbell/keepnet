@@ -1,14 +1,54 @@
-import { useMemo } from 'react'
-import { ArrowUp, Download, FileArchive, LayoutGrid, List, RefreshCw } from 'lucide-react'
+import { useMemo, type ReactNode } from 'react'
+import {
+  ArrowUp,
+  ClipboardPaste,
+  Copy,
+  Download,
+  FileArchive,
+  FolderPlus,
+  LayoutGrid,
+  List,
+  Pencil,
+  Pin,
+  PinOff,
+  RefreshCw,
+  Scissors,
+  Trash2,
+} from 'lucide-react'
+import { describeError } from '../../api/client'
 import { rawHref } from '../../api/urls'
 import type { FileEntry } from '../../proto/generated'
 import { Link } from '../../ui/Link'
 import { browseHref } from '../../api/urls'
 import { parentPath } from '../../app/paths'
+import type { ClipboardState, PasteDecision } from '../fileops/clipboard'
+import { useNotices } from '../fileops/FileOpsProvider'
+import { recordRecent } from '../library/api'
+import { usePins } from '../library/pins'
+import { UploadButton } from '../upload/UploadButton'
+import { modLabel } from './shortcuts'
 import type { SortKey, SortState } from './sort'
 import type { ViewMode } from './viewPrefs'
 import { offlineTitle } from './viewTypes'
 import { planZip, ZIP_TOO_LARGE_TITLE } from './zipPlan'
+
+/** What the toolbar's file-management buttons do, and why they are off when they are. */
+export interface FileActions {
+  /** Why nothing can be created or pasted in this folder; null when it's writable. */
+  writeReason: string | null
+  /** Why the selected entries can't be renamed, cut or trashed; null when they can. */
+  selectionReason: string | null
+  /** Why nothing can be copied (the node is offline); null when it can. */
+  copyReason: string | null
+  clip: ClipboardState | null
+  paste: PasteDecision
+  onNewFolder: () => void
+  onRename: () => void
+  onCut: () => void
+  onCopy: () => void
+  onTrash: () => void
+  onPaste: () => void
+}
 
 interface Props {
   node: string
@@ -22,9 +62,77 @@ interface Props {
   onSortDir: () => void
   onReload: () => void
   disabled: boolean
+  actions: FileActions
 }
 
-export function Toolbar({ node, path, total, selection, view, onView, sort, onSortKey, onSortDir, onReload, disabled }: Props) {
+/**
+ * A toolbar button that can be off. An off button keeps focus and its tooltip (a real `disabled`
+ * button would lose both), says why in its title and description, and ignores clicks.
+ */
+function ActionButton({
+  icon,
+  label,
+  title,
+  reason,
+  onClick,
+  testId,
+  wideLabel,
+  pressed,
+}: {
+  icon: ReactNode
+  label: string
+  title: string
+  reason: string | null
+  onClick: () => void
+  testId: string
+  /** Show the label next to the icon when there is room. */
+  wideLabel?: boolean
+  pressed?: boolean
+}) {
+  return (
+    <button
+      type="button"
+      className={`tool-btn${wideLabel ? ' has-label' : ''}${reason ? ' is-disabled' : ''}`}
+      data-testid={testId}
+      aria-label={label}
+      aria-pressed={pressed}
+      aria-disabled={reason ? true : undefined}
+      aria-description={reason ?? undefined}
+      title={reason ?? title}
+      onClick={reason ? undefined : onClick}
+    >
+      {icon}
+      {wideLabel && (
+        <span className="tool-label" aria-hidden="true">
+          {label}
+        </span>
+      )}
+    </button>
+  )
+}
+
+function PinToggle({ node, path }: { node: string; path: string }) {
+  const pins = usePins()
+  const notices = useNotices()
+  const pin = pins.findPin(node, path)
+  const toggle = () => {
+    const done = pin ? pins.unpin(pin.id) : pins.pin(node, path)
+    done.catch((e: unknown) => notices.error(describeError(e)))
+  }
+  return (
+    <ActionButton
+      testId="pin-folder"
+      icon={pin ? <PinOff size={16} aria-hidden="true" /> : <Pin size={16} aria-hidden="true" />}
+      label={pin ? 'Unpin folder' : 'Pin folder'}
+      title={pin ? 'Remove this folder from the pinned list' : 'Pin this folder to the sidebar'}
+      reason={null}
+      pressed={pin !== undefined}
+      onClick={toggle}
+    />
+  )
+}
+
+export function Toolbar({ node, path, total, selection, view, onView, sort, onSortKey, onSortDir, onReload, disabled, actions }: Props) {
   const only = selection.length === 1 ? selection[0] : undefined
   const asZip = selection.length > 1 || only?.kind === 'dir'
   // Rebuilding a multi-thousand-path URL on every render is wasteful, so keep it until the selection changes.
@@ -34,6 +142,8 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
   )
   const count =
     selection.length > 0 ? `${selection.length} of ${total} selected` : `${total.toLocaleString()} ${total === 1 ? 'item' : 'items'}`
+  const mod = modLabel()
+  const pasteReason = actions.clip ? (actions.writeReason ?? (actions.paste.ok ? null : actions.paste.reason)) : null
 
   return (
     <div className="toolbar" role="toolbar" aria-label="Folder actions">
@@ -79,6 +189,70 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
         </div>
       )}
 
+      <div className="toolbar-sep" />
+      <UploadButton node={node} dir={path} disabledReason={actions.writeReason} />
+      <ActionButton
+        testId="new-folder"
+        icon={<FolderPlus size={16} aria-hidden="true" />}
+        label="New folder"
+        title={`New folder (${mod}Shift+N)`}
+        reason={actions.writeReason}
+        onClick={actions.onNewFolder}
+        wideLabel
+      />
+      <PinToggle node={node} path={path} />
+
+      {selection.length > 0 && (
+        <>
+          <div className="toolbar-sep" />
+          {only && (
+            <ActionButton
+              testId="rename"
+              icon={<Pencil size={16} aria-hidden="true" />}
+              label="Rename"
+              title="Rename (F2)"
+              reason={actions.selectionReason}
+              onClick={actions.onRename}
+            />
+          )}
+          <ActionButton
+            testId="cut"
+            icon={<Scissors size={16} aria-hidden="true" />}
+            label="Cut"
+            title={`Cut (${mod}X)`}
+            reason={actions.selectionReason}
+            onClick={actions.onCut}
+          />
+          <ActionButton
+            testId="copy"
+            icon={<Copy size={16} aria-hidden="true" />}
+            label="Copy"
+            title={`Copy (${mod}C)`}
+            reason={actions.copyReason}
+            onClick={actions.onCopy}
+          />
+          <ActionButton
+            testId="trash"
+            icon={<Trash2 size={16} aria-hidden="true" />}
+            label="Move to trash"
+            title="Move to trash (Delete)"
+            reason={actions.selectionReason}
+            onClick={actions.onTrash}
+          />
+        </>
+      )}
+      {actions.clip && (
+        <ActionButton
+          testId="paste"
+          icon={<ClipboardPaste size={16} aria-hidden="true" />}
+          label="Paste"
+          title={`Paste ${actions.clip.items.length === 1 ? 'the item' : `${actions.clip.items.length} items`} here (${mod}V)`}
+          reason={pasteReason}
+          onClick={actions.onPaste}
+          wideLabel
+        />
+      )}
+
       <div className="toolbar-spacer" />
       <span className="item-count" aria-live="polite" data-testid="item-count">
         {count}
@@ -118,7 +292,13 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
               Download
             </span>
           ) : (
-            <a className="tool-link" data-testid="download-file" href={rawHref(node, only.path, { download: true })} download={only.name}>
+            <a
+              className="tool-link"
+              data-testid="download-file"
+              href={rawHref(node, only.path, { download: true })}
+              download={only.name}
+              onClick={() => recordRecent(node, only.path, 'downloaded')}
+            >
               <Download size={16} aria-hidden="true" />
               Download
             </a>

@@ -1,0 +1,183 @@
+/* Floating transfer panel: above the app and the previewer, below dialogs (z-index 100). */
+.transfers {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 95;
+  width: min(380px, calc(100vw - 32px));
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.transfers.is-collapsed {
+  width: auto;
+  border-radius: 999px;
+}
+.transfers-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.transfers-pill:hover {
+  background: var(--bg-hover);
+}
+.transfers-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 6px 6px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.transfers-head h2 {
+  flex: 1;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.transfers-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(50dvh, 420px);
+  overflow-y: auto;
+}
+.transfer {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 6px 10px 14px;
+}
+.transfer + .transfer {
+  border-top: 1px solid var(--border);
+}
+.transfer-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-dim);
+}
+.transfer.is-done .transfer-icon {
+  color: var(--ok);
+}
+.transfer.is-failed .transfer-icon {
+  color: var(--danger);
+}
+.transfer-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.transfer-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.transfer-detail,
+.transfer-current {
+  font-size: 12px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.transfer-current {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+}
+.transfer-error {
+  font-size: 12px;
+  color: var(--danger);
+}
+.transfer-actions {
+  display: flex;
+  flex: none;
+}
+.transfer-bar {
+  position: relative;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+.transfer-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.transfer.is-done .transfer-fill {
+  background: var(--ok);
+}
+.transfer.is-waiting .transfer-fill {
+  background: var(--warn);
+}
+.transfer-bar.is-indeterminate .transfer-fill {
+  width: 35%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .transfers {
+    animation: transfers-in 200ms var(--ease);
+  }
+  .transfer-fill {
+    transition: width 200ms linear, background var(--dur) var(--ease);
+  }
+  .transfer-bar.is-indeterminate .transfer-fill {
+    animation: transfer-slide 1.3s ease-in-out infinite;
+  }
+}
+@keyframes transfers-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+@keyframes transfer-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
+@media (max-width: 767px) {
+  .transfers {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: auto;
+    border-width: 1px 0 0;
+    border-radius: 12px 12px 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .transfers.is-collapsed {
+    left: auto;
+    right: 12px;
+    bottom: 12px;
+    border-width: 1px;
+    border-radius: 999px;
+    padding-bottom: 0;
+  }
+  .transfers-pill {
+    height: 44px;
+  }
+  .transfers-list {
+    max-height: 45dvh;
+  }
+  .transfers .icon-btn {
+    width: 40px;
+    height: 40px;
+  }
+}
