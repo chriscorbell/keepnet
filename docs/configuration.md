@@ -194,11 +194,63 @@ agents:
   `?` match within one path segment. Lines starting with `#` are comments.
   Matching ignores case on Windows and macOS agents. A list holds at most 500
   patterns of 1,024 bytes each.
-  A new hub starts with these patterns: `node_modules/`, `.git/`, `.hg/`, `.svn/`,
-  `target/`, `__pycache__/`, `.cache/`, `.pytest_cache/`, `.mypy_cache/`,
-  `.tox/`, `.gradle/`, `.next/`, `.venv/`, `.Trash-*/`, `.keepnet-trash/`,
-  `.keepnet-partial*`, `~/Library/Caches`, `$Recycle.Bin/`,
-  `System Volume Information/`, `.DS_Store` and `Thumbs.db`.
+  A new hub starts with these patterns:
+  - Build output, caches and clutter, anywhere: `node_modules/`, `.git/`, `.hg/`,
+    `.svn/`, `target/`, `__pycache__/`, `.cache/`, `.pytest_cache/`, `.mypy_cache/`,
+    `.tox/`, `.gradle/`, `.next/`, `.venv/`, `.Trash-*/`, `.keepnet-trash/`,
+    `.keepnet-partial*`, `~/Library/Caches`, `$Recycle.Bin/`,
+    `System Volume Information/`, `lost+found/`, `.DS_Store`, `Thumbs.db`, and the
+    macOS volume metadata folders `.Spotlight-V100/`, `.fseventsd/`,
+    `.DocumentRevisions-V100/`, `.TemporaryItems/` and `.Trashes/`.
+  - **Operating system and installed software**, so a node that indexes its whole
+    filesystem doesn't fill the index with files nobody searches for. Linux:
+    `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/boot`,
+    `/proc`, `/sys`, `/dev`, `/snap`, `/var/cache`, the package databases
+    (`/var/lib/dpkg`, `/var/lib/apt`, `/var/lib/rpm`, `/var/lib/pacman`), Snap and
+    Flatpak storage, `/nix/store`, Homebrew on Linux and the swap files
+    `/swapfile` and `/swap.img`. Container images and layers: the Docker storage
+    folders under `/var/lib/docker` (`overlay2`, `image`, `containers`, `buildkit`
+    and the other storage drivers), `/var/lib/containerd`, and the Podman layers
+    under `/var/lib/containers/storage` and `~/.local/share/containers/storage`.
+    macOS: `/System`, `/private/var`, `/Library/Caches`, `/Library/Developer`,
+    `/Library/Frameworks`, `/Library/Java`, `/Library/Apple`, `/opt/homebrew`,
+    Xcode's `DerivedData` and `CoreSimulator` in the home folder's `Library`, and
+    the inside of every application bundle in `/Applications` (also one folder
+    down) and `~/Applications`: the `.app` itself stays searchable, what is in it
+    doesn't. Windows, on every drive: `Windows`, `Windows.old`, `Program Files`,
+    `Program Files (x86)`, `Program Files (Arm)`, `ProgramData`, `Recovery`, the
+    setup and recovery folders (`$WinREAgent`, `$Windows.~*`, `$SysReset`,
+    `$GetCurrent`, `Config.Msi`), `pagefile.sys`, `hiberfil.sys` and `swapfile.sys`,
+    and each user's `AppData\Local` and `AppData\LocalLow`, which hold per-user
+    program installs, browser profiles and caches. `AppData\Roaming` stays indexed.
+
+  **Browsing is not affected**: these folders are still listed, opened and
+  downloaded as usual; they just don't show up in search. Folders where people keep their own files stay indexed: `/home`,
+  `/srv`, `/mnt`, `/media`, `/opt`, `/data`, `/run/media`, Docker volumes,
+  `/Users` and the like.
+
+  To index one of these folders after all, delete its line from the list.
+  A path pattern matches only that exact folder, and an index root is never
+  ignored itself, so a node whose index root is below one (say `/usr/local/data`)
+  indexes everything under that root. **Restore defaults** puts the whole
+  built-in list back.
+
+  **On upgrade** a hub that saved its own list earlier gets the new built-in
+  patterns appended to it once, at its first start on the new version; nothing
+  in your list changes or is reordered. The hub remembers which built-in
+  patterns it has offered, so one you deleted from your list stays deleted, and a
+  pattern added in a later release is appended once as well. (A hub that never
+  saved a list simply follows the built-in defaults.) The agents then rescan with
+  the new list, and the entries of the newly ignored folders leave the index as
+  that scan reaches them. The change is recorded in the audit log
+  (`index.settings_changed`, actor `system`).
+
+  The database file doesn't get smaller by itself: SQLite keeps the freed pages
+  for new entries. If `index.db` is far larger than it needs to be after the
+  rescans finish, stop the hub and delete `index.db` (agents send everything
+  again on their next connect, so you get a fresh, compact file), or run
+  `sqlite3 index.db VACUUM` with the hub stopped and enough free disk for a
+  second copy of the file.
 - **Network mounts** (per node): NFS, SMB and other network filesystems are left
   out by default, so a share mounted on several machines isn't indexed several
   times. Turn a mount on for the one node that should index it. Network mounts

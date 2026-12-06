@@ -4,11 +4,14 @@ mod common;
 
 use common::fake_agent::{FakeAgent, FakeOpts, IndexScript, ifile, ilisting};
 use common::*;
+use keepnet_hub::config::Config;
+use keepnet_hub::db::Db;
+use keepnet_hub::index::settings;
 use keepnet_proto::agent::index::{
     AgentIndexStatus, IndexPhase, IndexRequest, IndexSyncMode, NetworkMount,
 };
 use keepnet_proto::api::IndexSettingsView;
-use keepnet_proto::ignore::DEFAULT_IGNORE;
+use keepnet_proto::ignore::{DEFAULT_IGNORE, RC1_DEFAULT_IGNORE};
 use keepnet_proto::routes;
 use reqwest::Method;
 use serde_json::json;
@@ -38,6 +41,164 @@ async fn settings_start_with_the_defaults() {
     assert_eq!(view.nodes[0].node, "node-a");
     assert!(view.nodes[0].network_mounts.is_empty());
     env.hub.shutdown().await;
+}
+
+/// Seeds a hub data directory the way an rc1 hub left it: `list` saved as the
+/// ignore list, with no record of which defaults were offered.
+async fn seed_rc1_list(dir: &std::path::Path, list: Vec<String>) {
+    let db = Db::open(&Config::for_tests(dir).db_path()).unwrap();
+    db.call(move |c| settings::set_ignore_list(c, &list))
+        .await
+        .unwrap();
+    // `set_ignore_list` records the offered defaults; an rc1 hub had no record.
+    db.call(|c| {
+        c.execute(
+            "DELETE FROM index_settings WHERE key = 'ignore_defaults_offered'",
+            [],
+        )
+        .map(|_| ())
+    })
+    .await
+    .unwrap();
+}
+
+async fn system_audit_rows(hub: &Hub, cookie: &str) -> usize {
+    let list: keepnet_proto::api::AuditList = hub
+        .get(routes::ADMIN_AUDIT, cookie)
+        .await
+        .json()
+        .await
+        .unwrap();
+    list.entries
+        .iter()
+        .filter(|e| e.actor == "system" && e.action == "index.settings_changed")
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgraded_hub_adds_the_new_defaults_once_and_keeps_its_edits() {
+    // An rc1 hub whose owner deleted `.venv/` and added a pattern.
+    let mut saved: Vec<String> = RC1_DEFAULT_IGNORE
+        .iter()
+        .filter(|p| **p != ".venv/")
+        .map(|s| s.to_string())
+        .collect();
+    saved.push("/srv/skip/".into());
+    let data = tempfile::tempdir().unwrap();
+    seed_rc1_list(data.path(), saved.clone()).await;
+
+    let dir = data.path().to_path_buf();
+    let hub = Hub::start_with(move |c| c.data_dir = dir).await;
+    let cookie = hub.setup_owner().await;
+    let joined = hub.enroll(&cookie, Some("node-a")).await;
+    let view: IndexSettingsView = hub
+        .get(routes::INDEX_SETTINGS, &cookie)
+        .await
+        .json()
+        .await
+        .unwrap();
+    // The edits stay in front, in order; the new defaults follow.
+    assert_eq!(&view.ignore[..saved.len()], saved.as_slice());
+    assert!(!view.ignore.contains(&".venv/".to_string()));
+    for new in &DEFAULT_IGNORE[RC1_DEFAULT_IGNORE.len()..] {
+        assert!(view.ignore.contains(&new.to_string()), "{new}");
+    }
+    assert!(view.ignore.contains(&"/usr".to_string()));
+    assert!(view.ignore.contains(&"/*:/Windows/".to_string()));
+    // "Restore defaults" still means the whole built-in list.
+    assert_eq!(
+        view.default_ignore,
+        DEFAULT_IGNORE
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(system_audit_rows(&hub, &cookie).await, 1);
+
+    // The agent that connects gets the merged list in Start.
+    let root = tempfile::tempdir().unwrap();
+    let agent = FakeAgent::connect(
+        &hub,
+        &joined.credential,
+        root.path(),
+        FakeOpts::default().with_index(),
+    )
+    .await;
+    eventually(5, "the hub to start the indexer", || {
+        !agent.starts().is_empty()
+    })
+    .await;
+    assert_eq!(agent.starts()[0].0.ignore, view.ignore);
+    drop(agent);
+    hub.shutdown().await;
+
+    // A second start finds nothing to add and logs nothing.
+    let dir = data.path().to_path_buf();
+    let hub = Hub::start_with(move |c| c.data_dir = dir).await;
+    let resp = hub.login("owner", PASSWORD).await;
+    assert_eq!(resp.status(), 200);
+    let cookie = session_cookie(&resp).unwrap();
+    let again: IndexSettingsView = hub
+        .get(routes::INDEX_SETTINGS, &cookie)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again.ignore, view.ignore);
+    assert_eq!(system_audit_rows(&hub, &cookie).await, 1);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_untouched_rc1_list_becomes_the_current_defaults() {
+    let data = tempfile::tempdir().unwrap();
+    seed_rc1_list(
+        data.path(),
+        RC1_DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect(),
+    )
+    .await;
+    let dir = data.path().to_path_buf();
+    let hub = Hub::start_with(move |c| c.data_dir = dir).await;
+    let cookie = hub.setup_owner().await;
+    let view: IndexSettingsView = hub
+        .get(routes::INDEX_SETTINGS, &cookie)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view.ignore, view.default_ignore);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_saved_in_the_ui_is_not_extended_at_the_next_start() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path().to_path_buf();
+    let hub = Hub::start_with(move |c| c.data_dir = dir).await;
+    let cookie = hub.setup_owner().await;
+    let resp = hub
+        .req(reqwest::Method::PUT, routes::INDEX_IGNORE, Some(&cookie))
+        .json(&json!({"ignore": ["only-this/"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    hub.shutdown().await;
+
+    let dir = data.path().to_path_buf();
+    let hub = Hub::start_with(move |c| c.data_dir = dir).await;
+    let resp = hub.login("owner", PASSWORD).await;
+    assert_eq!(resp.status(), 200);
+    let cookie = session_cookie(&resp).unwrap();
+    let view: IndexSettingsView = hub
+        .get(routes::INDEX_SETTINGS, &cookie)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view.ignore, ["only-this/"]);
+    assert_eq!(system_audit_rows(&hub, &cookie).await, 0);
+    hub.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

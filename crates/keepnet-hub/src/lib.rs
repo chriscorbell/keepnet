@@ -107,6 +107,16 @@ pub async fn start(config: Config) -> Result<RunningHub> {
         .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
     let db = db::Db::open(&config.db_path())
         .with_context(|| format!("opening database {}", config.db_path().display()))?;
+    // Built-in ignore patterns that arrived with this version reach a hub
+    // that saved its list earlier.
+    match db.call(index::settings::offer_new_defaults).await {
+        Ok(added) if !added.is_empty() => tracing::info!(
+            "added {} new default pattern(s) to the index ignore list; agents rescan on connect",
+            added.len()
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("could not add the new default ignore patterns: {e}"),
+    }
     let index_path = config.index_db_path();
     let index = index::IndexStore::open(&index_path)
         .with_context(|| format!("opening index database {}", index_path.display()))?;
