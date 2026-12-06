@@ -13,6 +13,8 @@ vi.mock('../fileops/dnd', () => ({
   },
 }))
 vi.mock('../fileops/FileOpsProvider', () => ({ useNotices: () => ({ error: vi.fn(), info: vi.fn() }) }))
+let sessionInfo: { version: string; sourceUrl: string | undefined } = { version: '0.1.0', sourceUrl: undefined }
+vi.mock('../auth/session', () => ({ useSession: () => sessionInfo }))
 vi.mock('../auth/AccountMenu', () => ({ AccountMenu: () => <div /> }))
 vi.mock('../search/SearchProvider', () => ({ SearchButton: () => <button type="button">Search</button> }))
 vi.mock('./nodes', () => ({
@@ -35,6 +37,7 @@ let recent: unknown[]
 let deleted: string[]
 
 beforeEach(() => {
+  sessionInfo = { version: '0.1.0', sourceUrl: undefined }
   dropTargets.length = 0
   dropState = 'idle'
   deleted = []
@@ -118,5 +121,24 @@ describe('Sidebar library', () => {
     mountSidebar()
     const nodeLink = (await screen.findAllByTestId('node-item'))[1]!
     expect(nodeLink.getAttribute('title')).toBe('Moving between nodes comes later.')
+  })
+})
+
+describe('Sidebar source link', () => {
+  it('shows the version and a link to the source that opens in a new tab', () => {
+    sessionInfo = { version: '0.1.0', sourceUrl: 'https://git.example.org/you/keepnet' }
+    mountSidebar()
+    const line = screen.getByTestId('source-line')
+    expect(line.textContent).toContain('Keepnet v0.1.0')
+    const link = within(line).getByRole('link', { name: 'Source code' })
+    expect(link.getAttribute('href')).toBe('https://git.example.org/you/keepnet')
+    expect(link.getAttribute('target')).toBe('_blank')
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+  })
+
+  it('shows only the version when the hub has no source URL', () => {
+    mountSidebar()
+    expect(screen.getByTestId('source-line').textContent).toBe('Keepnet v0.1.0')
+    expect(screen.queryByRole('link', { name: 'Source code' })).toBeNull()
   })
 })

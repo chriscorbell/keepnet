@@ -5,8 +5,17 @@ import type { SessionInfo } from '../../proto/generated'
 import { Button } from '../../ui/Button'
 import { AuthCard } from './AuthCard'
 import { COOKIE_DROPPED } from './messages'
+import { SourceLink } from './SourceLink'
 
-export function LoginScreen({ onDone }: { onDone: () => Promise<SessionInfo | null> }) {
+export function LoginScreen({
+  onDone,
+  version,
+  sourceUrl,
+}: {
+  onDone: () => Promise<SessionInfo | null>
+  version?: string
+  sourceUrl?: string
+}) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
@@ -63,6 +72,7 @@ export function LoginScreen({ onDone }: { onDone: () => Promise<SessionInfo | nu
           Sign in
         </Button>
       </form>
+      <SourceLink className="is-auth" version={version} sourceUrl={sourceUrl} />
     </AuthCard>
   )
 }

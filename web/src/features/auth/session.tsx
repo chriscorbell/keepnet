@@ -15,6 +15,8 @@ interface SessionValue {
   user: UserInfo
   devMode: boolean
   version: string
+  /** Where the AGPL source lives, when the hub knows. Only ever an http(s) URL. */
+  sourceUrl: string | undefined
   signOut: () => Promise<void>
   signOutAll: () => Promise<void>
 }
@@ -69,6 +71,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const user = info?.user ?? null
   const devMode = info?.dev_mode ?? false
   const version = info?.version ?? ''
+  const sourceUrl = info?.source_url
 
   // Whenever the session ends (sign-out, sign-out everywhere, an expired or revoked session), drop
   // what it fetched: thumbnails are object URLs of that user's files, and the capabilities are
@@ -87,6 +90,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
             user,
             devMode,
             version,
+            sourceUrl,
             signOut: async () => {
               await api.logout().catch(() => undefined)
               await recheck()
@@ -97,7 +101,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
             },
           }
         : null,
-    [user, devMode, version, recheck],
+    [user, devMode, version, sourceUrl, recheck],
   )
 
   if (state.status === 'loading') {
@@ -125,7 +129,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
       </div>
     )
   }
-  if (state.info.setup_required) return <SetupScreen onDone={recheck} />
-  if (!value) return <LoginScreen onDone={recheck} />
+  if (state.info.setup_required) return <SetupScreen onDone={recheck} version={version} sourceUrl={sourceUrl} />
+  if (!value) return <LoginScreen onDone={recheck} version={version} sourceUrl={sourceUrl} />
   return <SessionContext value={value}>{children}</SessionContext>
 }

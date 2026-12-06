@@ -208,4 +208,43 @@ describe('AuthGate', () => {
     expect(await screen.findByText("Can't reach the hub")).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy()
   })
+
+  it.each([
+    ['sign-in', {}],
+    ['setup', { setup_required: true }],
+  ])('links to the source on the %s screen when the hub reports a URL', async (_name, over) => {
+    mockHub(() => json(200, session({ ...over, source_url: 'https://git.example.org/you/keepnet' })))
+    render(<AuthGate>app</AuthGate>)
+    const link = await screen.findByRole('link', { name: 'Source code' })
+    expect(link.getAttribute('href')).toBe('https://git.example.org/you/keepnet')
+    expect(link.getAttribute('target')).toBe('_blank')
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+    expect(screen.getByTestId('source-line').textContent).toContain('Keepnet v0.1.0')
+  })
+
+  it('shows no source link without a URL, or with one that is not http(s)', async () => {
+    mockHub(() => json(200, session()))
+    const first = render(<AuthGate>app</AuthGate>)
+    await screen.findByLabelText('Username')
+    expect(screen.queryByRole('link', { name: 'Source code' })).toBeNull()
+    first.unmount()
+
+    mockHub(() => json(200, session({ source_url: 'javascript:alert(1)' })))
+    render(<AuthGate>app</AuthGate>)
+    await screen.findByLabelText('Username')
+    expect(screen.queryByRole('link')).toBeNull()
+  })
+
+  it('exposes the source URL to the app', async () => {
+    mockHub(() => json(200, session({ user: { username: 'owner' }, source_url: 'https://git.example.org/you/keepnet' })))
+    function Show() {
+      return <span>{useSession().sourceUrl}</span>
+    }
+    render(
+      <AuthGate>
+        <Show />
+      </AuthGate>,
+    )
+    await screen.findByText('https://git.example.org/you/keepnet')
+  })
 })

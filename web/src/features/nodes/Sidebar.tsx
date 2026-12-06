@@ -8,6 +8,8 @@ import type { NodeSummary, Pin } from '../../proto/generated'
 import { Link } from '../../ui/Link'
 import { useNow } from '../../ui/hooks'
 import { AccountMenu } from '../auth/AccountMenu'
+import { useSession } from '../auth/session'
+import { SourceLink } from '../auth/SourceLink'
 import { CategoryIcon } from '../browser/icons'
 import { useDropTarget } from '../fileops/dnd'
 import { usePins } from '../library/pins'
@@ -78,6 +80,7 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
   const activeNode = route.name === 'browse' ? route.node : null
   const { pins, unpin } = usePins()
   const recent = useRecent(RECENT_IN_SIDEBAR)
+  const { version, sourceUrl } = useSession()
 
   return (
     <nav className="sidebar" aria-label="Sidebar">
@@ -180,6 +183,7 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
             {theme === 'dark' ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
           </button>
         </div>
+        <SourceLink className="is-sidebar" version={version} sourceUrl={sourceUrl} />
       </div>
     </nav>
   )

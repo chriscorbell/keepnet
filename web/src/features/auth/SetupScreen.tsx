@@ -6,6 +6,7 @@ import type { SessionInfo } from '../../proto/generated'
 import { Button } from '../../ui/Button'
 import { AuthCard } from './AuthCard'
 import { COOKIE_DROPPED } from './messages'
+import { SourceLink } from './SourceLink'
 
 /** Returns a message when the form isn't valid yet, else null. */
 export function validateSetup(username: string, password: string, confirm: string): string | null {
@@ -16,7 +17,15 @@ export function validateSetup(username: string, password: string, confirm: strin
   return null
 }
 
-export function SetupScreen({ onDone }: { onDone: () => Promise<SessionInfo | null> }) {
+export function SetupScreen({
+  onDone,
+  version,
+  sourceUrl,
+}: {
+  onDone: () => Promise<SessionInfo | null>
+  version?: string
+  sourceUrl?: string
+}) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
@@ -98,6 +107,7 @@ export function SetupScreen({ onDone }: { onDone: () => Promise<SessionInfo | nu
           Create account
         </Button>
       </form>
+      <SourceLink className="is-auth" version={version} sourceUrl={sourceUrl} />
     </AuthCard>
   )
 }

@@ -1,0 +1,35 @@
+.source-line {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-faint);
+}
+.source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-dim);
+  border-radius: var(--radius-sm);
+}
+.source-link:hover {
+  color: var(--accent);
+}
+/* The sidebar's copy sits left-aligned under the account row. */
+.source-line.is-sidebar {
+  justify-content: flex-start;
+  padding: 2px 8px 0;
+}
+/* Sign-in and setup: a footer under the card. */
+.source-line.is-auth {
+  margin-top: 14px;
+}
+@media (pointer: coarse) {
+  .source-link {
+    padding: 6px 0;
+  }
+}
