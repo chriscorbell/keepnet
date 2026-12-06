@@ -48,6 +48,19 @@ impl ReadOnlyPaths {
         self.prefixes.iter().any(|prefix| covers(prefix, &p))
     }
 
+    /// True when a read-only path lies strictly below `wire_path`: changing
+    /// or removing `wire_path` as a whole would change it (deleting `/srv`
+    /// when `/srv/data` is read-only). An unparseable path counts as one.
+    pub fn contains_read_only(&self, wire_path: &str) -> bool {
+        let Ok(p) = path::normalize(wire_path) else {
+            return true;
+        };
+        let p = fold(&p, self.case_insensitive);
+        self.prefixes
+            .iter()
+            .any(|prefix| *prefix != p && covers(&p, prefix))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.prefixes.is_empty()
     }
@@ -151,6 +164,20 @@ mod tests {
             assert!(m.is_read_only("/srv/data/x"));
             assert!(!m.is_read_only("/UNC/srv/data/x"));
         }
+    }
+
+    #[test]
+    fn a_path_that_contains_a_read_only_path() {
+        let m = ro(&["/srv/data/backup"], false);
+        assert!(m.contains_read_only("/srv"));
+        assert!(m.contains_read_only("/srv/data"));
+        assert!(m.contains_read_only("/"));
+        assert!(!m.contains_read_only("/srv/data/backup"));
+        assert!(!m.contains_read_only("/srv/data/backup/x"));
+        assert!(!m.contains_read_only("/srv/data/other"));
+        assert!(!m.contains_read_only("/srv/data/backup2"));
+        assert!(ro(&["/srv/Data/x"], true).contains_read_only("/SRV"));
+        assert!(!ro(&[], false).contains_read_only("/srv"));
     }
 
     #[test]

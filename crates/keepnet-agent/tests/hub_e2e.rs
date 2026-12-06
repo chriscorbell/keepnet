@@ -3,6 +3,7 @@
 mod support;
 
 use keepnet_agent::{AgentConfig, JoinOptions, Timings};
+use keepnet_proto::agent::write::CAP_FS_WRITE;
 use keepnet_proto::agent::{
     AgentEvent, AgentMessage, AgentRequest, CAP_FS_READ, CAP_INDEX, DIR_CHUNK_ENTRIES, HubMessage,
     RequestFrame, ResponseResult,
@@ -211,7 +212,10 @@ async fn run_without_a_config_fails_fast() {
 async fn hello_and_liveness() {
     let (_hub, _sb, agent, conn) = connected(None).await;
     assert_eq!(conn.hello.protocol_version, PROTOCOL_VERSION);
-    assert_eq!(conn.hello.capabilities, [CAP_FS_READ, CAP_INDEX]);
+    assert_eq!(
+        conn.hello.capabilities,
+        [CAP_FS_READ, CAP_INDEX, CAP_FS_WRITE]
+    );
     assert_eq!(conn.hello.os, std::env::consts::OS);
     assert_eq!(conn.hello.arch, std::env::consts::ARCH);
     assert_eq!(conn.hello.agent_version, env!("CARGO_PKG_VERSION"));

@@ -243,6 +243,10 @@ fn list_blocking(target: &Target, tx: &mpsc::Sender<Result<Vec<FileEntry>, Error
             skipped_names += 1;
             continue;
         };
+        // Keepnet's own folders and partial files aren't the user's files.
+        if keepnet_proto::names::is_internal_name(name) {
+            continue;
+        }
         let child_wire = path::join(wire, name);
         let Some(entry) = entry_from_metadata(
             name,
@@ -281,6 +285,22 @@ mod tests {
             chunks.push(c?);
         }
         Ok(chunks)
+    }
+
+    #[tokio::test]
+    async fn listings_leave_out_keepnet_internal_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::create_dir(root.join(".keepnet-trash")).unwrap();
+        std::fs::write(root.join(".keepnet-partial-0123456789abcdef"), b"p").unwrap();
+        std::fs::write(root.join(".Keepnet-Partial-x"), b"p").unwrap();
+        // Only exact internal names are hidden.
+        std::fs::write(root.join(".keepnet-trash2"), b"t").unwrap();
+        let chunks = list_all(root.to_str().unwrap()).await.unwrap();
+        let mut names: Vec<_> = chunks.iter().flatten().map(|e| e.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, [".keepnet-trash2", "a.txt"]);
     }
 
     #[tokio::test]

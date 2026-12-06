@@ -1,17 +1,23 @@
 //! Keepnet agent: serves one machine's files to a Keepnet hub.
 //!
 //! The agent dials out to the hub over one WebSocket, answers its requests
-//! (list, stat, volumes, byte ranges) and uploads file bytes over separate
-//! HTTPS requests. It listens on no ports.
+//! (list, stat, volumes, byte ranges, and with `fs.write` uploads, edits,
+//! folders, rename, copy, move, delete and trash) and moves file bytes over
+//! separate HTTPS requests: it pushes bytes the hub reads, and pulls bytes
+//! the hub writes. It listens on no ports.
 //!
 //! Modules:
 //! - [`config`]: the TOML config file.
 //! - [`enroll`]: `join`, trading a join token for a credential.
 //! - [`connection`]: the WebSocket loop with reconnect and backoff.
 //! - `dispatch`: routes requests to [`ops`]; [`inflight`] tracks them for `Cancel`.
-//! - [`ops`]: `fs` (list/stat), `read` (ranges), `volumes`. Later milestones add
-//!   `write` (M4) and `hash` (M5) here.
-//! - [`index`]: the indexer (capability `index`): walking, watching, change batches.
+//! - [`ops`]: `fs` (list/stat), `read` (ranges), `volumes`, and `write` (M4:
+//!   everything that changes files, with the read-only guard, resumable
+//!   uploads, conflict handling and the trash). `hash` (M5) comes later.
+//! - [`index`]: the indexer (capability `index`): walking, watching, change
+//!   batches. Write operations tell it what they changed so the hub's index
+//!   follows within about a second; `.keepnet-trash` and `.keepnet-partial*`
+//!   never enter it.
 //! - [`paths`]: wire path <-> native path mapping, Windows drive listing.
 //! - [`readonly`], [`endpoint`], [`tls`]: read-only paths, hub URL rules, rustls setup.
 //! - [`install`]: `install`/`uninstall` (systemd, launchd, Windows task or service).

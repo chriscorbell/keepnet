@@ -37,6 +37,7 @@ use keepnet_proto::agent::index::{
     IndexSyncMode, WalkProgress,
 };
 use keepnet_proto::agent::{AgentEvent, AgentMessage};
+use keepnet_proto::path;
 use scope::{Scope, ScopeSpec, is_within};
 use state::{BuiltWith, IndexState};
 use std::collections::BTreeSet;
@@ -415,6 +416,12 @@ enum Cmd {
         recursive: bool,
         reply: oneshot::Sender<()>,
     },
+    /// The agent changed these folders itself (a write operation): list
+    /// `flat` folders again and `deep` ones with everything below them.
+    Written {
+        flat: Vec<String>,
+        deep: Vec<String>,
+    },
     JobDone {
         generation: u64,
         hub: bool,
@@ -631,6 +638,44 @@ impl IndexSession {
             })
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())
+    }
+
+    /// A write operation changed `paths` (wire paths of created, changed,
+    /// removed, renamed or restored entries): the index reflects them within
+    /// about a second, without waiting for the watcher's debounce or a
+    /// rescan. The folder holding each path is listed again; a path that is a
+    /// folder now is walked too. Does nothing when indexing is disabled or
+    /// hasn't started, and paths outside the index scope are skipped by the
+    /// walker. Never blocks: the folders are looked at on the blocking pool.
+    pub fn note_written(&self, paths: Vec<String>) {
+        if paths.is_empty() || !self.shared().cfg.enabled {
+            return;
+        }
+        let cmd = self.indexer.cmd.clone();
+        // Looks at the disk (is the path a folder now?), so keep it off the
+        // async threads: a dead mount could block there.
+        drop(tokio::task::spawn_blocking(move || {
+            let mut flat = BTreeSet::new();
+            let mut deep = BTreeSet::new();
+            for p in paths {
+                if let Some(parent) = path::parent(&p) {
+                    flat.insert(parent.to_string());
+                }
+                let is_folder = paths::resolve_current(&p).is_ok_and(|t| match t {
+                    paths::Target::Path { native, .. } => {
+                        std::fs::symlink_metadata(native).is_ok_and(|m| m.is_dir())
+                    }
+                    paths::Target::VirtualRoot => false,
+                });
+                if is_folder {
+                    deep.insert(p);
+                }
+            }
+            let _ = cmd.send(Cmd::Written {
+                flat: flat.into_iter().collect(),
+                deep: deep.into_iter().collect(),
+            });
+        }));
     }
 
     /// The hub acknowledged every batch up to `seq`.
@@ -1257,6 +1302,26 @@ impl Actor {
                 // can't queue up more than the walker will get to.
                 tokio::spawn(ack_when_room(self.shared.clone(), reply));
             }
+            Cmd::Written { flat, deep } => {
+                if self.active() {
+                    let generation = self.shared.job_gen.load(Ordering::SeqCst);
+                    let sweep = self.shared.watch.current_sweep();
+                    if !flat.is_empty() {
+                        let kind = JobKind::Rescan {
+                            dirs: flat,
+                            recursive: false,
+                        };
+                        self.enqueue(kind, generation, sweep, false);
+                    }
+                    if !deep.is_empty() {
+                        let kind = JobKind::Rescan {
+                            dirs: deep,
+                            recursive: true,
+                        };
+                        self.enqueue(kind, generation, sweep, false);
+                    }
+                }
+            }
             Cmd::JobDone {
                 generation,
                 hub,
@@ -1658,6 +1723,81 @@ mod actor_tests {
         })
         .await;
         assert!(h.idx.status().excluded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn own_writes_reach_the_index_before_the_watcher_debounce() {
+        let h = harness(Vec::new, Duration::from_secs(3600));
+        first_walk(&h).await;
+        let docs = h.root.join("docs");
+        let wire = |p: &Path| p.to_str().unwrap().to_string();
+
+        // A new file, a new folder with a file in it, and a partial file
+        // that must never show up.
+        std::fs::write(docs.join("new.txt"), b"n").unwrap();
+        std::fs::create_dir_all(h.root.join("fresh/deep")).unwrap();
+        std::fs::write(h.root.join("fresh/deep/f.txt"), b"f").unwrap();
+        std::fs::write(docs.join(".keepnet-partial-0123456789abcdef"), b"p").unwrap();
+        let began = Instant::now();
+        h.session.note_written(vec![
+            wire(&docs.join("new.txt")),
+            wire(&h.root.join("fresh")),
+        ]);
+        let deep = wire(&h.root.join("fresh/deep"));
+        let docs_wire = wire(&docs);
+        let mut seen: Vec<IndexChange> = Vec::new();
+        let limit = Instant::now() + Duration::from_secs(5);
+        let has = |seen: &[IndexChange]| {
+            let listed = |dir: &str, name: &str| {
+                seen.iter().any(|c| {
+                    matches!(c, IndexChange::Listing { dir: d, entries, .. }
+                        if d == dir && entries.iter().any(|e| e.name == name))
+                })
+            };
+            listed(&docs_wire, "new.txt") && listed(&deep, "f.txt")
+        };
+        while !has(&seen) && Instant::now() < limit {
+            seen.extend(drain(&h));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(has(&seen), "never indexed: {seen:?}");
+        assert!(
+            began.elapsed() < Duration::from_millis(900),
+            "took {:?}, no faster than the watcher",
+            began.elapsed()
+        );
+        let partial_seen = seen.iter().any(|c| match c {
+            IndexChange::Listing { entries, .. } => entries
+                .iter()
+                .any(|e| e.name.starts_with(".keepnet-partial")),
+            _ => false,
+        });
+        assert!(!partial_seen, "a partial file was indexed: {seen:?}");
+
+        // A removed file disappears from its folder's listing.
+        std::fs::remove_file(docs.join("new.txt")).unwrap();
+        h.session.note_written(vec![wire(&docs.join("new.txt"))]);
+        wait_for(&h, "the listing without the removed file", |c| {
+            c.iter().any(|c| {
+                matches!(c, IndexChange::Listing { dir, entries, .. }
+                    if *dir == docs_wire && !entries.iter().any(|e| e.name == "new.txt"))
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn own_writes_are_ignored_when_indexing_is_off_or_out_of_scope() {
+        // Out of scope: nothing is listed for a folder outside the roots.
+        let h = harness(Vec::new, Duration::from_secs(3600));
+        first_walk(&h).await;
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("x.txt"), b"x").unwrap();
+        h.session
+            .note_written(vec![other.path().join("x.txt").to_str().unwrap().into()]);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let seen = drain(&h);
+        assert!(seen.is_empty(), "{seen:?}");
     }
 
     #[tokio::test]

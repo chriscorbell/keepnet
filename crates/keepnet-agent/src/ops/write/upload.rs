@@ -1,5 +1,649 @@
 //! Resumable uploads and whole-file writes (owner: A1).
+//!
+//! An upload is a partial file next to its target,
+//! `<folder>/.keepnet-partial-<upload id>`, that grows chunk by chunk. Each
+//! chunk is fetched from the hub (`GET` [`routes::AGENT_PULL`]) straight
+//! into the file and fsynced, so what the agent reports as the partial's
+//! length is on disk. Nothing touches the target's name until
+//! [`finish`] renames the complete partial into place without overwriting.
+//! A quick edit ([`write_file`]) pulls into a partial of its own and
+//! replaces the file with one atomic rename.
+
+use super::conflict::{self, Target};
+use super::fsutil::{self, entry_for, rename_noreplace, set_mtime, sync_dir};
+use super::guard::Checked;
+use super::{Work, WriteCtx, blocking};
+use crate::endpoint::HubEndpoints;
+use crate::ops::{fs as opfs, io_error};
+use futures_util::StreamExt;
+use keepnet_proto::agent::write::{FileBaseline, WriteResponse, valid_upload_id};
+use keepnet_proto::api::ConflictMode;
+use keepnet_proto::{ErrorBody, ErrorCode, names, path, routes};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+/// How long the hub may stay silent while sending a chunk. The HTTP client
+/// has no overall timeout (a big chunk over a slow link is fine); this only
+/// catches a stalled connection.
+pub const PULL_IDLE: Duration = Duration::from_secs(60);
 
 /// Serializes requests that touch the same upload id.
 #[derive(Default)]
-pub struct UploadLocks {}
+pub struct UploadLocks {
+    map: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+/// Held while one request works on an upload.
+pub struct UploadGuard {
+    // Dropped first (field order), so waiters can proceed.
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    map: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    id: String,
+}
+
+impl UploadLocks {
+    /// Waits for any other request on `upload_id` to finish.
+    pub async fn acquire(&self, upload_id: &str) -> UploadGuard {
+        let lock = {
+            let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+            map.entry(upload_id.to_string()).or_default().clone()
+        };
+        let held = lock.clone().lock_owned().await;
+        UploadGuard {
+            held: Some(held),
+            lock,
+            map: self.map.clone(),
+            id: upload_id.to_string(),
+        }
+    }
+
+    /// How many uploads have a lock entry (tests).
+    #[cfg(all(test, unix))]
+    fn len(&self) -> usize {
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        self.held = None;
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        // The map and this guard hold the lock: nobody else is waiting.
+        if Arc::strong_count(&self.lock) == 2 {
+            map.remove(&self.id);
+        }
+    }
+}
+
+/// How the agent fetches bytes from the hub.
+pub struct Puller<'a> {
+    pub http: &'a reqwest::Client,
+    pub endpoints: &'a HubEndpoints,
+    pub credential: &'a str,
+    /// See [`PULL_IDLE`].
+    pub idle: Duration,
+}
+
+impl<'a> Puller<'a> {
+    pub fn new(
+        http: &'a reqwest::Client,
+        endpoints: &'a HubEndpoints,
+        credential: &'a str,
+    ) -> Self {
+        Self {
+            http,
+            endpoints,
+            credential,
+            idle: PULL_IDLE,
+        }
+    }
+}
+
+/// The URL that serves the bytes registered under `transfer_id`.
+pub fn pull_url(endpoints: &HubEndpoints, transfer_id: &str) -> Result<reqwest::Url, ErrorBody> {
+    if transfer_id.is_empty() {
+        return Err(invalid("missing transfer id"));
+    }
+    let id = percent_encoding::utf8_percent_encode(transfer_id, percent_encoding::NON_ALPHANUMERIC)
+        .to_string();
+    let route = routes::fill(routes::AGENT_PULL, &[("transfer_id", &id)]);
+    reqwest::Url::parse(&format!("{}{route}", endpoints.base_string()))
+        .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("bad pull URL: {e}")))
+}
+
+fn invalid(message: impl Into<String>) -> ErrorBody {
+    ErrorBody::new(ErrorCode::InvalidRequest, message)
+}
+
+fn check_upload_id(id: &str) -> Result<(), ErrorBody> {
+    if valid_upload_id(id) {
+        Ok(())
+    } else {
+        Err(invalid("invalid upload id"))
+    }
+}
+
+/// `<folder of target>/.keepnet-partial-<upload id>`.
+fn partial_path(target: &Checked, upload_id: &str) -> PathBuf {
+    target
+        .native
+        .with_file_name(format!("{}-{upload_id}", names::PARTIAL_PREFIX))
+}
+
+/// Opens the partial for reading and writing. A symlink at that name is
+/// refused (someone with write access to the folder could point it
+/// elsewhere).
+fn open_partial(path: &Path, create: bool) -> io::Result<File> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the partial file is a symlink",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the partial file isn't a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn partial_error(err: &io::Error, wire: &str) -> ErrorBody {
+    if err.kind() == io::ErrorKind::InvalidInput {
+        invalid(format!("{wire}: {err}"))
+    } else {
+        io_error(err, wire)
+    }
+}
+
+/// `UploadOpen`. Also returns the topmost folder it had to create, if any
+/// (the indexer needs to know).
+pub async fn open(
+    ctx: &Arc<WriteCtx>,
+    upload_id: &str,
+    wire: &str,
+    size: u64,
+    mode: ConflictMode,
+    work: &Work,
+) -> Result<(WriteResponse, Option<String>), ErrorBody> {
+    check_upload_id(upload_id)?;
+    work.check()?;
+    let _lock = ctx.uploads.acquire(upload_id).await;
+    let (ctx, upload_id, wire) = (ctx.clone(), upload_id.to_string(), wire.to_string());
+    blocking(move || {
+        let target = ctx.guard.check(&wire)?;
+        match std::fs::symlink_metadata(&target.native) {
+            Ok(_) => match mode {
+                ConflictMode::Ask => {
+                    let existing = entry_for(&target.native, &target.wire)?;
+                    return Ok((WriteResponse::Conflict { existing }, None));
+                }
+                ConflictMode::Skip => {
+                    let existing = entry_for(&target.native, &target.wire)?;
+                    return Ok((WriteResponse::Skipped { existing }, None));
+                }
+                ConflictMode::Replace | ConflictMode::KeepBoth => {}
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(&e, &target.wire)),
+        }
+        let created = create_parents(&target)?;
+        let partial = partial_path(&target, &upload_id);
+        let file = open_partial(&partial, true).map_err(|e| partial_error(&e, &target.wire))?;
+        let mut len = file
+            .metadata()
+            .map_err(|e| io_error(&e, &target.wire))?
+            .len();
+        if len > size {
+            // Not the file this upload was started for: begin again.
+            file.set_len(0).map_err(|e| io_error(&e, &target.wire))?;
+            len = 0;
+        }
+        Ok((WriteResponse::UploadState { offset: len }, created))
+    })
+    .await
+}
+
+/// Creates the folders above `target` that don't exist yet. Returns the
+/// topmost one, as a wire path.
+fn create_parents(target: &Checked) -> Result<Option<String>, ErrorBody> {
+    let mut topmost = None;
+    // `target.native` ends with the same missing names as `target.wire`, so
+    // walking both up together pairs them.
+    let mut native = target.native.parent();
+    let mut wire = path::parent(&target.wire);
+    while let (Some(n), Some(w)) = (native, wire) {
+        match std::fs::symlink_metadata(n) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                topmost = Some(w.to_string());
+                native = n.parent();
+                wire = path::parent(w);
+            }
+            _ => break,
+        }
+    }
+    if let Some(parent) = target.native.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_error(&e, &target.wire))?;
+    }
+    Ok(topmost)
+}
+
+/// `UploadStatus`.
+pub async fn status(
+    ctx: &Arc<WriteCtx>,
+    upload_id: &str,
+    wire: &str,
+) -> Result<WriteResponse, ErrorBody> {
+    check_upload_id(upload_id)?;
+    let (ctx, upload_id, wire) = (ctx.clone(), upload_id.to_string(), wire.to_string());
+    blocking(move || {
+        let target = ctx.guard.check(&wire)?;
+        let partial = partial_path(&target, &upload_id);
+        let meta = std::fs::symlink_metadata(&partial).map_err(|e| io_error(&e, &target.wire))?;
+        if !meta.is_file() {
+            return Err(invalid(format!("{}: no usable partial file", target.wire)));
+        }
+        Ok(WriteResponse::UploadState { offset: meta.len() })
+    })
+    .await
+}
+
+/// `UploadChunk`: fetches `length` bytes and appends them at `offset`.
+#[allow(clippy::too_many_arguments)]
+pub async fn chunk(
+    ctx: &Arc<WriteCtx>,
+    pull: &Puller<'_>,
+    upload_id: &str,
+    wire: &str,
+    transfer_id: &str,
+    offset: u64,
+    length: u64,
+    work: &Work,
+) -> Result<WriteResponse, ErrorBody> {
+    check_upload_id(upload_id)?;
+    work.check()?;
+    let url = pull_url(pull.endpoints, transfer_id)?;
+    let _lock = ctx.uploads.acquire(upload_id).await;
+    let (ctx, id, w) = (ctx.clone(), upload_id.to_string(), wire.to_string());
+    let (file, shown) = blocking(move || {
+        let target = ctx.guard.check(&w)?;
+        let partial = partial_path(&target, &id);
+        let mut file =
+            open_partial(&partial, false).map_err(|e| partial_error(&e, &target.wire))?;
+        let len = file
+            .metadata()
+            .map_err(|e| io_error(&e, &target.wire))?
+            .len();
+        if len != offset {
+            return Err(ErrorBody::new(
+                ErrorCode::RangeNotSatisfiable,
+                format!("expected offset {len}, got {offset}"),
+            ));
+        }
+        io::Seek::seek(&mut file, io::SeekFrom::Start(offset))
+            .map_err(|e| io_error(&e, &target.wire))?;
+        Ok((file, target.wire))
+    })
+    .await?;
+    if length == 0 {
+        return Ok(WriteResponse::UploadState { offset });
+    }
+    work.set_total(length);
+    let mut file = tokio::fs::File::from_std(file);
+    let (received, failure) = pull_into(pull, &url, &mut file, length, work, &shown).await;
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if received < length {
+        return Err(ErrorBody::new(
+            ErrorCode::Io,
+            format!("the bytes ended early: received {received} of {length}"),
+        ));
+    }
+    Ok(WriteResponse::UploadState {
+        offset: offset + received,
+    })
+}
+
+/// Streams the bytes behind `url` into `file` (at its current position),
+/// at most `length` of them, then flushes and fsyncs. What arrived stays in
+/// the file whatever happens; the result says how much arrived and what, if
+/// anything, went wrong.
+async fn pull_into(
+    pull: &Puller<'_>,
+    url: &reqwest::Url,
+    file: &mut tokio::fs::File,
+    length: u64,
+    work: &Work,
+    wire: &str,
+) -> (u64, Option<ErrorBody>) {
+    let mut received = 0u64;
+    let mut failure = stream_into(pull, url, file, length, work, wire, &mut received)
+        .await
+        .err();
+    let synced = async {
+        file.flush().await?;
+        file.sync_all().await
+    }
+    .await;
+    if let Err(e) = synced
+        && failure.is_none()
+    {
+        failure = Some(io_error(&e, wire));
+    }
+    (received, failure)
+}
+
+async fn stream_into(
+    pull: &Puller<'_>,
+    url: &reqwest::Url,
+    file: &mut tokio::fs::File,
+    length: u64,
+    work: &Work,
+    wire: &str,
+    received: &mut u64,
+) -> Result<(), ErrorBody> {
+    let io = |e: reqwest::Error| {
+        ErrorBody::new(
+            ErrorCode::Io,
+            format!("couldn't fetch the bytes from the hub: {e}"),
+        )
+    };
+    let response = pull
+        .http
+        .get(url.clone())
+        .bearer_auth(pull.credential)
+        .send()
+        .await
+        .map_err(io)?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(ErrorBody::new(
+            ErrorCode::Io,
+            crate::tls::redirect_error(status, &response).to_string(),
+        ));
+    }
+    if !status.is_success() {
+        let what = match status.as_u16() {
+            410 => "the hub no longer has these bytes (HTTP 410)".to_string(),
+            403 => "the hub refused the transfer (HTTP 403)".to_string(),
+            other => format!("the hub answered the transfer with HTTP {other}"),
+        };
+        return Err(ErrorBody::new(ErrorCode::Io, what));
+    }
+    let mut body = response.bytes_stream();
+    while *received < length {
+        let next = tokio::time::timeout(pull.idle, body.next())
+            .await
+            .map_err(|_| {
+                ErrorBody::new(
+                    ErrorCode::Timeout,
+                    "the hub stopped sending bytes for too long",
+                )
+            })?;
+        let Some(bytes) = next else { break };
+        let bytes = bytes.map_err(io)?;
+        let take = usize::try_from(length - *received).map_or(bytes.len(), |n| n.min(bytes.len()));
+        file.write_all(&bytes[..take])
+            .await
+            .map_err(|e| io_error(&e, wire))?;
+        *received += take as u64;
+        work.add_bytes(take as u64);
+    }
+    Ok(())
+}
+
+/// `UploadFinish`.
+pub async fn finish(
+    ctx: &Arc<WriteCtx>,
+    upload_id: &str,
+    wire: &str,
+    size: u64,
+    mtime_ms: Option<i64>,
+    mode: ConflictMode,
+    work: &Work,
+) -> Result<WriteResponse, ErrorBody> {
+    check_upload_id(upload_id)?;
+    work.check()?;
+    let _lock = ctx.uploads.acquire(upload_id).await;
+    let (ctx, upload_id, wire, work) = (
+        ctx.clone(),
+        upload_id.to_string(),
+        wire.to_string(),
+        work.clone(),
+    );
+    blocking(move || {
+        let target = ctx.guard.check(&wire)?;
+        let partial = partial_path(&target, &upload_id);
+        let meta = std::fs::symlink_metadata(&partial).map_err(|e| io_error(&e, &target.wire))?;
+        if !meta.is_file() {
+            return Err(invalid(format!("{}: no usable partial file", target.wire)));
+        }
+        if meta.len() != size {
+            return Err(invalid(format!(
+                "the upload holds {} of {size} bytes",
+                meta.len()
+            )));
+        }
+        if let Some(ms) = mtime_ms {
+            set_mtime(&partial, ms).map_err(|e| io_error(&e, &target.wire))?;
+        }
+        open_partial(&partial, false)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| partial_error(&e, &target.wire))?;
+        // A name can be taken between choosing it and renaming into it: ask
+        // again (a few times) before giving up.
+        for _ in 0..16 {
+            match conflict::resolve(&ctx, &target, mode, false, &work)? {
+                Target::Conflict(existing) => return Ok(WriteResponse::Conflict { existing }),
+                Target::Skip(existing) => {
+                    remove_quietly(&partial);
+                    return Ok(WriteResponse::Skipped { existing });
+                }
+                Target::Free { wire, native } => match rename_noreplace(&partial, &native) {
+                    Ok(()) => {
+                        if let Some(parent) = native.parent() {
+                            let _ = sync_dir(parent);
+                        }
+                        let entry = entry_for(&native, &wire)?;
+                        return Ok(WriteResponse::Done { entry });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(io_error(&e, &wire)),
+                },
+            }
+            work.check()?;
+        }
+        Err(ErrorBody::new(
+            ErrorCode::Conflict,
+            format!("{} keeps being taken", target.wire),
+        ))
+    })
+    .await
+}
+
+fn remove_quietly(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// `UploadAbort`: the partial goes (fine if it's already gone).
+pub async fn abort(
+    ctx: &Arc<WriteCtx>,
+    upload_id: &str,
+    wire: &str,
+) -> Result<WriteResponse, ErrorBody> {
+    check_upload_id(upload_id)?;
+    let _lock = ctx.uploads.acquire(upload_id).await;
+    let (ctx, upload_id, wire) = (ctx.clone(), upload_id.to_string(), wire.to_string());
+    blocking(move || {
+        let target = ctx.guard.check(&wire)?;
+        match std::fs::remove_file(partial_path(&target, &upload_id)) {
+            Ok(()) => Ok(WriteResponse::Ack),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WriteResponse::Ack),
+            Err(e) => Err(io_error(&e, &target.wire)),
+        }
+    })
+    .await
+}
+
+/// Removes its file when dropped, unless disarmed: a cancelled or failed
+/// write never leaves its partial behind.
+struct PartialFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_quietly(&self.path);
+        }
+    }
+}
+
+/// `WriteFile`: pulls `length` bytes into a partial next to the file, then
+/// replaces the file with one atomic rename.
+pub async fn write_file(
+    ctx: &Arc<WriteCtx>,
+    pull: &Puller<'_>,
+    wire: &str,
+    transfer_id: &str,
+    length: u64,
+    expect: Option<FileBaseline>,
+    work: &Work,
+) -> Result<WriteResponse, ErrorBody> {
+    work.check()?;
+    let url = pull_url(pull.endpoints, transfer_id)?;
+    let (ctx, w) = (ctx.clone(), wire.to_string());
+    let (shown, edit) = blocking(move || {
+        let shown = ctx.guard.check(&w)?;
+        let edit = edit_target(&ctx.guard, &shown)?;
+        Ok((shown, edit))
+    })
+    .await?;
+    let parent = edit
+        .native
+        .parent()
+        .ok_or_else(|| invalid("the root can't be written"))?
+        .to_path_buf();
+    let partial_path = parent.join(fsutil::partial_name());
+    let created = {
+        let p = partial_path.clone();
+        blocking(move || {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p)
+                .map_err(|e| io_error(&e, "the new file"))
+        })
+        .await?
+    };
+    let mut partial = PartialFile {
+        path: partial_path,
+        armed: true,
+    };
+    work.set_total(length);
+    let mut file = tokio::fs::File::from_std(created);
+    file.seek(io::SeekFrom::Start(0))
+        .await
+        .map_err(|e| io_error(&e, &shown.wire))?;
+    let (received, failure) = pull_into(pull, &url, &mut file, length, work, &shown.wire).await;
+    drop(file);
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if received < length {
+        return Err(ErrorBody::new(
+            ErrorCode::Io,
+            format!("the bytes ended early: received {received} of {length}"),
+        ));
+    }
+    let partial_native = partial.path.clone();
+    let replaced = blocking(move || {
+        // Just before the swap: is it still the file the editor opened?
+        let current = std::fs::metadata(&edit.native);
+        if let Some(base) = expect {
+            let same = current.as_ref().is_ok_and(|m| {
+                m.is_file()
+                    && m.len() == base.size
+                    && base.mtime_ms.is_none_or(|ms| opfs::mtime_ms(m) == Some(ms))
+            });
+            if !same {
+                return Err(ErrorBody::new(
+                    ErrorCode::Stale,
+                    format!("{} changed on disk since it was opened", shown.wire),
+                ));
+            }
+        }
+        if let Ok(old) = &current {
+            if !old.is_file() {
+                return Err(invalid(format!("{} isn't a regular file", shown.wire)));
+            }
+            // The edited file keeps its permissions.
+            let _ = std::fs::set_permissions(&partial_native, old.permissions());
+        }
+        std::fs::rename(&partial_native, &edit.native).map_err(|e| io_error(&e, &shown.wire))?;
+        let _ = sync_dir(&parent);
+        entry_for(&shown.native, &shown.wire)
+    })
+    .await;
+    // The rename moved the partial away; on failure it must go.
+    partial.armed = replaced.is_err();
+    Ok(WriteResponse::Done { entry: replaced? })
+}
+
+/// Where a quick edit really writes. A symlink to a file is edited through
+/// (the link stays; the target is checked like any other path); a missing
+/// file is created; anything else that isn't a regular file is refused.
+fn edit_target(guard: &super::guard::WriteGuard, shown: &Checked) -> Result<Checked, ErrorBody> {
+    match std::fs::symlink_metadata(&shown.native) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(shown.clone()),
+        Err(e) => Err(io_error(&e, &shown.wire)),
+        Ok(m) if m.file_type().is_symlink() => {
+            let real = std::fs::canonicalize(&shown.native).map_err(|e| {
+                invalid(format!("{} is a link that leads nowhere ({e})", shown.wire))
+            })?;
+            let real_wire = real
+                .to_str()
+                .and_then(|s| crate::paths::native_to_wire(crate::paths::Flavor::CURRENT, s))
+                .ok_or_else(|| invalid(format!("{} can't be resolved", shown.wire)))?;
+            let checked = guard.check(&real_wire)?;
+            match std::fs::symlink_metadata(&checked.native) {
+                Ok(t) if t.is_file() => Ok(checked),
+                Ok(t) if t.is_dir() => Err(ErrorBody::new(
+                    ErrorCode::IsADirectory,
+                    format!("is a folder: {}", shown.wire),
+                )),
+                Ok(_) => Err(invalid(format!("{} isn't a regular file", shown.wire))),
+                Err(e) => Err(io_error(&e, &shown.wire)),
+            }
+        }
+        Ok(m) if m.is_dir() => Err(ErrorBody::new(
+            ErrorCode::IsADirectory,
+            format!("is a folder: {}", shown.wire),
+        )),
+        Ok(m) if m.is_file() => Ok(shown.clone()),
+        Ok(_) => Err(invalid(format!("{} isn't a regular file", shown.wire))),
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod tests;

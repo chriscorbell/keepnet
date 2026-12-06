@@ -7,6 +7,7 @@ use crate::ops::volumes::PSEUDO_FS;
 use crate::paths::Flavor;
 use keepnet_proto::agent::index::{ExcludedMount, ExclusionReason, IndexSettings, NetworkMount};
 use keepnet_proto::ignore::{DEFAULT_IGNORE, IgnoreRules};
+use keepnet_proto::path;
 use std::collections::{BTreeSet, HashMap};
 
 /// What kind of filesystem a mount point holds, as far as indexing cares.
@@ -446,8 +447,12 @@ impl Scope {
         self.excluded.get(wire).map(|m| m.reason)
     }
 
+    /// True when the ignore list covers `wire`, or its name is one Keepnet
+    /// keeps for itself (`.keepnet-trash`, `.keepnet-partial*`): those never
+    /// enter the index, whatever the ignore list says.
     pub fn is_ignored(&self, wire: &str, is_dir: bool) -> bool {
-        self.rules.is_ignored(wire, is_dir)
+        keepnet_proto::names::is_internal_name(path::file_name(wire))
+            || self.rules.is_ignored(wire, is_dir)
     }
 
     /// The mount points below a root that the walk leaves out.
@@ -533,7 +538,7 @@ impl Scope {
     pub fn chain_to(root: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut cur = String::new();
-        for seg in keepnet_proto::path::segments(root) {
+        for seg in path::segments(root) {
             cur.push('/');
             cur.push_str(seg);
             out.push(cur.clone());
@@ -933,5 +938,31 @@ garbage line
             sc.excluded_points().into_iter().collect::<Vec<_>>(),
             ["/srv/data/scratch"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_names_are_never_indexed_whatever_the_ignore_list_says() {
+        let settings = IndexSettings {
+            ignore: vec![],
+            network_mounts: vec![],
+        };
+        let sc = Scope::build(ScopeSpec {
+            flavor: Flavor::Unix,
+            configured_roots: &["/srv/data".to_string()],
+            mounts: vec![],
+            settings: &settings,
+            home: None,
+        });
+        for p in [
+            "/srv/data/.keepnet-trash",
+            "/srv/data/a/.keepnet-partial-0123456789abcdef",
+            "/srv/data/.KEEPNET-TRASH/12-ab/x.txt",
+        ] {
+            assert!(!sc.allows(p, true), "{p}");
+            assert!(!sc.allows(p, false), "{p}");
+            assert!(!sc.relevant(p), "{p}");
+        }
+        assert!(sc.allows("/srv/data/.keepnet-trash2", false));
     }
 }

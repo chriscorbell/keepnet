@@ -51,6 +51,8 @@ pub struct Ctx {
     pub credential: String,
     /// This connection's handle on the process-wide indexer.
     pub index: IndexSession,
+    /// Read-only paths, trash settings and upload locks for `fs.write`.
+    pub write: Arc<ops::write::WriteCtx>,
 }
 
 /// The writer's queue; handlers send finished frames here.
@@ -61,7 +63,12 @@ pub fn frame(msg: &AgentMessage) -> Message {
     Message::text(serde_json::to_string(msg).expect("agent messages always serialize"))
 }
 
-async fn respond(out: &Out, id: u64, more: bool, result: Result<AgentResponse, ErrorBody>) -> bool {
+pub(crate) async fn respond(
+    out: &Out,
+    id: u64,
+    more: bool,
+    result: Result<AgentResponse, ErrorBody>,
+) -> bool {
     let msg = AgentMessage::Response(ResponseFrame {
         id,
         more,

@@ -11,6 +11,7 @@ use crate::tls;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use keepnet_proto::agent::CAP_INDEX;
+use keepnet_proto::agent::write::CAP_FS_WRITE;
 use keepnet_proto::agent::{
     AgentEvent, AgentMessage, CAP_FS_READ, CLOSE_INCOMPATIBLE, CLOSE_REPLACED, CLOSE_REVOKED,
     Hello, HubMessage, IDLE_TIMEOUT_SECS, Welcome,
@@ -277,6 +278,10 @@ async fn session(
     let endpoints = config.endpoints()?;
     let tls = tls::client_config(config.ca_cert.as_deref())?;
     let http = tls::http_client(tls.clone())?;
+    let write = Arc::new(
+        ops::write::WriteCtx::from_config(config)
+            .context("invalid write settings in the config")?,
+    );
     let connector = if endpoints.is_secure() {
         Connector::Rustls(Arc::new(tls))
     } else {
@@ -305,7 +310,7 @@ async fn session(
     };
 
     // Handshake: Hello -> Welcome.
-    ws.send(dispatch::frame(&AgentMessage::Hello(hello())))
+    ws.send(dispatch::frame(&AgentMessage::Hello(hello(config))))
         .await
         .context("cannot send the hello")?;
     let welcome = tokio::select! {
@@ -334,6 +339,7 @@ async fn session(
             endpoints,
             credential: config.credential.clone(),
             index: indexer.attach(),
+            write,
         }),
         shutdown,
         t,
@@ -341,16 +347,19 @@ async fn session(
     .await
 }
 
-fn hello() -> Hello {
+fn hello(config: &AgentConfig) -> Hello {
     Hello {
         protocol_version: PROTOCOL_VERSION,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         hostname: gethostname::gethostname().to_string_lossy().into_owned(),
-        capabilities: vec![CAP_FS_READ.to_string(), CAP_INDEX.to_string()],
-        // A1: advertise `fs.write` and the configured read-only paths.
-        read_only_paths: Vec::new(),
+        capabilities: vec![
+            CAP_FS_READ.to_string(),
+            CAP_INDEX.to_string(),
+            CAP_FS_WRITE.to_string(),
+        ],
+        read_only_paths: ops::write::WriteCtx::read_only_wire_paths(config),
     }
 }
 
