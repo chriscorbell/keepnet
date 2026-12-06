@@ -24,6 +24,7 @@
     "@lezer/highlight": "^1.2.5",
     "@tanstack/react-virtual": "^3.14.32",
     "dompurify": "^3.5.1",
+    "hls.js": "^1.7.4",
     "lucide-react": "^1.87.0",
     "marked": "^18.4.0",
     "pdfjs-dist": "^6.5.438",

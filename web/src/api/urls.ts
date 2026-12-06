@@ -96,6 +96,11 @@ export function previewStreamHref(node: string, wirePath: string, startSeconds =
   return startSeconds > 0 ? `${base}?start=${Number(startSeconds.toFixed(3))}` : `${base}?start=0`
 }
 
+/** Hub URL of the HLS playlist for a video or audio file; its segments are relative to it. */
+export function previewHlsHref(node: string, wirePath: string, entry: { size: number; mtime_ms?: number }): string {
+  return `${pathRoute(ROUTES.nodePreviewHls, node, wirePath)}?v=${versionParam(entry)}`
+}
+
 /** Hub URL of a file's preview info. */
 export function previewInfoHref(node: string, wirePath: string): string {
   return `${fill(ROUTES.nodePreviewInfo, { node: encodeURIComponent(node) })}?path=${encodeURIComponent(wirePath)}`

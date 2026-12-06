@@ -1,8 +1,10 @@
 import { FileAudio, Maximize, Pause, Play, RotateCcw, Volume2, VolumeX } from 'lucide-react'
-import { useCallback, useRef, useState, type SyntheticEvent } from 'react'
-import { previewStreamHref, thumbHref } from '../../../api/urls'
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type SyntheticEvent } from 'react'
+import { previewHlsHref, previewStreamHref, thumbHref } from '../../../api/urls'
 import { Button } from '../../../ui/Button'
 import { disabledReason } from '../capabilities'
+import { loadHls } from '../hls'
+import { HLS_LOAD_POLICIES, pickEngine } from '../mediaEngine'
 import type { ViewerProps } from '../types'
 import { MetadataPanel } from './MetadataPanel'
 
@@ -17,7 +19,14 @@ export function formatClock(seconds: number): string {
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`
 }
 
-type Mode = 'direct' | 'transcode'
+type Engine = 'direct' | 'native' | 'hlsjs' | 'progressive'
+
+const MODE_NAMES: Record<Engine, string> = {
+  direct: 'direct',
+  native: 'hls-native',
+  hlsjs: 'hls-js',
+  progressive: 'progressive',
+}
 
 /**
  * Lets go of a media element's connection. Removing the element from the page doesn't stop a
@@ -37,15 +46,20 @@ export function releaseMedia(media: HTMLMediaElement): void {
 /**
  * Plays video and audio. Formats the browser can play come straight from the raw endpoint (native
  * controls, native seeking). Anything else, or a file the player rejects, plays from the hub's
- * transcode stream. That stream has no seekable timeline, so it gets its own controls: seeking
- * restarts it at the new position with `?start=`.
+ * HLS playlist: natively where the browser has HLS (Safari, iOS), through hls.js (loaded on
+ * demand) where it has MediaSource, with the browser's own controls and seeking either way. The
+ * old progressive transcode stream is the last resort: it has no seekable timeline, so it gets
+ * its own controls, and seeking restarts it at the new position with `?start=`.
  */
 export function MediaViewer({ node, entry, info, capabilities, src }: ViewerProps) {
   const media = info.media
   const isVideo = info.kind === 'video'
   const canTranscode = media?.transcode === true
   // The viewer is keyed by file, so this state resets when the cursor moves.
-  const [mode, setMode] = useState<Mode>(media && !media.direct_play && canTranscode ? 'transcode' : 'direct')
+  const [engine, setEngine] = useState<Engine>(() =>
+    media && !media.direct_play && canTranscode ? pickEngine(isVideo ? 'video' : 'audio') : 'direct',
+  )
+  // Where a converted stream starts: `?start=` for the progressive one, the resume point for HLS.
   const [start, setStart] = useState(0)
   const [attempt, setAttempt] = useState(0)
   const [autoPlay, setAutoPlay] = useState(false)
@@ -60,6 +74,10 @@ export function MediaViewer({ node, entry, info, capabilities, src }: ViewerProp
   const scrubRef = useRef<number | null>(null)
   // Whether the user pressed play on the original, so a fallback to the converted stream carries on.
   const wantsPlay = useRef(false)
+  // How many times the playlist has been reloaded after an error, and the element that failure was
+  // already handled for (an hls.js error and the element's own `error` can both fire).
+  const hlsReloads = useRef(0)
+  const handled = useRef<string | null>(null)
   // A stable ref callback: its cleanup runs when the element unmounts or its key changes (a seek,
   // another file, closing quick look), and only then.
   const attach = useCallback((node: HTMLMediaElement | null) => {
@@ -70,19 +88,115 @@ export function MediaViewer({ node, entry, info, capabilities, src }: ViewerProp
     }
   }, [])
 
-  const streamSrc = previewStreamHref(node, entry.path, start)
-  const activeSrc = mode === 'direct' ? src : streamSrc
+  const hls = engine === 'native' || engine === 'hlsjs'
+  const hlsSrc = hls ? previewHlsHref(node, entry.path, entry) : ''
+  const activeSrc = engine === 'direct' ? src : engine === 'progressive' ? previewStreamHref(node, entry.path, start) : hlsSrc
   const poster = isVideo && info.thumbnail ? thumbHref(node, entry) : undefined
+  // A new element for every source, so a restart never inherits the old one's state. The file's
+  // version is part of it: a file that changed on disk is a different stream, not a seek.
+  const elementKey = `${engine}-${start}-${attempt}-${entry.size}-${entry.mtime_ms ?? 0}`
+
+  // Something went wrong with an HLS stream: reload the playlist once where it stopped; if that
+  // fails too (or hls.js can't run here), use the progressive stream from the same spot.
+  const hlsFailed = (cannotRun: boolean) => {
+    if (handled.current === elementKey) return
+    handled.current = elementKey
+    const at = el.current && el.current.currentTime > 0 ? el.current.currentTime : start
+    setAutoPlay(wantsPlay.current)
+    setStart(at)
+    if (!cannotRun && hlsReloads.current < 1) {
+      hlsReloads.current += 1
+      setAttempt((n) => n + 1)
+      return
+    }
+    setEngine('progressive')
+    setCurrent(0)
+  }
+  // The same, for the hls.js callbacks that outlive a render.
+  const hlsFailedFromEffect = useEffectEvent((cannotRun: boolean) => hlsFailed(cannotRun))
+
+  // hls.js: the chunk is loaded when the file opens, attached to the element, and destroyed with
+  // it. Opening a file fetches the playlist (the hub probes the file for it) but no segment:
+  // startLoad waits for play or a seek, so browsing past a video never starts a conversion.
+  useEffect(() => {
+    if (engine !== 'hlsjs') return
+    const video = el.current
+    if (!video) return
+    let cancelled = false
+    let instance: InstanceType<Awaited<ReturnType<typeof loadHls>>> | null = null
+    let detach = () => undefined
+    loadHls()
+      .then((Hls) => {
+        if (cancelled) return
+        if (!Hls.isSupported()) {
+          hlsFailedFromEffect(true)
+          return
+        }
+        // No worker: the app's CSP doesn't allow blob workers, and these streams need no remuxing.
+        const hlsJs = new Hls({
+          ...HLS_LOAD_POLICIES,
+          autoStartLoad: false,
+          enableWorker: false,
+          startPosition: start > 0 ? start : -1,
+        })
+        instance = hlsJs
+        let wanted = false
+        let parsed = false
+        let started = false
+        const begin = () => {
+          if (started || !wanted || !parsed) return
+          started = true
+          hlsJs.startLoad(video.currentTime > 0 ? video.currentTime : start > 0 ? start : -1)
+        }
+        const want = () => {
+          wanted = true
+          begin()
+        }
+        hlsJs.on(Hls.Events.MANIFEST_PARSED, () => {
+          parsed = true
+          begin()
+        })
+        hlsJs.on(Hls.Events.ERROR, (_event, data) => {
+          // Letting go of the element (a reload, another file) detaches its MediaSource, which hls.js
+          // reports as an error before it is destroyed: only the element on screen counts.
+          if (data.fatal && el.current === video) hlsFailedFromEffect(false)
+        })
+        video.addEventListener('play', want)
+        video.addEventListener('seeking', want)
+        detach = () => {
+          video.removeEventListener('play', want)
+          video.removeEventListener('seeking', want)
+        }
+        hlsJs.attachMedia(video)
+        hlsJs.loadSource(hlsSrc)
+        // The user may have pressed play before this chunk arrived, when nothing was listening.
+        if (autoPlay || wantsPlay.current || !video.paused) want()
+      })
+      .catch(() => {
+        if (!cancelled) hlsFailedFromEffect(true)
+      })
+    return () => {
+      cancelled = true
+      detach()
+      instance?.destroy()
+    }
+    // The element is new for every elementKey, so this runs once per element.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [elementKey, hlsSrc])
 
   const onError = () => {
-    if (mode === 'direct' && canTranscode) {
-      setMode('transcode')
+    if (engine === 'direct' && canTranscode) {
+      setEngine(pickEngine(isVideo ? 'video' : 'audio'))
       setStart(0)
       setAutoPlay(wantsPlay.current)
       return
     }
+    if (hls) {
+      hlsFailed(false)
+      return
+    }
     setFailed(
-      mode === 'transcode'
+      engine === 'progressive'
         ? 'The hub couldn’t start the converted stream. It may be busy with other conversions.'
         : (disabledReason(capabilities, 'video_transcode') ??
             'This browser can’t play this file, and the hub can’t convert it.'),
@@ -107,7 +221,7 @@ export function MediaViewer({ node, entry, info, capabilities, src }: ViewerProp
     return (
       <div className="mv-failed">
         <MetadataPanel node={node} entry={entry} tone="error" message={failed} />
-        {mode === 'transcode' && (
+        {engine === 'progressive' && (
           <Button
             onClick={() => {
               setFailed(null)
@@ -122,12 +236,12 @@ export function MediaViewer({ node, entry, info, capabilities, src }: ViewerProp
     )
   }
 
-  // A new element for every source, so a restart never inherits the old one's state.
-  const elementKey = `${mode}-${start}-${attempt}`
   const shared = {
-    src: activeSrc,
-    // A transcode costs the hub an ffmpeg, so it starts on play, not when the player mounts.
-    preload: mode === 'transcode' ? ('none' as const) : ('metadata' as const),
+    src: engine === 'hlsjs' ? undefined : activeSrc,
+    // A converted stream costs the hub an ffmpeg, so it starts on play, not when the player mounts.
+    // Native HLS with `metadata` would fetch the init and first segment on open in Safari; the
+    // poster still shows. (hls.js has no source until it attaches, and loads nothing until play.)
+    preload: engine === 'progressive' || engine === 'native' ? ('none' as const) : ('metadata' as const),
     autoPlay,
     onError,
     onPlay: () => {
@@ -138,6 +252,10 @@ export function MediaViewer({ node, entry, info, capabilities, src }: ViewerProp
       wantsPlay.current = false
       setPlaying(false)
     },
+    // Native HLS starts at the beginning; carry on from where a reload stopped.
+    onLoadedMetadata: (e: SyntheticEvent<HTMLMediaElement>) => {
+      if (engine === 'native' && start > 0 && e.currentTarget.currentTime < 0.5) e.currentTarget.currentTime = start
+    },
     ref: attach,
   }
   const transcodeHandlers = {
@@ -145,7 +263,7 @@ export function MediaViewer({ node, entry, info, capabilities, src }: ViewerProp
     onEnded: () => setPlaying(false),
     muted,
   }
-  const controls = mode === 'direct'
+  const controls = engine !== 'progressive'
   const absolute = start + current
   const shown = scrub ?? absolute
 
@@ -166,7 +284,7 @@ export function MediaViewer({ node, entry, info, capabilities, src }: ViewerProp
   )
 
   return (
-    <div className={`mv${isVideo ? ' is-video' : ' is-audio'}`} data-quicklook-content data-testid="media-viewer" data-mode={mode}>
+    <div className={`mv${isVideo ? ' is-video' : ' is-audio'}`} data-quicklook-content data-testid="media-viewer" data-mode={MODE_NAMES[engine]}>
       {!isVideo && (
         <div className="mv-cover">
           <FileAudio size={64} strokeWidth={1.1} aria-hidden="true" />
@@ -174,7 +292,7 @@ export function MediaViewer({ node, entry, info, capabilities, src }: ViewerProp
         </div>
       )}
       {player}
-      {mode === 'transcode' && (
+      {engine === 'progressive' && (
         <div className="mv-bar" role="group" aria-label="Playback controls">
           <button
             type="button"
@@ -227,9 +345,10 @@ export function MediaViewer({ node, entry, info, capabilities, src }: ViewerProp
           )}
         </div>
       )}
-      {mode === 'transcode' && (
+      {engine !== 'direct' && (
         <p className="mv-note" data-testid="mv-note">
-          Playing a converted stream because this browser can’t play the original. Seeking restarts it.
+          Playing a converted stream because this browser can’t play the original.
+          {engine === 'progressive' && ' Seeking restarts it.'}
         </p>
       )}
     </div>

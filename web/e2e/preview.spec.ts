@@ -246,49 +246,199 @@ test("a WebM video direct-plays in quick look and seeks", async ({ page }) => {
   await expect(page.getByTestId("quicklook")).toHaveCount(0);
 });
 
-test("an H.264 MP4 plays directly, or switches to the transcode stream where the browser can't decode it", async ({ page }) => {
+test("an H.264 MP4 plays directly, or switches to the converted stream where the browser can't decode it", async ({ page }) => {
   const mp4 = path.join(path.dirname(VIDEO), "test-video.mp4");
   await openFolder(page, path.dirname(mp4));
-  const streamRequests: string[] = [];
-  page.on("request", (r) => {
-    if (r.url().includes("/preview/stream/")) streamRequests.push(r.url());
-  });
   await selectRow(page, mp4);
   await page.keyboard.press("Space");
   const viewer = page.getByTestId("media-viewer");
   await expect(viewer).toBeVisible({ timeout: 20_000 });
-  // A browser without an H.264 decoder errors and the UI switches to the stream; one with a decoder
-  // just plays. Both are correct.
+  // A browser without an H.264 decoder errors and the UI switches to a converted stream; one with a
+  // decoder just plays. Both are correct.
   const video = page.getByTestId("preview-video");
   await expect
     .poll(async () => {
-      if ((await viewer.getAttribute("data-mode")) === "transcode") return "transcode";
+      if ((await viewer.getAttribute("data-mode")) !== "direct") return "converted";
       return (await video.evaluate((el: HTMLVideoElement) => el.readyState >= 2)) ? "direct" : "pending";
     }, { timeout: 20_000 })
     .not.toBe("pending");
   const mode = await viewer.getAttribute("data-mode");
   test.info().annotations.push({ type: "mode", description: String(mode) });
   console.log(`mp4 playback mode: ${mode}`);
-  if (mode === "transcode") {
+  if (mode === "progressive") {
     await expect(video).toHaveAttribute("src", /\/preview\/stream\/.*test-video\.mp4\?start=0/);
-    expect(streamRequests.length).toBeGreaterThan(0);
     await expect(page.getByTestId("mv-seek")).toBeVisible();
+  } else if (mode === "hls-native") {
+    await expect(video).toHaveAttribute("src", /\/preview\/hls\/.*test-video\.mp4\?v=/);
   }
 });
 
-test("a Matroska video plays from the transcode stream and seeking restarts it", async ({ page }) => {
+/** Forces how quick look plays converted media, the way a user could with `keepnet:media-engine`. */
+async function forceEngine(page: Page, engine: "native" | "hlsjs" | "progressive") {
+  await page.addInitScript((value) => window.localStorage.setItem("keepnet:media-engine", value), engine);
+}
+
+/** The probe says the MKV needs converting; returns its duration in seconds. */
+async function mkvDuration(page: Page): Promise<number> {
   test.skip(!existsSync(MKV), "no ffmpeg here to make the Matroska fixture");
   const info = await page.request.get(`/api/v1/nodes/node-a/preview/info?path=${encodeURIComponent(MKV)}`);
   const body = (await info.json()) as { media?: { direct_play: boolean; transcode: boolean; duration_ms?: number } };
   test.skip(!body.media?.transcode, "this hub can't transcode (no ffmpeg)");
   expect(body.media?.direct_play).toBe(false);
+  return (body.media?.duration_ms ?? 0) / 1000;
+}
 
+/** Notes which HLS segments the page asks the hub for (`part=<n>`; the init segment is -1). */
+function watchHls(page: Page) {
+  const parts: number[] = [];
+  const playlists: string[] = [];
+  page.on("request", (r) => {
+    const url = new URL(r.url());
+    if (!url.pathname.includes("/preview/hls/")) return;
+    const part = url.searchParams.get("part");
+    if (part === null) playlists.push(r.url());
+    else parts.push(part === "init" ? -1 : Number(part));
+  });
+  return { parts, playlists };
+}
+
+async function openMkv(page: Page) {
   await openFolder(page, DIR);
   await selectRow(page, MKV);
   await page.keyboard.press("Space");
   const viewer = page.getByTestId("media-viewer");
-  await expect(viewer).toHaveAttribute("data-mode", "transcode", { timeout: 20_000 });
-  const video = page.getByTestId("preview-video");
+  await expect(viewer).toBeVisible({ timeout: 20_000 });
+  return { viewer, video: page.getByTestId("preview-video") };
+}
+
+const currentTime = (video: ReturnType<Page["getByTestId"]>) => video.evaluate((el: HTMLVideoElement) => el.currentTime);
+
+test("a Matroska video plays through hls.js with native seeking", async ({ page }) => {
+  const seconds = await mkvDuration(page);
+  await forceEngine(page, "hlsjs");
+  const hls = watchHls(page);
+  const { viewer, video } = await openMkv(page);
+  await expect(viewer).toHaveAttribute("data-mode", "hls-js");
+  await expect(page.getByTestId("mv-note")).toContainText("converted stream");
+  // The browser's own controls, no custom bar; the converted file is never fetched before play.
+  await expect(video).toHaveJSProperty("controls", true);
+  await expect(page.getByTestId("mv-seek")).toHaveCount(0);
+  // Opening loads the playlist, then waits: poll until it was requested, so this isn't vacuous.
+  await expect.poll(() => hls.playlists.length, { timeout: 20_000 }).toBeGreaterThan(0);
+  await page.waitForTimeout(500);
+  expect(hls.parts).toEqual([]);
+
+  await video.evaluate(async (el: HTMLVideoElement) => {
+    el.muted = true;
+    await el.play();
+  });
+  await expect.poll(() => currentTime(video), { timeout: 40_000 }).toBeGreaterThan(0.5);
+  expect(hls.playlists.length).toBeGreaterThan(0);
+  expect(hls.parts).toContain(0);
+  await expect
+    .poll(() => video.evaluate((el: HTMLVideoElement) => el.duration), { timeout: 15_000 })
+    .toBeGreaterThan(seconds - 1);
+  expect(await video.evaluate((el: HTMLVideoElement) => el.duration)).toBeLessThan(seconds + 1);
+
+  // Seeking is the browser's: no new element, no ?start=.
+  await video.evaluate((el: HTMLVideoElement) => {
+    el.currentTime = 21;
+  });
+  await expect.poll(() => currentTime(video), { timeout: 40_000 }).toBeGreaterThan(21.5);
+  await expect(viewer).toHaveAttribute("data-mode", "hls-js");
+  expect(await video.getAttribute("src")).toMatch(/^blob:/);
+  expect(hls.parts).toContain(3);
+});
+
+test("seeking before play fetches only the segments around the target", async ({ page }) => {
+  await mkvDuration(page);
+  await forceEngine(page, "hlsjs");
+  const hls = watchHls(page);
+  const { viewer, video } = await openMkv(page);
+  await expect(viewer).toHaveAttribute("data-mode", "hls-js");
+  // Wait for the playlist, then jump to 21 s (segment 3 covers 19.2 to 25.6 s) before anything plays.
+  await expect.poll(() => hls.playlists.length).toBeGreaterThan(0);
+  await video.evaluate((el: HTMLVideoElement) => {
+    el.muted = true;
+    el.currentTime = 21;
+  });
+  await video.evaluate((el: HTMLVideoElement) => el.play());
+  await expect.poll(() => currentTime(video), { timeout: 40_000 }).toBeGreaterThan(21.5);
+  expect(hls.parts).toContain(3);
+  // Nothing before the target was converted or downloaded.
+  expect(hls.parts.filter((n) => n >= 0 && n < 3)).toEqual([]);
+});
+
+test("a Matroska video plays through the browser's own HLS where it has it", async ({ page }) => {
+  await mkvDuration(page);
+  await page.goto("/");
+  const nativeHls = await page.evaluate(() => document.createElement("video").canPlayType("application/vnd.apple.mpegurl"));
+  test.skip(nativeHls === "", "this browser has no native HLS (Safari and iOS do)");
+  await forceEngine(page, "native");
+  const hls = watchHls(page);
+  const { viewer, video } = await openMkv(page);
+  await expect(viewer).toHaveAttribute("data-mode", "hls-native");
+  expect(await video.getAttribute("src")).toMatch(/\/preview\/hls\/.*e-remux\.mkv\?v=\d+-\d+$/);
+  await video.evaluate(async (el: HTMLVideoElement) => {
+    el.muted = true;
+    await el.play();
+  });
+  await expect.poll(() => currentTime(video), { timeout: 40_000 }).toBeGreaterThan(0.5);
+  await video.evaluate((el: HTMLVideoElement) => {
+    el.currentTime = 21;
+  });
+  await expect.poll(() => currentTime(video), { timeout: 40_000 }).toBeGreaterThan(21.5);
+  expect(hls.parts).toContain(3);
+});
+
+test("the HLS playlist and segments need the session cookie", async ({ page, playwright, baseURL }) => {
+  await mkvDuration(page);
+  const playlist = `/api/v1/nodes/node-a/preview/hls/${encodeWirePath(MKV)}`;
+  const text = await (await page.request.get(playlist)).text();
+  expect(text.startsWith("#EXTM3U")).toBe(true);
+  const anonymous = await playwright.request.newContext({ baseURL });
+  try {
+    expect((await anonymous.get(playlist)).status()).toBe(401);
+    const init = text.match(/#EXT-X-MAP:URI="([^"]+)"/)?.[1];
+    expect(init).toBeTruthy();
+    const partUrl = new URL(init ?? "", `${baseURL}${playlist}`);
+    expect((await anonymous.get(partUrl.href)).status()).toBe(401);
+    expect((await page.request.get(partUrl.href)).status()).toBe(200);
+  } finally {
+    await anonymous.dispose();
+  }
+});
+
+test("a failed playlist is reloaded once; a second failure falls back to the progressive stream", async ({ page }) => {
+  await mkvDuration(page);
+  await forceEngine(page, "hlsjs");
+  let failures = 0;
+  // The first playlist request fails (a fatal hls.js error); the reload gets through.
+  await page.route(/\/preview\/hls\/[^?]*\?v=[\d-]+$/, (route) => (failures++ < 1 ? route.abort("failed") : route.continue()));
+  const { viewer, video } = await openMkv(page);
+  await video.evaluate(async (el: HTMLVideoElement) => {
+    el.muted = true;
+    await el.play().catch(() => undefined);
+  });
+  await expect.poll(() => currentTime(video), { timeout: 40_000 }).toBeGreaterThan(0.5);
+  await expect(viewer).toHaveAttribute("data-mode", "hls-js");
+
+  // Now nothing about HLS works: the viewer lands on the old stream, whose own controls take over.
+  await page.unroute(/\/preview\/hls\/[^?]*\?v=[\d-]+$/);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("quicklook")).toHaveCount(0);
+  await page.route(/\/preview\/hls\//, (route) => route.abort("failed"));
+  await selectRow(page, MKV);
+  await page.keyboard.press("Space");
+  await expect(page.getByTestId("media-viewer")).toHaveAttribute("data-mode", "progressive", { timeout: 40_000 });
+  await expect(page.getByTestId("mv-seek")).toBeVisible();
+});
+
+test("a Matroska video plays from the progressive transcode stream and seeking restarts it", async ({ page }) => {
+  await mkvDuration(page);
+  await forceEngine(page, "progressive");
+  const { viewer, video } = await openMkv(page);
+  await expect(viewer).toHaveAttribute("data-mode", "progressive", { timeout: 20_000 });
   await expect(video).toHaveAttribute("src", /\/preview\/stream\/.*e-remux\.mkv\?start=0/);
 
   await page.getByTestId("mv-play").click();
