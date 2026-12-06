@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PREFS, resetPrefsForTest } from '../../app/prefs'
+import { registerUnsavedEdit, setDiscardAsker } from '../../app/unsaved'
 import { resetPins } from '../library/pins'
 import { resetRecent } from '../library/recent'
 import { resetRecentEntries } from './recentEntries'
@@ -247,8 +248,33 @@ describe('Recent files', () => {
     await screen.findByTestId('ql-entry')
     expect(screen.getByRole('button', { name: 'menu: Download' }).getAttribute('aria-disabled')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'menu: Show in folder' }))
-    expect(screen.queryByTestId('quicklook')).toBeNull()
+    // The page unmounts (the viewer with it) when the route changes; nothing closes it before that.
     expect(window.location.pathname).toMatch(/^\/n\/node-a\//)
+  })
+
+  it('Show in folder with unsaved edits asks once, and the viewer stays open when the answer is no', async () => {
+    mount()
+    await screen.findAllByTestId('recent-card')
+    fireEvent.doubleClick(openButton('report.txt'))
+    await screen.findByTestId('ql-entry')
+    const before = window.location.pathname
+    const answers = [false, true]
+    const ask = vi.fn(async () => answers.shift() ?? true)
+    const removeAsker = setDiscardAsker(ask)
+    const removeEdit = registerUnsavedEdit({ node: 'node-a', path: '/report.txt', name: 'report.txt' })
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'menu: Show in folder' }))
+      await waitFor(() => expect(ask).toHaveBeenCalledTimes(1))
+      await act(async () => undefined)
+      expect(screen.getByTestId('quicklook')).toBeTruthy()
+      expect(window.location.pathname).toBe(before)
+      fireEvent.click(screen.getByRole('button', { name: 'menu: Show in folder' }))
+      await waitFor(() => expect(window.location.pathname).toMatch(/^\/n\/node-a\//))
+      expect(ask).toHaveBeenCalledTimes(2)
+    } finally {
+      removeEdit()
+      removeAsker()
+    }
   })
 
   it('an offline machine’s file can’t be downloaded from the viewer’s menu', async () => {

@@ -350,7 +350,9 @@ describe('unsaved edits in quick look', () => {
 
     // Discarding the edits lets it through.
     act(() => proceed!())
-    expect(screen.getByTestId('selection-count').textContent).toBe('1 selected')
+    // Select mode is on; its bar stays out from over the viewer.
+    expect(screen.getByRole('button', { name: 'Select', pressed: true })).toBeTruthy()
+    expect(screen.queryByTestId('selection-bar')).toBeNull()
     expect(screen.getByRole('dialog', { name: 'Quick look' }).textContent).toBe('a.png')
   })
 })

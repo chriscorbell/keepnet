@@ -89,7 +89,7 @@ export function PreviewBody({ node, entry, info, capabilities, offline, onSave, 
   if (reason) return <MetadataPanel node={node} entry={entry} message={reason} />
   const fallback = <MetadataPanel node={node} entry={entry} tone="error" message="Couldn’t load the viewer. Reload the page and try again." />
   return (
-    <ViewerBoundary key={`${entry.path}:${entry.size}:${entry.mtime_ms ?? 0}`} fallback={fallback}>
+    <ViewerBoundary key={`${node}:${entry.path}:${entry.size}:${entry.mtime_ms ?? 0}`} fallback={fallback}>
       <Suspense
         fallback={
           <div className="ql-center">

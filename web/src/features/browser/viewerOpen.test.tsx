@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getPrefs, resetPrefsForTest, DEFAULT_PREFS } from '../../app/prefs'
+import { registerUnsavedEdit, setDiscardAsker } from '../../app/unsaved'
 import { resetCapabilities } from '../preview/capabilities'
 import { installLayoutBox, mockHub, mount, press, quickName, selected } from '../preview/testHub'
 
@@ -63,6 +64,34 @@ describe('opening a file from a link (?open=)', () => {
     await waitFor(() => expect(window.location.search).toBe(''))
     expect(screen.queryByTestId('quicklook')).toBeNull()
     expect(selected()).toEqual([])
+  })
+
+  it('says so when the file is not in the folder (and for a folder), and still clears the hint', async () => {
+    window.history.replaceState(null, '', '/n/node-a/data?open=%2Fdata%2Fgone.txt')
+    mockHub()
+    mount()
+    await screen.findAllByTestId('file-row')
+    expect(await screen.findByText("gone.txt wasn't found in this folder.")).toBeTruthy()
+    expect(window.location.search).toBe('')
+    expect(screen.queryByTestId('quicklook')).toBeNull()
+  })
+
+  it('takes the hint out without the unsaved-edits question, so a declined question is not asked again', async () => {
+    const ask = vi.fn(async () => false)
+    const removeAsker = setDiscardAsker(ask)
+    const removeEdit = registerUnsavedEdit({ node: 'node-a', path: '/data/other.txt', name: 'other.txt' })
+    try {
+      window.history.replaceState(null, '', '/n/node-a/data?open=%2Fdata%2Fb.txt')
+      mockHub()
+      mount()
+      await screen.findAllByTestId('file-row')
+      await waitFor(() => expect(quickName()).toBe('b.txt'))
+      expect(window.location.search).toBe('')
+      expect(ask).not.toHaveBeenCalled()
+    } finally {
+      removeEdit()
+      removeAsker()
+    }
   })
 
   it('keeps other parts of the query', async () => {

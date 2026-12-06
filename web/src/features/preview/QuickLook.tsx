@@ -18,6 +18,7 @@ import { usePreviewCapabilities } from './capabilities'
 import { PreviewBody } from './PreviewBody'
 import { saveText } from './saveText'
 import type { ViewerProps } from './types'
+import { useInertBackground } from './useInertBackground'
 import { usePreviewInfo } from './usePreviewInfo'
 import { canOpenRaw } from './viewerChoice'
 import './preview.css'
@@ -222,13 +223,18 @@ export function QuickLook({
     const previous = document.activeElement as HTMLElement | null
     if (!autoFocusEditor) root.current?.focus({ preventScroll: true })
     return () => {
-      if (previous?.isConnected) previous.focus?.({ preventScroll: true })
+      // The owner of the list moves focus to the current file's row as it closes the viewer (stepping
+      // changed the file); only fall back to where the keyboard was when nothing else took it.
+      const active = document.activeElement
+      const inFiles = active instanceof Element && active.closest('[data-focus-scope="files"]') !== null
+      if (!inFiles && previous?.isConnected) previous.focus?.({ preventScroll: true })
     }
     // Only when the viewer opens; a later `autoFocusEditor` change must not steal focus again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useVisibleViewport(root)
+  useInertBackground(root)
 
   // The keyboard. A window listener, not a handler on the element, so keys still work when focus
   // fell to the page (a button that just turned disabled). Keys that start in another dialog or a
@@ -237,6 +243,8 @@ export function QuickLook({
   useEffect(() => {
     keys.current = (e) => {
       if (e.defaultPrevented) return
+      // A key that picks a candidate in an input method editor (Escape cancels it) isn't ours.
+      if (e.isComposing || e.keyCode === 229) return
       const el = root.current
       if (!el) return
       const target = e.target instanceof Element ? e.target : null

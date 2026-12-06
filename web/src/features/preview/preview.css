@@ -189,7 +189,9 @@ body:has(.ql) .transfers {
 }
 .ql-arrow:disabled {
   opacity: 0;
-  pointer-events: none;
+  /* Still catches the pointer: a quick second click on Next at the end must not fall through to the backdrop and close the viewer. */
+  pointer-events: auto;
+  cursor: default;
 }
 
 .ql-details {

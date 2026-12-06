@@ -213,7 +213,7 @@ export function HomePage() {
   const onViewerAction = (entry: FileEntry, action: EntryAction) => {
     if (!selected) return
     if (action === 'showInFolder') {
-      closeQuickLook()
+      // navigate() asks about unsaved edits itself, and Home unmounts (the viewer with it) on arrival.
       navigate(browseHref(selected.node, parentPath(entry.path)))
     } else if (action === 'download') {
       triggerDownload(rawHref(selected.node, entry.path, { download: true }), entry.name)

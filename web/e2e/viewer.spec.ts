@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { NODE_A_DIR, browseUrl, resetPrefs, signedIn } from "./helpers";
-import { readPrefs } from "./folder-helpers";
+import { readPrefs, setFolderViewPref } from "./folder-helpers";
 
 const created: string[] = [];
 
@@ -291,5 +291,131 @@ test("a file link from a search result opens its folder with the file open in th
   await page.keyboard.press("Escape");
   await page.reload();
   await expect(page.getByTestId("file-list")).toBeVisible();
+  await expect(viewer(page)).toHaveCount(0);
+});
+
+test("a fast second click on Next at the end of the list keeps the viewer open", async ({ page }) => {
+  const s = newScratch();
+  await openFolder(page, s.dir);
+  await row(page, s.c).locator(".cell-kind").dblclick();
+  await expect(quickName(page)).toHaveText("c-third.txt");
+  const next = page.getByTestId("quicklook-next");
+  await expect(next).toBeDisabled();
+  // The hidden arrow still catches the pointer: the click never reaches the backdrop behind it.
+  await next.click({ force: true, clickCount: 2 });
+  await page.waitForTimeout(200);
+  await expect(viewer(page)).toBeVisible();
+  await expect(quickName(page)).toHaveText("c-third.txt");
+});
+
+for (const view of ["list", "grid"] as const) {
+test(`the toolbar's New menu paints above the ${view}`, async ({ page }) => {
+  const s = newScratch();
+  await setFolderViewPref(page.request, "node-a", s.dir, view);
+  await page.goto(browseUrl("node-a", s.dir));
+  await expect(page.getByTestId(view === "grid" ? "file-grid" : "file-list")).toBeVisible();
+  await page.getByTestId("new-button-toolbar").click();
+  const menu = page.getByRole("menu").first();
+  await expect(menu).toBeVisible();
+  const items = menu.getByRole("menuitem");
+  const count = await items.count();
+  expect(count).toBeGreaterThan(1);
+  for (let i = 0; i < count; i++) {
+    const box = (await items.nth(i).boundingBox())!;
+    const onTop = await page.evaluate(
+      ([x, y]) => document.elementFromPoint(x!, y!)?.closest('[role="menuitem"]') !== null,
+      [box.x + box.width / 2, box.y + box.height / 2],
+    );
+    expect(onTop, `menu item ${i} is under something`).toBe(true);
+  }
+});
+}
+
+test("while the viewer is open the page behind it is inert, and it is back when the viewer closes", async ({ page }) => {
+  const s = newScratch();
+  await openFolder(page, s.dir);
+  await row(page, s.a).locator(".cell-kind").dblclick();
+  await expect(viewer(page)).toBeVisible();
+  const inertOf = (sel: string) => page.evaluate((q) => document.querySelector(q)?.closest("[inert]") !== null, sel);
+  expect(await inertOf('[data-testid="file-list"]')).toBe(true);
+  expect(await inertOf('[data-testid="quicklook"]')).toBe(false);
+  await page.keyboard.press("Escape");
+  await expect(viewer(page)).toHaveCount(0);
+  expect(await inertOf('[data-testid="file-list"]')).toBe(false);
+});
+
+test("after stepping on and closing, focus is on the file list, not on the link that opened the viewer", async ({ page }) => {
+  const s = newScratch();
+  await openFolder(page, s.dir);
+  await row(page, s.a).locator(".cell-name a").dblclick();
+  await expect(quickName(page)).toHaveText("a-first.txt");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(quickName(page)).toHaveText("c-third.txt");
+  await page.getByTestId("quicklook-close").click();
+  await expect(viewer(page)).toHaveCount(0);
+  await expect(page.getByRole("grid", { name: "Files" })).toBeFocused();
+  await expect(row(page, s.c)).toHaveAttribute("aria-selected", "true");
+});
+
+test("the selection bar does not show over the viewer", async ({ page }) => {
+  const s = newScratch();
+  await openFolder(page, s.dir);
+  await page.getByTestId("select-mode").click();
+  await row(page, s.a).locator(".cell-kind").click();
+  await expect(page.getByTestId("selection-bar")).toBeVisible();
+  await page.keyboard.press("Space");
+  await expect(viewer(page)).toBeVisible();
+  await expect(page.getByTestId("selection-bar")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("selection-bar")).toBeVisible();
+});
+
+test("trashing the file being edited asks once, then closes the viewer and trashes it", async ({ page }) => {
+  const s = newScratch();
+  await openFolder(page, s.dir);
+  await row(page, s.a).locator(".cell-kind").dblclick();
+  const editor = page.locator(".cm-content");
+  await expect(editor).toBeVisible();
+  await editor.click();
+  await page.keyboard.type("typed ");
+  await expect(page.getByText("Unsaved changes")).toBeVisible();
+
+  await page.getByTestId("quicklook-menu").click();
+  await page.getByRole("menuitem", { name: "Move to trash", exact: true }).click();
+  const discard = page.getByRole("dialog", { name: "Discard unsaved changes?" });
+  await expect(discard).toBeVisible();
+  await discard.getByRole("button", { name: "Discard changes" }).click();
+  await expect(viewer(page)).toHaveCount(0);
+  await expect(row(page, s.a)).toHaveCount(0);
+  // No second question came up.
+  await expect(page.getByRole("dialog", { name: "Discard unsaved changes?" })).toHaveCount(0);
+
+  // Declining keeps everything as it was.
+  await row(page, s.b).locator(".cell-kind").dblclick();
+  await expect(editor).toBeVisible();
+  await editor.click();
+  await page.keyboard.type("typed ");
+  await page.getByTestId("quicklook-menu").click();
+  await page.getByRole("menuitem", { name: "Move to trash", exact: true }).click();
+  await expect(discard).toBeVisible();
+  await discard.getByRole("button", { name: "Cancel" }).click();
+  await expect(viewer(page)).toBeVisible();
+  await expect(row(page, s.b)).toBeVisible();
+});
+
+test("a ?open= link to a missing or hidden file says so instead of opening anything", async ({ page }) => {
+  const s = newScratch();
+  writeFileSync(path.join(s.dir, ".secret.txt"), "hidden\n");
+  const url = browseUrl("node-a", s.dir);
+  await page.goto(`${url}?open=${encodeURIComponent(path.join(s.dir, "nope.txt"))}`);
+  await expect(page.getByTestId("file-list")).toBeVisible();
+  await expect(page.getByTestId("notices")).toContainText("nope.txt wasn't found in this folder.");
+  await expect(viewer(page)).toHaveCount(0);
+  await expect(page).toHaveURL(new RegExp(`${url}$`));
+
+  await page.goto(`${url}?open=${encodeURIComponent(path.join(s.dir, ".secret.txt"))}`);
+  await expect(page.getByTestId("file-list")).toBeVisible();
+  await expect(page.getByTestId("notices")).toContainText("Hidden files are off");
   await expect(viewer(page)).toHaveCount(0);
 });

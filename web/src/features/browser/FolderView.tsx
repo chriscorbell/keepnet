@@ -14,7 +14,7 @@ import {
 } from 'react'
 import { describeError } from '../../api/client'
 import { browseHref, rawHref } from '../../api/urls'
-import { navigate, useLocationKey } from '../../app/location'
+import { navigate, replaceLocation, useLocationKey } from '../../app/location'
 import { baseName, parentPath } from '../../app/paths'
 import { setStartFolder, updatePrefs, usePrefs } from '../../app/prefs'
 import { confirmDiscardEdits, editWithin } from '../../app/unsaved'
@@ -309,10 +309,24 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       .finally(() => running.current.delete(action))
   }
 
+  /**
+   * Trashes `items`. Trashing the file the viewer holds unsaved edits of asks once (the viewer's
+   * own question), then closes the viewer before the work starts: the edits are given up, so
+   * nothing asks a second time and the viewer isn't left open on a file that is gone.
+   */
+  const trashNow = (items: readonly FileEntry[]) => {
+    const go = () => once('trash', () => fileOps.trash(node, items))
+    if (quickLook && editWithin(node, items)) {
+      guarded(() => {
+        afterViewer.current = go
+        closeQuickLook()
+      })
+    } else go()
+  }
   const trash = () => {
     if (selection.length === 0) return
     if (selectionReason) notices.error(selectionReason)
-    else once('trash', () => fileOps.trash(node, selection))
+    else trashNow(selection)
   }
   const cut = () => {
     if (selection.length === 0) return
@@ -364,21 +378,42 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const trashEntries = (items: readonly FileEntry[]) => {
     const reason = firstReason(items.map(entryReason))
     if (reason) notices.error(reason)
-    else once('trash', () => fileOps.trash(node, items))
+    else trashNow(items)
   }
 
   const openPicker = (op: 'copy' | 'move', items: readonly FileEntry[]) => {
     const reason = op === 'copy' ? offlineReason : firstReason(items.map(entryReason))
     if (reason) notices.error(reason)
-    else setPicker({ op, entries: items })
+    else if (op === 'move' && quickLook && editWithin(node, items)) {
+      // Moving the file the viewer holds unsaved edits of: ask once, then close the viewer first (see trashNow).
+      guarded(() => {
+        afterViewer.current = () => setPicker({ op, entries: items })
+        closeQuickLook()
+      })
+    } else setPicker({ op, entries: items })
   }
 
-  const closeQuickLook = useCallback(() => {
+  // The list is inert behind the viewer, so the keyboard goes back to it (and queued work starts) once the viewer is gone.
+  const refocusList = useRef(false)
+  const closeQuickLook = useCallback((refocus = true) => {
     setQuickLook(false)
     setFocusEditorPath(null)
-    // The close button (or the viewer) held focus; the list is where the arrow keys should land.
-    focusFiles()
+    if (refocus) refocusList.current = true
   }, [])
+
+  // Work waiting for the viewer to be gone: its unsaved-edit registration is dropped as it unmounts.
+  const afterViewer = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    if (quickLook) return
+    if (refocusList.current) {
+      refocusList.current = false
+      // The close button (or the viewer) held focus; the list is where the arrow keys should land.
+      focusFiles()
+    }
+    const run = afterViewer.current
+    afterViewer.current = null
+    run?.()
+  }, [quickLook])
 
   const runEntryAction = (entry: FileEntry, action: EntryAction) => {
     switch (action) {
@@ -434,7 +469,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       case 'rename':
         // The name is edited in the list: leave the viewer first (through the unsaved-edits check).
         guarded(() => {
-          closeQuickLook()
+          closeQuickLook(false)
           startRename(entry)
         })
         break
@@ -481,9 +516,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       if (showHidden && quickLook && quickEntry && isHidden(quickEntry)) {
         const hide = () => {
           updatePrefs({ show_hidden: false })
-          setQuickLook(false)
-          setFocusEditorPath(null)
-          focusFiles()
+          closeQuickLook()
         }
         const guard = quickLookGuard.current
         if (guard) guard(hide)
@@ -649,10 +682,17 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     [node, guarded, order],
   )
 
-  // A link with `?open=<path>` (a search hit on a file) opens that file here in the viewer, once.
-  // The hint is taken out of the address as it is used, so this runs once per link.
+  // A link with `?open=<path>` (a search hit on a file) opens that file here in the viewer, once per
+  // link. The hint is taken out of the address first, without the unsaved-edits question (the page
+  // stays), so declining a question about another open file doesn't bring the hint back.
   const locationKey = useLocationKey()
+  const hintContext = useRef({ entries, sorted, showHidden, guarded, reveal, notices })
   useEffect(() => {
+    hintContext.current = { entries, sorted, showHidden, guarded, reveal, notices }
+  })
+  useEffect(() => {
+    // Only for the address as it is now (a second pass of this effect sees it already tidied).
+    if (window.location.pathname + window.location.search !== locationKey) return
     const q = locationKey.indexOf('?')
     if (q === -1) return
     const params = new URLSearchParams(locationKey.slice(q))
@@ -660,14 +700,23 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     if (wanted === null) return
     params.delete('open')
     const rest = params.toString()
-    navigate(`${locationKey.slice(0, q)}${rest ? `?${rest}` : ''}`, { replace: true })
-    const found = sorted.find((x) => x.path === wanted && x.kind === 'file')
-    if (!found) return
-    guarded(() => {
-      reveal(found.path)
-      setQuickLook(true)
-    })
-  })
+    replaceLocation(`${locationKey.slice(0, q)}${rest ? `?${rest}` : ''}`)
+    const ctx = hintContext.current
+    const found = ctx.sorted.find((x) => x.path === wanted && x.kind === 'file')
+    if (found) {
+      ctx.guarded(() => {
+        ctx.reveal(found.path)
+        setQuickLook(true)
+      })
+      return
+    }
+    const hidden = ctx.entries.find((x) => x.path === wanted && x.kind === 'file' && isHidden(x))
+    if (hidden && !ctx.showHidden) {
+      ctx.notices.info(`Hidden files are off, so ${hidden.name} isn't listed. Press ${shortcutLabel('toggleHidden')} to show them.`)
+    } else {
+      ctx.notices.info(`${baseName(wanted)} wasn't found in this folder.`)
+    }
+  }, [locationKey])
 
   // The editor takes the keyboard only when the new file first opens: stepping away and back to it
   // later leaves the keyboard with the list.
@@ -967,7 +1016,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
           </div>
         )}
       </div>
-      {quickLook && visible.length > 0 && (
+      {quickLook && (
         <QuickLook
           node={node}
           entry={quickEntry?.kind === 'file' ? quickEntry : null}
@@ -975,8 +1024,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
           canPrev={prevFileIndex >= 0}
           canNext={nextFileIndex >= 0}
           onStep={stepQuickLook}
-          onClose={closeQuickLook}
-          onGone={closeQuickLook}
+          onClose={() => closeQuickLook()}
+          onGone={() => closeQuickLook()}
           guardRef={quickLookGuard}
           autoFocusEditor={focusEditorPath !== null && focusEditorPath === quickEntry?.path}
           menuItems={
@@ -1000,8 +1049,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
           }}
         />
       )}
-      {/* On a phone quick look covers the screen; the bar (above the transfers pill) would draw over it. */}
-      {selectMode && !(quickLook && phone) && (
+      {/* Quick look covers the window; the bar (above the transfers pill) would draw over it. */}
+      {selectMode && !quickLook && (
         <SelectionBar
           count={selection.length}
           total={sorted.length}

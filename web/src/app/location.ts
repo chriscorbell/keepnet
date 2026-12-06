@@ -98,6 +98,14 @@ export function navigate(to: string, opts: { replace?: boolean } = {}): void {
   })
 }
 
+/**
+ * Replaces the current history entry without asking about unsaved edits. Only for tidying the
+ * address of the page that stays on screen (a one-time hint that was used), never for leaving it.
+ */
+export function replaceLocation(to: string): void {
+  go(to, { replace: true })
+}
+
 /** The current `pathname + search`, updating on pushState, replaceState and popstate. */
 export function useLocationKey(): string {
   return useSyncExternalStore(subscribe, snapshot)
