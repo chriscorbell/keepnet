@@ -31,7 +31,7 @@ struct Inner {
     writer: Mutex<Connection>,
     write_gate: tokio::sync::Mutex<()>,
     readers: Mutex<Vec<Connection>>,
-    read_permits: Semaphore,
+    read_permits: Arc<Semaphore>,
 }
 
 fn tune(conn: &Connection) -> rusqlite::Result<()> {
@@ -113,7 +113,7 @@ impl IndexStore {
                 writer: Mutex::new(writer),
                 write_gate: tokio::sync::Mutex::new(()),
                 readers: Mutex::new(readers),
-                read_permits: Semaphore::new(READERS),
+                read_permits: Arc::new(Semaphore::new(READERS)),
             }),
         })
     }
@@ -147,14 +147,19 @@ impl IndexStore {
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        // Owned permit, moved into the blocking job: if the caller drops this
+        // future, the job keeps running and keeps its slot until it ends, so
+        // the pool never grows past its size.
         let permit = self
             .inner
             .read_permits
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|e| DbError::Task(e.to_string()))?;
         let inner = self.inner.clone();
         let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let conn = match inner.readers.lock().expect("index readers poisoned").pop() {
                 Some(c) => c,
                 None => open_reader(&inner.path)?,
@@ -168,7 +173,6 @@ impl IndexStore {
             out
         })
         .await;
-        drop(permit);
         match result {
             Ok(r) => r.map_err(DbError::from),
             Err(e) => Err(DbError::Task(e.to_string())),
