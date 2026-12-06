@@ -12,7 +12,7 @@ use keepnet_agent::status::{self, AgentStatus, ConnState};
 use keepnet_proto::agent::index::AgentIndexStatus;
 use std::path::Path;
 use std::time::Duration;
-use support::{FakeHub, Sandbox, self_signed, within};
+use support::{FakeHub, Sandbox, self_signed, self_signed_for, within};
 
 const NOW_MS: i64 = 1_800_000_000_000;
 
@@ -32,6 +32,7 @@ fn env(sb: &Sandbox) -> DoctorEnv {
         in_container: false,
         current_exe: Some("/usr/local/bin/keepnet-agent".into()),
         windows_startup: Some(Vec::new()),
+        proc_root: sb.dir.path().join("proc"),
     }
 }
 
@@ -254,27 +255,113 @@ async fn a_private_ca_needs_the_ca_cert_and_a_pinned_one_works_without_kicking_t
 
 #[tokio::test]
 async fn a_certificate_for_another_name_is_explained() {
-    // The hub's certificate covers 127.0.0.1 and localhost; reach it by
-    // another name that resolves to loopback and trust its CA.
-    let (acceptor, pem) = self_signed();
+    // The certificate covers only the name `localhost`; the hub URL uses the
+    // address 127.0.0.1. The CA is trusted, so the name is the only problem.
+    let (acceptor, pem) = self_signed_for(&["localhost"], false);
     let hub = FakeHub::start_with(Some(acceptor)).await;
     let sb = Sandbox::new();
     let ca = sb.dir.path().join("hub-ca.pem");
     std::fs::write(&ca, pem).unwrap();
-    let url = format!("https://localhost.localdomain:{}", hub.addr.port());
-    if tokio::net::lookup_host(("localhost.localdomain", 1))
-        .await
-        .is_err()
-    {
-        return; // this machine doesn't resolve the alias; nothing to test
-    }
+    let url = format!("https://127.0.0.1:{}", hub.addr.port());
     let mut cfg = config(&url, &hub.shared.credential.lock().unwrap().clone());
     cfg.ca_cert = Some(ca);
     let report = run(&sb, &cfg).await;
     let tls = check(&report, "hub_tls");
     assert_eq!(tls.status, Status::Fail, "{tls:?}");
-    assert!(tls.detail.contains("doesn't cover"), "{}", tls.detail);
-    assert!(fix(&report, "hub_tls").contains("hub_url"));
+    assert!(
+        tls.detail.contains("doesn't cover 127.0.0.1"),
+        "{}",
+        tls.detail
+    );
+    let f = fix(&report, "hub_tls");
+    assert!(f.contains("hub_url") && f.contains("reissue"), "{f}");
+    assert_eq!(check(&report, "hub_auth").status, Status::Skip);
+}
+
+#[tokio::test]
+async fn an_expired_certificate_points_at_renewing_it_and_the_clock() {
+    let (acceptor, pem) = self_signed_for(&["127.0.0.1"], true);
+    let hub = FakeHub::start_with(Some(acceptor)).await;
+    let sb = Sandbox::new();
+    let ca = sb.dir.path().join("hub-ca.pem");
+    std::fs::write(&ca, pem).unwrap();
+    let mut cfg = config(&hub.url(), &hub.shared.credential.lock().unwrap().clone());
+    cfg.ca_cert = Some(ca);
+    let report = run(&sb, &cfg).await;
+    let tls = check(&report, "hub_tls");
+    assert_eq!(tls.status, Status::Fail, "{tls:?}");
+    assert!(tls.detail.contains("not valid right now"), "{}", tls.detail);
+    let f = fix(&report, "hub_tls");
+    assert!(f.contains("renew") && f.contains("clock"), "{f}");
+    assert_eq!(check(&report, "hub_auth").status, Status::Skip);
+}
+
+#[tokio::test]
+async fn an_unknown_issuer_also_mentions_missing_intermediate_certificates() {
+    let (acceptor, _pem) = self_signed();
+    let hub = FakeHub::start_with(Some(acceptor)).await;
+    let sb = Sandbox::new();
+    let report = run(&sb, &config(&hub.url(), "kac_node-1.secret-one")).await;
+    let f = fix(&report, "hub_tls");
+    assert!(
+        f.contains("intermediate") && f.contains("full chain"),
+        "{f}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_the_tls_handshake_hits_the_time_limit() {
+    // Accepts the TCP connection and then says nothing.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let holder = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let sb = Sandbox::new();
+    let cfg = config(
+        &format!("https://127.0.0.1:{port}"),
+        "kac_node-1.secret-one",
+    );
+    cfg.save(&sb.config_path()).unwrap();
+    let mut opts = options(&sb, env(&sb));
+    opts.timeout = Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    let report = within(30, "doctor", doctor::run(&opts)).await;
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(check(&report, "hub_tcp").status, Status::Ok);
+    let tls = check(&report, "hub_tls");
+    assert_eq!(tls.status, Status::Fail, "{tls:?}");
+    assert!(tls.detail.contains("longer than 1s"), "{}", tls.detail);
+    assert!(fix(&report, "hub_tls").contains("--timeout 30"));
+    assert_eq!(check(&report, "hub_auth").status, Status::Skip);
+    holder.abort();
+}
+
+#[tokio::test]
+async fn a_hub_url_with_a_path_prefix_is_used_for_the_connection() {
+    // The fake hub only serves unprefixed paths, so this serves the connect
+    // path under a prefix itself and answers 401: reaching it (instead of a
+    // 404) proves the prefix is kept.
+    use axum::http::StatusCode;
+    let app = Router::new().route(
+        "/keepnet/api/agent/v1/connect",
+        axum::routing::get(|| async { StatusCode::UNAUTHORIZED }),
+    );
+    let (url, task) = serve(app).await;
+    let sb = Sandbox::new();
+    let report = run(
+        &sb,
+        &config(&format!("{url}/keepnet"), "kac_node-1.secret-one"),
+    )
+    .await;
+    let auth = check(&report, "hub_auth");
+    assert_eq!(auth.status, Status::Fail, "{auth:?}");
+    assert!(auth.detail.contains("rejected"), "{}", auth.detail);
+    assert!(!auth.detail.contains("404"), "{}", auth.detail);
+    task.abort();
 }
 
 #[tokio::test]
@@ -320,7 +407,7 @@ async fn a_revoked_credential_points_at_a_new_join_token() {
     assert_eq!(auth.status, Status::Fail, "{auth:?}");
     assert!(auth.detail.contains("rejected"), "{}", auth.detail);
     let f = fix(&report, "hub_auth");
-    assert!(f.contains("Admin > Nodes > Add node"), "{f}");
+    assert!(f.contains("Admin > Add a node"), "{f}");
     assert!(
         f.contains(&format!(
             "keepnet-agent --config '{}' join {} --token <token>",
@@ -400,7 +487,7 @@ async fn a_missing_config_fails_and_everything_after_it_is_skipped() {
         f.contains("keepnet-agent") && f.contains("join <hub-url> --token <token>"),
         "{f}"
     );
-    assert!(f.contains("Admin > Nodes > Add node"), "{f}");
+    assert!(f.contains("Admin > Add a node"), "{f}");
     assert_eq!(check(&report, "config_permissions").status, Status::Skip);
     for id in [
         "read_only_paths",
@@ -494,23 +581,47 @@ async fn read_only_paths_must_exist() {
     assert_eq!(c.status, Status::Ok, "{c:?}");
 }
 
-#[tokio::test]
-async fn a_low_inotify_limit_warns_with_a_sysctl_fix() {
-    let sb = Sandbox::new();
-    let cfg = config(&dead_url(), "kac_node-1.secret-one");
-    cfg.save(&sb.config_path()).unwrap();
+/// The value after `max_user_watches=` in a sysctl fix.
+fn suggested(fix: &str) -> u64 {
+    let rest = fix.split("max_user_watches=").nth(1).expect(fix);
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
 
-    // The agent reports folders without a live watch under a limit of 8192.
-    std::fs::write(&env(&sb).inotify_limit_path, "8192\n").unwrap();
-    write_status(
-        &sb,
-        &status_at(ConnState::Connected, Some(index_counts(8000, 1500))),
-    );
-    let report = within(60, "doctor", doctor::run(&options(&sb, env(&sb)))).await;
-    let c = check(&report, "inotify");
+/// An index status with folder counts and these error messages.
+fn index_with(watched: u64, unwatched: u64, errors: &[&str]) -> AgentIndexStatus {
+    let mut idx = index_counts(watched, unwatched);
+    idx.errors = errors.iter().map(|e| e.to_string()).collect();
+    idx
+}
+
+async fn inotify_check(sb: &Sandbox, limit: u64, idx: AgentIndexStatus) -> Check {
+    std::fs::write(&env(sb).inotify_limit_path, format!("{limit}\n")).unwrap();
+    write_status(sb, &status_at(ConnState::Connected, Some(idx)));
+    let report = within(60, "doctor", doctor::run(&options(sb, env(sb)))).await;
+    check(&report, "inotify").clone()
+}
+
+const KERNEL_HIT: &str =
+    "inotify watch limit reached (max_user_watches = 8192): 1500 folders use scheduled rescans";
+const CAP_HIT: &str =
+    "watch limit reached (max_watches = 65536): 1500 folders use scheduled rescans";
+
+#[tokio::test]
+async fn folders_that_do_not_fit_under_the_kernel_limit_get_a_sysctl_fix() {
+    let sb = Sandbox::new();
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+
+    // No error message, but 9500 folders can't fit under a limit of 8192.
+    let c = inotify_check(&sb, 8192, index_counts(8000, 1500)).await;
     assert_eq!(c.status, Status::Warn, "{c:?}");
     assert!(c.detail.contains("1500"), "{}", c.detail);
-    let f = fix(&report, "inotify");
+    let f = c.fix.unwrap();
     assert!(
         f.contains(
             "echo fs.inotify.max_user_watches=524288 | sudo tee /etc/sysctl.d/90-keepnet.conf \
@@ -524,23 +635,88 @@ async fn a_low_inotify_limit_warns_with_a_sysctl_fix() {
     );
 
     // A big tree: the suggestion grows, and the agent's own cap is mentioned.
-    write_status(
-        &sb,
-        &status_at(ConnState::Connected, Some(index_counts(400_000, 300_000))),
-    );
-    let report = within(60, "doctor", doctor::run(&options(&sb, env(&sb)))).await;
-    let f = fix(&report, "inotify");
-    assert!(f.contains("max_user_watches=1048576"), "{f}");
+    let c = inotify_check(&sb, 8192, index_counts(400_000, 300_000)).await;
+    let f = c.fix.unwrap();
+    assert!(suggested(&f) >= 1_048_576, "{f}");
     assert!(f.contains("`max_watches`") && f.contains("[index]"), "{f}");
 
     // Plenty of room: fine.
-    std::fs::write(&env(&sb).inotify_limit_path, "1048576\n").unwrap();
-    write_status(
-        &sb,
-        &status_at(ConnState::Connected, Some(index_counts(5000, 0))),
+    let c = inotify_check(&sb, 1_048_576, index_counts(5000, 0)).await;
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+
+    // Close to the limit warns before anything is lost.
+    let c = inotify_check(&sb, 8192, index_counts(8000, 0)).await;
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(suggested(&c.fix.unwrap()) > 8192);
+}
+
+#[tokio::test]
+async fn when_the_kernel_limit_was_hit_the_fix_raises_it_and_never_lowers_or_repeats_it() {
+    let sb = Sandbox::new();
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+
+    let c = inotify_check(&sb, 8192, index_with(8000, 1500, &[KERNEL_HIT])).await;
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("kernel"), "{}", c.detail);
+    assert!(suggested(&c.fix.unwrap()) > 8192);
+
+    // The limit is already 1048576 and few folders are involved: other
+    // programs use the watches. The suggestion must still be higher.
+    let c = inotify_check(&sb, 1_048_576, index_with(5000, 100, &[KERNEL_HIT])).await;
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("other programs"), "{}", c.detail);
+    let f = c.fix.unwrap();
+    assert!(suggested(&f) > 1_048_576, "{f}");
+
+    // Nothing left to raise: no sysctl command at all.
+    let c = inotify_check(&sb, 4_194_304, index_with(5000, 100, &[KERNEL_HIT])).await;
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    let f = c.fix.unwrap();
+    assert!(!f.contains("sysctl"), "{f}");
+    assert!(f.contains("roots"), "{f}");
+}
+
+#[tokio::test]
+async fn when_the_agents_own_cap_was_hit_only_max_watches_is_advised() {
+    let sb = Sandbox::new();
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+    // The kernel limit is huge: raising it would change nothing.
+    let c = inotify_check(&sb, 1_048_576, index_with(65_536, 1500, &[CAP_HIT])).await;
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("max_watches"), "{}", c.detail);
+    let f = c.fix.unwrap();
+    assert!(f.contains("`max_watches`") && f.contains("[index]"), "{f}");
+    assert!(
+        !f.contains("sysctl") && !f.contains("max_user_watches"),
+        "{f}"
     );
-    let report = within(60, "doctor", doctor::run(&options(&sb, env(&sb)))).await;
-    assert_eq!(check(&report, "inotify").status, Status::Ok);
+}
+
+#[tokio::test]
+async fn folders_without_a_watch_for_other_reasons_do_not_blame_the_kernel_limit() {
+    let sb = Sandbox::new();
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+    // 3 folders refused a watch (permissions, a network mount, ...) and the
+    // limit has room for everything.
+    let c = inotify_check(&sb, 1_048_576, index_counts(100, 3)).await;
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(
+        c.detail.contains("3 of 103 folders have no live watch"),
+        "{}",
+        c.detail
+    );
+    let f = c.fix.unwrap();
+    assert!(
+        !f.contains("sysctl") && !f.contains("max_user_watches"),
+        "{f}"
+    );
+    assert!(f.contains("index messages") || f.contains("log"), "{f}");
 }
 
 #[tokio::test]
@@ -626,6 +802,121 @@ async fn the_running_agents_state_is_reported() {
     e.in_container = true;
     let report = within(60, "doctor", doctor::run(&options(&sb, e))).await;
     assert!(fix(&report, "agent_status").contains("container"));
+}
+
+#[tokio::test]
+async fn a_stopped_agent_is_not_told_it_retries_by_itself() {
+    let sb = Sandbox::new();
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+    // The agent shut down on purpose a moment ago: the file is fresh.
+    write_status(&sb, &status_at(ConnState::Stopped, None));
+    let report = within(60, "doctor", doctor::run(&options(&sb, env(&sb)))).await;
+    let c = check(&report, "agent_status");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("stopped"), "{}", c.detail);
+    let f = fix(&report, "agent_status");
+    assert!(!f.contains("retrying by itself"), "{f}");
+    assert!(f.contains("systemctl --user status keepnet-agent"), "{f}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_agents_own_folder_is_checked_for_privacy() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let cfg = config(&dead_url(), "kac_node-1.secret-one");
+    let go = |path: &Path| {
+        let mut opts = options(&sb, env(&sb));
+        opts.config_path = path.to_path_buf();
+        async move { within(60, "doctor", doctor::run(&opts)).await }
+    };
+
+    // A config in some other folder (say a home folder) with normal 0755
+    // folder permissions: only the file matters.
+    let other = sb.dir.path().join("home");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.save(&other.join("agent.toml")).unwrap();
+    let report = go(&other.join("agent.toml")).await;
+    let c = check(&report, "config_permissions");
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(!c.detail.contains("folder"), "{}", c.detail);
+
+    // In the agent's own `keepnet` folder the folder counts too.
+    let own = sb.dir.path().join("keepnet");
+    cfg.save(&own.join("agent.toml")).unwrap();
+    assert_eq!(
+        check(&go(&own.join("agent.toml")).await, "config_permissions").status,
+        Status::Ok
+    );
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report = go(&own.join("agent.toml")).await;
+    let c = check(&report, "config_permissions");
+    assert_eq!(c.status, Status::Fail, "{c:?}");
+    let f = fix(&report, "config_permissions");
+    assert!(f.contains("chmod 700") && f.contains("keepnet"), "{f}");
+}
+
+/// A fake `/proc/<pid>/status` for the agent with this effective uid.
+fn write_proc_status(sb: &Sandbox, pid: u32, name: &str, uid: u32) {
+    let dir = sb.dir.path().join("proc").join(pid.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("status"),
+        format!("Name:\t{name}\nState:\tS (sleeping)\nUid:\t1000\t{uid}\t{uid}\t{uid}\n"),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_user_check_judges_the_running_agent_when_it_can() {
+    let sb = Sandbox::new();
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+    // The status file's pid is 4242.
+    write_status(&sb, &status_at(ConnState::Connected, None));
+    let go = |elevated: bool| {
+        let mut e = env(&sb);
+        e.is_elevated = elevated;
+        let opts = options(&sb, e);
+        async move { within(60, "doctor", doctor::run(&opts)).await }
+    };
+
+    // The agent runs as root while doctor is an ordinary user: warn.
+    write_proc_status(&sb, 4242, "keepnet-agent", 0);
+    let report = go(false).await;
+    let c = check(&report, "user");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(
+        c.detail.contains("running agent (pid 4242)"),
+        "{}",
+        c.detail
+    );
+    assert!(c.detail.contains("root"), "{}", c.detail);
+    assert!(fix(&report, "user").contains("ordinary user"));
+
+    // The agent is an ordinary user while doctor runs elevated: fine.
+    write_proc_status(&sb, 4242, "keepnet-agent", 10001);
+    let c = check(&go(true).await, "user").clone();
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(c.detail.contains("uid 10001"), "{}", c.detail);
+
+    // A pid that belongs to some other program (reused, or from another
+    // container's namespace) says nothing about the agent: fall back to the
+    // doctor process and say so.
+    write_proc_status(&sb, 4242, "sshd", 0);
+    let c = check(&go(true).await, "user").clone();
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("doctor process"), "{}", c.detail);
+
+    // No agent at all: the same fallback.
+    std::fs::remove_file(status::status_path(&sb.config_path())).unwrap();
+    let c = check(&go(false).await, "user").clone();
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(c.detail.contains("doctor process"), "{}", c.detail);
 }
 
 #[tokio::test]

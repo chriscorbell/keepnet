@@ -64,7 +64,12 @@ pub(super) fn config(opts: &DoctorOptions) -> LoadedConfig {
     }
 }
 
-/// `config_permissions`: the config (it holds the credential) and its folder are private.
+/// The name of the folder the agent keeps its config in (the default location
+/// and the container layout both use it).
+const AGENT_DIR: &str = "keepnet";
+
+/// `config_permissions`: the config (it holds the credential) and, when it is
+/// in the agent's own folder, that folder are private.
 pub(super) fn config_permissions(opts: &DoctorOptions) -> Check {
     let (id, title) = CONFIG_PERMISSIONS;
     let path = &opts.config_path;
@@ -72,7 +77,13 @@ pub(super) fn config_permissions(opts: &DoctorOptions) -> Check {
         return Check::skip(id, title, "skipped: there is no config file");
     }
     let mut targets = vec![path.clone()];
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+    // The folder is the agent's own (and checked) only when it is the
+    // `keepnet` folder the agent creates; a config someone put in their home
+    // folder or elsewhere doesn't make that folder the agent's business.
+    if let Some(dir) = path
+        .parent()
+        .filter(|d| d.file_name().is_some_and(|n| n == AGENT_DIR))
+    {
         targets.push(dir.to_path_buf());
     }
     let mut problems = Vec::new();
@@ -107,30 +118,82 @@ pub(super) fn config_permissions(opts: &DoctorOptions) -> Check {
     Check::ok(
         id,
         title,
-        "only this user can read the config and its folder",
+        if targets.len() > 1 {
+            "only this user can read the config and its folder"
+        } else {
+            "only this user can read the config"
+        },
     )
 }
 
+/// The effective uid of process `pid`, read from `<proc_root>/<pid>/status`.
+/// `None` when there is no such process, it isn't a keepnet agent (a recycled
+/// pid, or a pid from another container's namespace) or the file can't be
+/// read.
+fn agent_uid(proc_root: &Path, pid: u32) -> Option<u32> {
+    let text = std::fs::read_to_string(proc_root.join(pid.to_string()).join("status")).ok()?;
+    let name = text.lines().find_map(|l| l.strip_prefix("Name:"))?.trim();
+    if !name.starts_with("keepnet") {
+        return None;
+    }
+    // "Uid:\treal\teffective\tsaved\tfs"
+    text.lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
 /// `user`: an elevated agent gives the hub's operator the whole machine.
-pub(super) fn user(opts: &DoctorOptions) -> Check {
+///
+/// On Linux this judges the running agent (the user of the pid in its status
+/// file); without one it describes this (doctor) process and says so.
+pub(super) fn user(opts: &DoctorOptions, st: Option<&AgentStatus>) -> Check {
     let (id, title) = USER;
+    let fix = if opts.env.os == "windows" {
+        "run the agent as an ordinary user: run `keepnet-agent install` from a normal \
+         (non-elevated) terminal"
+    } else {
+        "run the agent as an ordinary user: run `keepnet-agent install` as that user, or \
+         `sudo keepnet-agent install --system --user <name>` for a system-wide install"
+    };
+    let power = "this works, but whoever controls the hub can then read and write everything \
+                 on this machine";
+
+    let agent = (opts.env.os == "linux")
+        .then_some(st)
+        .flatten()
+        .filter(|s| s.state != ConnState::Stopped)
+        .and_then(|s| agent_uid(&opts.env.proc_root, s.pid).map(|uid| (s.pid, uid)));
+    if let Some((pid, uid)) = agent {
+        if uid == 0 {
+            return Check::warn(
+                id,
+                title,
+                format!("the running agent (pid {pid}) runs as root: {power}"),
+                fix,
+            );
+        }
+        return Check::ok(
+            id,
+            title,
+            format!("the running agent (pid {pid}) runs as uid {uid}, an ordinary user"),
+        );
+    }
+
     let name = opts.env.user_name.as_deref();
+    let about = if st.is_some_and(|s| s.state != ConnState::Stopped) && opts.env.os == "linux" {
+        " (this describes the doctor process: the running agent's user couldn't be read)"
+    } else {
+        " (this describes the doctor process; the agent isn't running, so its own user is unknown)"
+    };
     if opts.env.is_elevated {
         let who = name.unwrap_or("an administrator");
-        let fix = if opts.env.os == "windows" {
-            "run the agent as an ordinary user: run `keepnet-agent install` from a normal \
-             (non-elevated) terminal"
-        } else {
-            "run the agent as an ordinary user: run `keepnet-agent install` as that user, or \
-             `sudo keepnet-agent install --system --user <name>` for a system-wide service"
-        };
         return Check::warn(
             id,
             title,
-            format!(
-                "{who} with administrator rights: this works, but whoever controls the hub can \
-                 then read and write everything on this machine"
-            ),
+            format!("{who} with administrator rights: {power}{about}"),
             fix,
         );
     }
@@ -138,8 +201,8 @@ pub(super) fn user(opts: &DoctorOptions) -> Check {
         id,
         title,
         match name {
-            Some(n) => format!("{n}, an ordinary user"),
-            None => "an ordinary user".to_string(),
+            Some(n) => format!("{n}, an ordinary user{about}"),
+            None => format!("an ordinary user{about}"),
         },
     )
 }
@@ -319,7 +382,7 @@ pub(super) fn agent_status(opts: &DoctorOptions, st: Option<&AgentStatus>) -> Ch
             Check::ok(id, title, detail)
         }
         Health::Unhealthy(why) => {
-            let fix = if fresh {
+            let fix = if fresh && st.state != ConnState::Stopped {
                 format!(
                     "the agent keeps retrying by itself. If this lasts, run the checks above \
                      again and read its log. If it is installed: {}",
@@ -345,14 +408,61 @@ fn log_hint(opts: &DoctorOptions) -> &'static str {
     }
 }
 
-/// The smallest power of two that is at least 1.25 x `needed`, and at least
-/// 524288.
-fn suggested_watches(needed: u64) -> u64 {
+/// The most the kernel accepts for `max_user_watches`.
+const KERNEL_MAX_WATCHES: u64 = 4_194_304;
+
+/// A value for `fs.inotify.max_user_watches` that covers `needed` folders with
+/// room to spare and is higher than the current `limit`; `None` when the limit
+/// is already as high as the kernel allows.
+fn suggested_watches(needed: u64, limit: u64) -> Option<u64> {
     let wanted = (needed as f64 * 1.25).ceil() as u64;
-    wanted.max(1).next_power_of_two().max(524_288)
+    let mut n = wanted.max(1).next_power_of_two().max(524_288);
+    while n <= limit {
+        n = n.saturating_mul(2);
+    }
+    let n = n.min(KERNEL_MAX_WATCHES);
+    (n > limit).then_some(n)
+}
+
+/// What the agent's index errors say about why folders have no watch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchCause {
+    /// The kernel's `max_user_watches` was hit.
+    Kernel,
+    /// The agent's own `[index] max_watches` cap was hit.
+    Cap,
+    /// Nothing says which; could be permissions, a network mount, ...
+    Unknown,
+}
+
+fn watch_cause(st: Option<&AgentStatus>) -> WatchCause {
+    let errors = st
+        .and_then(|s| s.index.as_ref())
+        .map(|i| i.errors.as_slice())
+        .unwrap_or_default();
+    // The messages come from the agent's index/watch.rs.
+    if errors
+        .iter()
+        .any(|e| e.contains("inotify watch limit reached"))
+    {
+        WatchCause::Kernel
+    } else if errors
+        .iter()
+        .any(|e| e.contains("watch limit reached (max_watches"))
+    {
+        WatchCause::Cap
+    } else {
+        WatchCause::Unknown
+    }
 }
 
 /// `inotify` (Linux): enough watches for the folders the index needs.
+///
+/// Folders without a live watch have several causes: the kernel limit, the
+/// agent's own `[index] max_watches` cap, a watch the kernel refused for that
+/// folder (permissions) and network mounts. The kernel limit is only
+/// suggested when the agent said it hit it, or when the folders the agent knows
+/// about don't fit under it.
 pub(super) fn inotify(
     opts: &DoctorOptions,
     cfg: Option<&AgentConfig>,
@@ -378,7 +488,7 @@ pub(super) fn inotify(
             ),
         );
     };
-    let needed = st
+    let counts = st
         .and_then(|s| s.index.as_ref())
         .map(|i| {
             (
@@ -388,61 +498,149 @@ pub(super) fn inotify(
             )
         })
         .filter(|&(_, _, total)| total > 0);
-
-    let detail = match needed {
-        Some((watched, unwatched, total)) => {
-            if unwatched > 0 {
-                format!(
-                    "{unwatched} of {total} folders have no live watch (limit {limit}): they \
-                     are covered by scheduled rescans, so changes there show up later"
-                )
-            } else if total.saturating_mul(10) > limit.saturating_mul(9) {
-                format!(
-                    "{watched} folders are watched, close to the limit of {limit}: new \
-                     folders will fall back to scheduled rescans"
-                )
-            } else {
-                return Check::ok(
-                    id,
-                    title,
-                    format!("{watched} folders watched; the limit is {limit}"),
-                );
-            }
+    let cause = watch_cause(st);
+    let config_file = quote_path(opts.env.os, &opts.config_path);
+    let in_container = |mut fix: String| {
+        if opts.env.in_container {
+            fix.push_str(
+                "\nin a container this limit belongs to the host: run the command on the host",
+            );
         }
-        None if limit >= 65_536 => {
+        fix
+    };
+    // The sysctl command for `total` folders, or advice when none helps.
+    let sysctl = |total: u64| -> String {
+        match suggested_watches(total, limit) {
+            Some(n) => in_container(format!(
+                "echo fs.inotify.max_user_watches={n} | sudo tee /etc/sysctl.d/90-keepnet.conf && \
+                 sudo sysctl --system"
+            )),
+            None => format!(
+                "the limit ({limit}) is already as high as the kernel allows: narrow `roots` \
+                 under `[index]` in {config_file} to the folders you need"
+            ),
+        }
+    };
+    let cap_advice = |total: u64, cap: usize| {
+        format!(
+            "raise `max_watches` under `[index]` in {config_file} (now {cap}; at least {total} \
+             needed)"
+        )
+    };
+
+    let Some((watched, unwatched, total)) = counts else {
+        if limit >= 65_536 {
             return Check::ok(
                 id,
                 title,
                 format!("the limit is {limit} (no folder count from the agent yet)"),
             );
         }
-        None => format!(
-            "the limit is only {limit}: large folder trees will fall back to scheduled \
-             rescans (the agent hasn't reported how many folders it needs yet)"
-        ),
+        return Check::warn(
+            id,
+            title,
+            format!(
+                "the limit is only {limit}: large folder trees will fall back to scheduled \
+                 rescans (the agent hasn't reported how many folders it needs yet)"
+            ),
+            sysctl(0),
+        );
     };
 
-    let total = needed.map(|n| n.2).unwrap_or(0);
-    let n = suggested_watches(total);
-    let mut fix = format!(
-        "echo fs.inotify.max_user_watches={n} | sudo tee /etc/sysctl.d/90-keepnet.conf && \
-         sudo sysctl --system"
-    );
-    if let Some(cfg) = cfg
-        && total > cfg.index.max_watches as u64
-    {
-        fix.push_str(&format!(
-            "\nalso raise `max_watches` under `[index]` in {} (now {}; at least {total} needed)",
-            quote_path(opts.env.os, &opts.config_path),
-            cfg.index.max_watches
-        ));
-    }
-    if opts.env.in_container {
-        fix.push_str(
-            "\nin a container this limit belongs to the host: run the command on the host",
+    if unwatched == 0 {
+        if total.saturating_mul(10) > limit.saturating_mul(9) {
+            return Check::warn(
+                id,
+                title,
+                format!(
+                    "{watched} folders are watched, close to the limit of {limit}: new folders \
+                     will fall back to scheduled rescans"
+                ),
+                sysctl(total),
+            );
+        }
+        return Check::ok(
+            id,
+            title,
+            format!("{watched} folders watched; the limit is {limit}"),
         );
     }
-    Check::warn(id, title, detail, fix)
+
+    let lead = format!("{unwatched} of {total} folders have no live watch");
+    let rescans = "they are covered by scheduled rescans, so changes there show up later";
+    match cause {
+        WatchCause::Cap => Check::warn(
+            id,
+            title,
+            format!(
+                "{lead}: the agent's own cap (`max_watches` under `[index]`) was reached; \
+                     {rescans}"
+            ),
+            match cfg {
+                Some(c) => cap_advice(total, c.index.max_watches),
+                None => format!(
+                    "raise `max_watches` under `[index]` in {config_file} (at least {total} \
+                         needed)"
+                ),
+            },
+        ),
+        WatchCause::Kernel => {
+            let mut fix = sysctl(total);
+            if let Some(cfg) = cfg
+                && total > cfg.index.max_watches as u64
+            {
+                fix.push_str(&format!(
+                    "\nalso {}",
+                    cap_advice(total, cfg.index.max_watches)
+                ));
+            }
+            let shared = if total.saturating_mul(10) <= limit.saturating_mul(9) {
+                ", which every program of this user shares, so other programs are using most of it"
+            } else {
+                ""
+            };
+            Check::warn(
+                id,
+                title,
+                format!(
+                    "{lead}: the kernel's limit of {limit} watches was reached{shared}; {rescans}"
+                ),
+                fix,
+            )
+        }
+        WatchCause::Unknown if total > limit => {
+            let mut fix = sysctl(total);
+            if let Some(cfg) = cfg
+                && total > cfg.index.max_watches as u64
+            {
+                fix.push_str(&format!(
+                    "\nalso {}",
+                    cap_advice(total, cfg.index.max_watches)
+                ));
+            }
+            Check::warn(
+                id,
+                title,
+                format!(
+                    "{lead}: the {total} folders don't fit under the kernel's limit of {limit}; \
+                     {rescans}"
+                ),
+                fix,
+            )
+        }
+        WatchCause::Unknown => Check::warn(
+            id,
+            title,
+            format!(
+                "{lead}, but not because of the kernel limit ({limit}) or the agent's \
+                 `max_watches` cap: more likely folders this user can't read or network mounts; \
+                 {rescans}"
+            ),
+            "see the index messages under \"Running agent\" above and the agent's log for the \
+             folders affected; check their permissions, and that network mounts are expected to \
+             be rescanned rather than watched",
+        ),
+    }
 }
 
 /// `full_disk_access` (macOS).
@@ -457,6 +655,13 @@ pub(super) fn full_disk_access(opts: &DoctorOptions, st: Option<&AgentStatus>) -
         .home
         .as_deref()
         .and_then(status::probe_full_disk_access);
+    fda_verdict(opts, agent, here)
+}
+
+/// The Full Disk Access verdict from what the running agent recorded and what
+/// this process can read.
+fn fda_verdict(opts: &DoctorOptions, agent: Option<bool>, here: Option<bool>) -> Check {
+    let (id, title) = FULL_DISK_ACCESS;
     let exe = opts
         .env
         .current_exe
@@ -545,4 +750,50 @@ pub(super) fn windows_startup(opts: &DoctorOptions) -> Check {
         title,
         format!("installed as a {}", found.join(" and a ")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doctor::{DoctorEnv, Status};
+    use std::time::Duration;
+
+    fn macos() -> DoctorOptions {
+        let mut env = DoctorEnv::detect();
+        env.os = "macos";
+        DoctorOptions {
+            config_path: "/x/keepnet/agent.toml".into(),
+            timeout: Duration::from_secs(1),
+            env,
+        }
+    }
+
+    #[test]
+    fn full_disk_access_without_the_agents_own_record_follows_this_process() {
+        let opts = macos();
+        let denied = fda_verdict(&opts, None, Some(false));
+        assert_eq!(denied.status, Status::Warn, "{denied:?}");
+        assert!(denied.detail.contains("Terminal"), "{}", denied.detail);
+        assert!(
+            denied
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("Full Disk Access"))
+        );
+
+        let allowed = fda_verdict(&opts, None, Some(true));
+        assert_eq!(allowed.status, Status::Ok, "{allowed:?}");
+        assert!(allowed.detail.contains("Terminal"), "{}", allowed.detail);
+
+        assert_eq!(fda_verdict(&opts, None, None).status, Status::Skip);
+        // What the agent recorded wins over this process.
+        assert_eq!(
+            fda_verdict(&opts, Some(false), Some(true)).status,
+            Status::Fail
+        );
+        assert_eq!(
+            fda_verdict(&opts, Some(true), Some(false)).status,
+            Status::Ok
+        );
+    }
 }

@@ -42,6 +42,8 @@ pub struct DoctorEnv {
     /// Windows: which startup mechanisms exist (`"scheduled task"`,
     /// `"service"`). `None` asks the system when the check runs.
     pub windows_startup: Option<Vec<String>>,
+    /// Linux: where `/proc` is, to read the running agent's user from.
+    pub proc_root: PathBuf,
 }
 
 impl DoctorEnv {
@@ -56,12 +58,32 @@ impl DoctorEnv {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0),
-            in_container: Path::new("/.dockerenv").exists()
-                || Path::new("/run/.containerenv").exists(),
+            in_container: detect_container(),
             current_exe: std::env::current_exe().ok(),
             windows_startup: None,
+            proc_root: PathBuf::from("/proc"),
         }
     }
+}
+
+/// True inside Docker, Podman or Kubernetes.
+fn detect_container() -> bool {
+    if Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+        || std::env::var("KUBERNETES_SERVICE_HOST").is_ok_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    cfg!(target_os = "linux")
+        && std::fs::read_to_string("/proc/1/cgroup")
+            .is_ok_and(|text| cgroup_mentions_container(&text))
+}
+
+/// Whether the text of `/proc/1/cgroup` shows a container runtime.
+fn cgroup_mentions_container(text: &str) -> bool {
+    ["docker", "kubepods", "containerd"]
+        .iter()
+        .any(|name| text.contains(name))
 }
 
 #[derive(Debug, Clone)]
@@ -175,11 +197,11 @@ pub async fn run(opts: &DoctorOptions) -> Report {
     checks.push(config.check);
     let cfg = config.config.as_ref();
 
+    let status = crate::status::read_status(&opts.config_path);
     checks.push(local::config_permissions(opts));
-    checks.push(local::user(opts));
+    checks.push(local::user(opts, status.as_ref()));
     checks.push(local::read_only_paths(opts, cfg));
     checks.extend(net::checks(opts, cfg).await);
-    let status = crate::status::read_status(&opts.config_path);
     checks.push(local::agent_status(opts, status.as_ref()));
     checks.push(local::inotify(opts, cfg, status.as_ref()));
     checks.push(local::full_disk_access(opts, status.as_ref()));
@@ -219,11 +241,29 @@ pub(crate) fn join_command(opts: &DoctorOptions, hub_url: &str, extra: &str) -> 
 }
 
 /// How to get a new join token (the first half of every re-enroll fix).
-pub(crate) const NEW_TOKEN: &str =
-    "create a join token in the hub (Admin > Nodes > Add node), then run";
+pub(crate) const NEW_TOKEN: &str = "create a join token in the hub (Admin > Add a node), then run";
 
 /// The result of loading the config.
 pub(crate) struct LoadedConfig {
     pub check: Check,
     pub config: Option<AgentConfig>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cgroup_mentions_container;
+
+    #[test]
+    fn container_runtimes_show_in_the_cgroup() {
+        assert!(cgroup_mentions_container("12:cpu:/docker/4f2a\n"));
+        assert!(cgroup_mentions_container("0::/kubepods/burstable/pod1\n"));
+        assert!(cgroup_mentions_container(
+            "1:name=systemd:/system.slice/containerd.service\n"
+        ));
+        assert!(!cgroup_mentions_container("0::/init.scope\n"));
+        assert!(!cgroup_mentions_container(
+            "0::/user.slice/user-1000.slice\n"
+        ));
+        assert!(!cgroup_mentions_container(""));
+    }
 }

@@ -739,3 +739,31 @@ pub fn self_signed() -> (tokio_rustls::TlsAcceptor, String) {
         certified.cert.pem(),
     )
 }
+
+/// A self-signed certificate covering exactly `names` (DNS names or IP
+/// addresses): the acceptor for a fake hub and the PEM the agent should
+/// trust. With `expired`, the certificate's validity ended years ago.
+pub fn self_signed_for(names: &[&str], expired: bool) -> (tokio_rustls::TlsAcceptor, String) {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params =
+        rcgen::CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+            .unwrap();
+    if expired {
+        params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    }
+    let cert = params.self_signed(&key).unwrap();
+    let key_der = rustls_pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key_der)
+        .unwrap();
+    (
+        tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+        cert.pem(),
+    )
+}

@@ -172,8 +172,10 @@ async fn dns(opts: &DoctorOptions, t: &Target) -> (Check, Option<Vec<SocketAddr>
 async fn tcp(opts: &DoctorOptions, t: &Target, addrs: &[SocketAddr]) -> (Check, Option<TcpStream>) {
     let (id, title) = HUB_TCP;
     let mut errors: Vec<(SocketAddr, Option<std::io::Error>)> = Vec::new();
+    // One time limit for the whole step, however many addresses there are.
+    let deadline = tokio::time::Instant::now() + opts.timeout;
     for addr in addrs {
-        match tokio::time::timeout(opts.timeout, TcpStream::connect(addr)).await {
+        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
                 return (
                     Check::ok(id, title, format!("connected to {addr}")),
@@ -181,7 +183,10 @@ async fn tcp(opts: &DoctorOptions, t: &Target, addrs: &[SocketAddr]) -> (Check, 
                 );
             }
             Ok(Err(e)) => errors.push((*addr, Some(e))),
-            Err(_) => errors.push((*addr, None)),
+            Err(_) => {
+                errors.push((*addr, None));
+                break; // out of time: the remaining addresses are not tried
+            }
         }
     }
     let hostport = if t.host.contains(':') {
@@ -347,7 +352,13 @@ async fn tls_check(
                     t.host
                 )
             };
-            Check::fail(id, title, detail, enroll_fix("<hub-ca.pem>"))
+            let fix = format!(
+                "{}\nif the hub's certificate comes from a public CA, the hub may not be sending \
+                 its intermediate certificates: give the hub the full chain file (its certificate \
+                 followed by the intermediates) as its certificate",
+                enroll_fix("<hub-ca.pem>")
+            );
+            Check::fail(id, title, detail, fix)
         }
         Some(rustls::Error::InvalidCertificate(
             C::NotValidForName | C::NotValidForNameContext { .. },
