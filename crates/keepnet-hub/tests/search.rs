@@ -2107,3 +2107,173 @@ async fn the_endpoint_folds_accents_and_explains_short_slash_queries() {
     let r = env.search(&[("q", "txt"), ("max_size", "0")]).await;
     assert!(r.hits.is_empty() && !r.truncated);
 }
+
+// --- exclude_hidden --------------------------------------------------------------------------
+
+impl Env {
+    /// A file whose index row carries the hidden flag (as the agent sets it
+    /// for system-hidden files).
+    async fn hidden_file(&self, node: &str, path: &str, mtime: i64) {
+        let (id, path) = (self.ids[node].clone(), path.to_string());
+        self.hub
+            .hub
+            .state()
+            .index
+            .write(move |c| {
+                insert_row(c, &id, &path, EntryKind::File, 1, Some(mtime))?;
+                c.execute(
+                    "UPDATE entries SET flags = flags | 2 WHERE name = ?1 AND parent = ?2",
+                    params![split_path(&path).1, split_path(&path).0],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+async fn hidden_env() -> Env {
+    let env = Env::new(&["node-a"], &["node-b"]).await;
+    let (a, b) = ("node-a", "node-b");
+    env.file(a, "/docs/report.txt", 1, 100).await;
+    env.file(a, "/docs/.report.swp", 1, 110).await; // dotfile
+    env.hidden_file(a, "/docs/report-flagged.txt", 120).await; // hidden flag
+    env.dir(a, "/.cache", 130).await; // dot folder
+    env.file(a, "/.cache/report-cached.txt", 1, 140).await; // inside it
+    env.file(a, "/.cache/deep/report-deeper.txt", 1, 150).await; // deeper
+    env.file(a, "/work/.git/report-in-git.txt", 1, 160).await; // nested dot folder
+    env.file(a, "/work/report.dotted.txt", 1, 170).await; // a dot, but not leading
+    env.file(a, "/C:/Users/alice/report-win.txt", 1, 180).await; // Windows-style path
+    env.file(a, "/C:/Users/alice/.report-win-hidden", 1, 190)
+        .await;
+    env.file(b, "/docs/.report-offline.txt", 1, 200).await;
+    env.file(b, "/docs/report-offline.txt", 1, 210).await;
+    env
+}
+
+#[tokio::test]
+async fn exclude_hidden_leaves_out_dotfiles_flagged_entries_and_dot_folders() {
+    let env = hidden_env().await;
+    let visible = [
+        "node-b:/docs/report-offline.txt",
+        "node-a:/C:/Users/alice/report-win.txt",
+        "node-a:/work/report.dotted.txt",
+        "node-a:/docs/report.txt",
+    ];
+    let r = env
+        .search(&[("q", "report"), ("exclude_hidden", "true")])
+        .await;
+    assert_eq!(paths(&r), visible);
+
+    // Without the flag (or with it false) everything matches.
+    for params in [
+        &[("q", "report")][..],
+        &[("q", "report"), ("exclude_hidden", "false")][..],
+    ] {
+        let r = env.search(params).await;
+        assert_eq!(r.hits.len(), 11, "{params:?}: {:?}", paths(&r));
+    }
+
+    // A query for a dotfile finds it only without the flag.
+    assert_eq!(env.q(".report").await.hits.len(), 3);
+    let r = env
+        .search(&[("q", ".report"), ("exclude_hidden", "true")])
+        .await;
+    assert!(r.hits.is_empty(), "{:?}", paths(&r));
+
+    // Short terms (no trigram index) and a path-only match.
+    let r = env.search(&[("q", "re"), ("exclude_hidden", "true")]).await;
+    assert_eq!(paths(&r), visible, "a short term is a prefix match");
+    assert_eq!(env.q("re").await.hits.len(), 8);
+    let r = env
+        .search(&[("q", "cache"), ("exclude_hidden", "true")])
+        .await;
+    assert!(r.hits.is_empty(), "{:?}", paths(&r));
+    assert_eq!(env.q("cache").await.hits.len(), 3);
+
+    // A filter-only query (newest first) skips them too.
+    let r = env
+        .search(&[("kind", "folder"), ("exclude_hidden", "true")])
+        .await;
+    assert!(r.hits.is_empty());
+    let r = env
+        .search(&[("modified_after", "0"), ("exclude_hidden", "true")])
+        .await;
+    assert_eq!(r.hits.len(), 4, "{:?}", paths(&r));
+}
+
+#[tokio::test]
+async fn exclude_hidden_applies_before_the_limit() {
+    let env = Env::new(&["node-a"], &[]).await;
+    let n = "node-a";
+    // The newest ten matches are hidden; the visible ones are older.
+    for i in 0..10 {
+        env.file(n, &format!("/.hid/report-{i}.txt"), 1, 1_000 + i)
+            .await;
+    }
+    for i in 0..3 {
+        env.file(n, &format!("/docs/report-v{i}.txt"), 1, 10 + i)
+            .await;
+    }
+    let r = env
+        .search(&[("q", "report"), ("exclude_hidden", "true"), ("limit", "3")])
+        .await;
+    assert_eq!(r.hits.len(), 3, "{:?}", paths(&r));
+    assert!(!r.truncated);
+    assert!(r.hits.iter().all(|h| h.entry.path.starts_with("/docs/")));
+    // The same limit without the flag fills up with the hidden ones.
+    let r = env.search(&[("q", "report"), ("limit", "3")]).await;
+    assert!(r.hits.iter().all(|h| h.entry.path.starts_with("/.hid/")));
+    assert!(r.truncated);
+}
+
+#[tokio::test]
+async fn exclude_hidden_gives_the_same_answer_on_every_plan() {
+    let env = hidden_env().await;
+    let nodes: Vec<SearchNode> = [("node-a", true), ("node-b", false)]
+        .iter()
+        .map(|(n, online)| SearchNode {
+            id: env.ids[*n].clone(),
+            name: n.to_string(),
+            online: *online,
+        })
+        .collect();
+    let index = env.hub.hub.state().index.clone();
+    let mut tunings = all_tunings();
+    tunings.push(Tuning::default());
+    for q in ["report", "rep", "re", "docs", "report-win", "work"] {
+        let on = SearchQuery {
+            q: q.into(),
+            exclude_hidden: Some(true),
+            limit: Some(50),
+            ..Default::default()
+        };
+        let off = SearchQuery {
+            exclude_hidden: None,
+            ..on.clone()
+        };
+        for t in &tunings {
+            let all = search_with(&index, &nodes, &off, patient(t.clone()))
+                .await
+                .unwrap();
+            let got = search_with(&index, &nodes, &on, patient(t.clone()))
+                .await
+                .unwrap();
+            let expect: Vec<_> = all
+                .hits
+                .iter()
+                .filter(|h| {
+                    let p = &h.entry.path;
+                    !h.entry.hidden && !p.split('/').any(|s| s.starts_with('.'))
+                })
+                .map(|h| (h.node.clone(), h.entry.path.clone()))
+                .collect();
+            let got: Vec<_> = got
+                .hits
+                .iter()
+                .map(|h| (h.node.clone(), h.entry.path.clone()))
+                .collect();
+            assert_eq!(got, expect, "query {q:?}");
+        }
+    }
+}

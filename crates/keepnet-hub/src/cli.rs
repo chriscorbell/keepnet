@@ -299,6 +299,9 @@ mod tests {
             last_seen_at: seen,
             revoked_at: revoked,
             volumes_json: "[]".into(),
+            home_path: None,
+            start_path: None,
+            places_json: "[]".into(),
         }
     }
 

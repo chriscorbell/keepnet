@@ -11,6 +11,7 @@ pub mod fileops;
 pub mod index;
 pub mod library;
 pub mod nodes;
+pub mod prefs;
 pub mod preview;
 pub mod preview_media;
 pub mod search;
@@ -42,6 +43,7 @@ pub fn router(state: Shared) -> Router {
         .merge(trash::routes())
         .merge(audit::routes())
         .merge(library::routes())
+        .merge(prefs::routes())
         .merge(transfers::routes());
     let json = json.layer(CompressionLayer::new());
 

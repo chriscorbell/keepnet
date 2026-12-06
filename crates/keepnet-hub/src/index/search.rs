@@ -84,7 +84,7 @@
 //! already full of exact/prefix hits found through the name index: the
 //! accent-only match is then left out, and `truncated` says so.
 
-use super::store::{ENTRY_COLS, IndexStore, category_code, row_to_entry};
+use super::store::{ENTRY_COLS, FLAG_HIDDEN, IndexStore, category_code, row_to_entry};
 use crate::db::DbError;
 use keepnet_proto::FileCategory;
 use keepnet_proto::api::{
@@ -738,6 +738,21 @@ struct Filters {
     categories: Option<Vec<i64>>,
     min_size: Option<i64>,
     max_size: Option<i64>,
+    /// Leave out hidden entries and anything inside a dot folder.
+    exclude_hidden: bool,
+}
+
+/// The SQL form of "hidden" (alias `e`): the hidden flag, a name starting
+/// with `.`, or a folder on the way (`parent` holds the whole folder path,
+/// which always starts with `/`) whose name starts with `.`.
+const NOT_HIDDEN_SQL: &str =
+    " AND (e.flags & 2) = 0 AND e.name NOT LIKE '.%' AND e.parent NOT LIKE '%/.%'";
+
+/// [`NOT_HIDDEN_SQL`] for a row read in Rust.
+fn is_hidden(flags: i64, name: &str, parent: &str) -> bool {
+    flags & FLAG_HIDDEN != 0
+        || name.starts_with('.')
+        || parent.split('/').any(|seg| seg.starts_with('.'))
 }
 
 impl Filters {
@@ -750,6 +765,7 @@ impl Filters {
             categories: None,
             min_size: q.min_size.map(clamp),
             max_size: q.max_size.map(clamp),
+            exclude_hidden: q.exclude_hidden == Some(true),
         };
         if !q.kind.is_empty() {
             let mut codes: Vec<i64> = q.kind.iter().map(|k| category_code(*k)).collect();
@@ -783,6 +799,9 @@ impl Filters {
             f.mtime_sql.push_str(&format!(" AND e.mtime <= {v}"));
         }
         f.sql.push_str(&f.mtime_sql.clone());
+        if f.exclude_hidden {
+            f.sql.push_str(NOT_HIDDEN_SQL);
+        }
         f
     }
 
@@ -1352,7 +1371,7 @@ impl Ctx<'_> {
         mut f: impl FnMut(i64, i64, &str, &str) -> bool,
     ) -> rusqlite::Result<WalkEnd> {
         let sql = format!(
-            "SELECT e.id, e.mtime, e.name, e.parent, e.nkey, e.category, e.size \
+            "SELECT e.id, e.mtime, e.name, e.parent, e.nkey, e.category, e.size, e.flags \
              FROM entries e INDEXED BY entries_mtime \
              WHERE e.name <> ''{} ORDER BY e.mtime DESC, e.id",
             self.filters.mtime_sql
@@ -1381,6 +1400,9 @@ impl Ctx<'_> {
             let mtime: Option<i64> = r.get(1)?;
             let name = r.get_ref(2)?.as_str().unwrap_or_default();
             let parent = r.get_ref(3)?.as_str().unwrap_or_default();
+            if self.filters.exclude_hidden && is_hidden(r.get(7)?, name, parent) {
+                continue;
+            }
             if f(id, mtime.unwrap_or(i64::MIN), name, parent) {
                 return Ok(WalkEnd::Done);
             }

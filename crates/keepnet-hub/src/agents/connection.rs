@@ -83,13 +83,29 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
 
     // Record what the agent told us; matches nothing if the node was deleted
     // or revoked since the connection was authenticated.
+    // The folder shortcuts always overwrite the stored ones: an older agent
+    // that sends none clears what an earlier version of it sent.
     let (id, h) = (node.id.clone(), hello.clone());
+    let places = nodes::StoredPlaces::from_hello(&h);
+    let places_json = serde_json::to_string(&places.places).unwrap_or_else(|_| "[]".into());
     let known = state
         .db
         .call(move |c| {
             c.execute(
-                "UPDATE nodes SET os = ?2, arch = ?3, hostname = ?4, agent_version = ?5, last_seen_at = ?6 WHERE id = ?1 AND revoked_at IS NULL",
-                rusqlite::params![id, h.os, h.arch, h.hostname, h.agent_version, now_ms()],
+                "UPDATE nodes SET os = ?2, arch = ?3, hostname = ?4, agent_version = ?5, last_seen_at = ?6, \
+                 home_path = ?7, start_path = ?8, places_json = ?9 \
+                 WHERE id = ?1 AND revoked_at IS NULL",
+                rusqlite::params![
+                    id,
+                    h.os,
+                    h.arch,
+                    h.hostname,
+                    h.agent_version,
+                    now_ms(),
+                    places.home_path,
+                    places.start_path,
+                    places_json
+                ],
             )
         })
         .await;

@@ -12,7 +12,7 @@ use keepnet_proto::agent::{
     AgentEvent, AgentMessage, AgentRequest, AgentResponse, CAP_FS_READ, CAP_FS_WRITE, Hello,
     HubMessage, ResponseFrame, ResponseResult, Welcome,
 };
-use keepnet_proto::{EntryKind, ErrorBody, ErrorCode, FileEntry, Volume, path, routes};
+use keepnet_proto::{EntryKind, ErrorBody, ErrorCode, FileEntry, Place, Volume, path, routes};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,11 @@ pub struct FakeOpts {
     pub index: IndexScript,
     /// Pause before answering a write request (with `with_writes`).
     pub write_delay_ms: u64,
+    /// The hello's `home_path`, `start_path` and `places` (an older agent
+    /// sends none of them).
+    pub home_path: Option<String>,
+    pub start_path: Option<String>,
+    pub places: Vec<Place>,
 }
 
 impl FakeOpts {
@@ -82,6 +87,9 @@ impl Default for FakeOpts {
             read_as_empty: false,
             index: IndexScript::default(),
             write_delay_ms: 0,
+            home_path: None,
+            start_path: None,
+            places: vec![],
         }
     }
 }
@@ -189,9 +197,9 @@ impl FakeAgent {
             hostname: opts.hostname.clone(),
             capabilities: opts.capabilities.clone(),
             read_only_paths: vec![],
-            home_path: None,
-            start_path: None,
-            places: vec![],
+            home_path: opts.home_path.clone(),
+            start_path: opts.start_path.clone(),
+            places: opts.places.clone(),
         });
         within(
             30,

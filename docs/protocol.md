@@ -48,6 +48,22 @@ requests and send index events, and agents with `fs.write` take `write` requests
 (sections below). The hello also lists the agent's `read_only_paths`, so the UI can
 disable writes there up front; the agent enforces them either way.
 
+The hello may also carry where the UI should send people on that machine, all
+optional (an agent that predates them sends none):
+
+- `home_path`: wire path of the agent user's home folder.
+- `start_path`: wire path of the folder the machine opens at (the agent config's
+  `start_path`).
+- `places`: shortcuts for the sidebar, `[{"name":"Documents","path":"/home/alice/Documents","kind":"documents"}]`.
+  `kind` is `home`, `desktop`, `documents`, `downloads`, `pictures`, `music`,
+  `videos` or `custom` (it picks the icon).
+
+The hub normalizes every path (as for any wire path) and drops what is invalid: a
+bad `home_path` or `start_path` is forgotten, a place with a bad path or a blank
+name is left out. Names are trimmed and cut to 100 characters, and only the first 64
+places are kept. Each hello replaces what the node had stored, so an agent that
+sends none clears the old values. They are kept while the node is offline.
+
 ## File bytes
 
 File bytes never travel over the WebSocket. For `read_range` the agent opens the
@@ -383,7 +399,7 @@ for, besides the general ones: `400 invalid_request` for a bad parameter or body
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/v1/nodes` | Every node with its online state, last-seen time, operating system, agent version, revoked flag and volumes. |
+| `GET /api/v1/nodes` | Every node with its online state, last-seen time, operating system, agent version, revoked flag and volumes. Also, from the agent's last hello and kept while it is offline: `home_path` (or `null`), `start_path` (or `null`) and `places` (`[{name, path, kind}]`, empty when there are none). The UI opens a node at the owner's start folder for it ([preferences](#preferences)), else `start_path`, else `home_path`, else `/`. |
 | `GET /api/v1/nodes/{node}/list?path=` | A folder's entries. While the node is offline the listing comes from the index with `cached: true`; a folder the index doesn't hold is `503 node_offline`. At most 2,000,000 entries. |
 | `GET /api/v1/nodes/{node}/stat?path=` | One entry. `404 not_found` if it doesn't exist. |
 | `GET /api/v1/nodes/{node}/raw/{*path}` | The file's bytes, with `Range` support (`206`, or `416 range_not_satisfiable`). Served inline; `?download=1` forces `Content-Disposition: attachment`, and types that could run script are always attachments. A folder is `400 is_a_directory`. |
@@ -415,6 +431,10 @@ recently modified matches. Every whitespace-separated term must occur in the
 entry's path. Results are ranked exact name, name prefix, substring, then path
 match, newest first within each, and include offline nodes marked `online: false`.
 Terms shorter than three characters only match at the start of a name.
+`exclude_hidden=true` leaves out entries with the hidden flag, entries whose name
+starts with `.`, and everything inside a folder whose name starts with `.`. It is
+applied before the limit, so a query still returns up to `limit` visible results.
+It is not a filter by itself: an empty `q` still needs another one.
 
 | Route | Purpose |
 | --- | --- |
@@ -479,6 +499,38 @@ resumes from the last confirmed byte instead of starting over.
 | `POST /api/v1/recent` | Record one: `{node, path, action}` with `opened`, `previewed` or `downloaded` (`204`). |
 | `DELETE /api/v1/recent` | Clear the list (`204`). |
 | `GET /api/v1/audit?action=file.&node=..&result=error&q=..&limit=..&before=..` | The audit log, newest first, with filters (`result` is `ok` or `error`). `limit` is 1 to 500 (default 100); `before` is an entry id, for the next page. The Activity page uses this one. |
+
+### Preferences
+
+The owner's view settings, stored on the hub so they follow them from device to
+device and survive signing out. Types are in `crates/keepnet-proto/src/api/prefs.rs`.
+Changes aren't audited.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/prefs` | `{prefs, updated_at_ms}` for the signed-in user. A user who never changed anything gets the defaults and `updated_at_ms: 0`. |
+| `PATCH /api/v1/prefs` | Changes some of them and answers like `GET`. `400 invalid_request` for a bad body or value; nothing is stored then. |
+
+`prefs` holds:
+
+- `show_hidden` (bool, default `false`): show dotfiles and hidden entries.
+- `theme` (`"dark"` or `"light"`, or `null` for the default, dark).
+- `sort` (`{key: "name" | "size" | "mtime" | "kind", dir: "asc" | "desc"}`, or `null` for name ascending).
+- `default_view` (`"list"` or `"grid"`, or `null` to choose by the folder's contents).
+- `folder_views`: `[{node_id, path, view}]`, the view chosen for single folders, the most recently chosen last.
+- `start_folders`: `{node_id: path}`, the folder each node opens at.
+
+A `PATCH` body has the same fields, all optional. A field that is present replaces
+the stored value, a list or map as a whole; a field that is absent keeps it; `theme`,
+`sort` and `default_view` sent as `null` go back to their defaults. The hub reads,
+merges and writes in one transaction, so two devices changing different settings at
+once keep both.
+
+Checks and limits: paths must be valid wire paths and are stored normalized; a node
+id is 1 to 64 characters. `folder_views` is deduplicated by `(node_id, path)`, the
+last entry for a folder winning, and only the newest 500 are kept (the oldest, at
+the front, are dropped). More than 1,000 `start_folders` is `400 invalid_request`.
+Like any JSON body, a request over 2 MiB is refused with `400 invalid_request`.
 
 ### Admin
 

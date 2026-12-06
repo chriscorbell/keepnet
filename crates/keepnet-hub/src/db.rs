@@ -9,13 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
-/// Migrations in order. Index + 1 is the `user_version` after applying.
+/// Migrations in order. Index + 1 is the `user_version` after applying, so
+/// the list must match the files in `migrations/` in file-number order (a
+/// test checks it) and a migration is never inserted before one that has
+/// already shipped.
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_index.sql"),
     include_str!("../migrations/0003_previews.sql"),
     include_str!("../migrations/0004_files.sql"),
     include_str!("../migrations/0005_transfers.sql"),
+    include_str!("../migrations/0006_prefs_places.sql"),
 ];
 
 const POOL_SIZE: usize = 4;
@@ -133,6 +137,30 @@ pub fn is_unique_violation(e: &rusqlite::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrations_are_registered_in_file_order() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sql"))
+            .collect();
+        files.sort();
+        assert_eq!(
+            files.len(),
+            MIGRATIONS.len(),
+            "every file in migrations/ is listed in MIGRATIONS"
+        );
+        for (file, sql) in files.iter().zip(MIGRATIONS) {
+            assert_eq!(
+                &std::fs::read_to_string(file).unwrap(),
+                sql,
+                "{} is in the wrong place in MIGRATIONS",
+                file.display()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn migrates_and_is_wal() {

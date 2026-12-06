@@ -5,7 +5,7 @@ use crate::db::Db;
 use crate::error::ApiErr;
 use crate::util::{now_ms, random_token, sha256_hex};
 use keepnet_proto::api::NodeSummary;
-use keepnet_proto::{ErrorBody, ErrorCode, Volume, path};
+use keepnet_proto::{ErrorBody, ErrorCode, Place, Volume, path};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 /// Join tokens live one hour by default and work once.
@@ -25,9 +25,68 @@ pub struct NodeRow {
     pub last_seen_at: Option<i64>,
     pub revoked_at: Option<i64>,
     pub volumes_json: String,
+    pub home_path: Option<String>,
+    pub start_path: Option<String>,
+    pub places_json: String,
 }
 
-const COLS: &str = "id, name, os, arch, hostname, agent_version, enrolled_at, last_seen_at, revoked_at, volumes_json";
+const COLS: &str = "id, name, os, arch, hostname, agent_version, enrolled_at, last_seen_at, revoked_at, volumes_json, home_path, start_path, places_json";
+
+/// Most places stored per node; the rest of an agent's list is dropped.
+pub const MAX_PLACES: usize = 64;
+/// Longest place name (in characters) kept.
+pub const MAX_PLACE_NAME_CHARS: usize = 100;
+/// Longest path (in bytes) kept for a home, start or place path.
+pub const MAX_PLACE_PATH_BYTES: usize = 4096;
+
+/// What an agent's hello says about where to start, checked for storing:
+/// paths normalized, bad ones dropped (a bad `home_path` or `start_path`
+/// becomes none, a bad place is left out), names trimmed and cut to
+/// [`MAX_PLACE_NAME_CHARS`], at most [`MAX_PLACES`] places.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredPlaces {
+    pub home_path: Option<String>,
+    pub start_path: Option<String>,
+    pub places: Vec<Place>,
+}
+
+fn clean_path(raw: &str) -> Option<String> {
+    if raw.len() > MAX_PLACE_PATH_BYTES {
+        return None;
+    }
+    path::normalize(raw).ok()
+}
+
+impl StoredPlaces {
+    pub fn from_hello(h: &keepnet_proto::agent::Hello) -> StoredPlaces {
+        let mut places: Vec<Place> = Vec::new();
+        for p in &h.places {
+            if places.len() >= MAX_PLACES {
+                break;
+            }
+            let name: String = p
+                .name
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_PLACE_NAME_CHARS)
+                .collect();
+            let (Some(path), false) = (clean_path(&p.path), name.is_empty()) else {
+                continue;
+            };
+            places.push(Place {
+                name,
+                path,
+                kind: p.kind,
+            });
+        }
+        StoredPlaces {
+            home_path: h.home_path.as_deref().and_then(clean_path),
+            start_path: h.start_path.as_deref().and_then(clean_path),
+            places,
+        }
+    }
+}
 
 impl NodeRow {
     fn from_row(r: &Row<'_>) -> rusqlite::Result<NodeRow> {
@@ -42,6 +101,9 @@ impl NodeRow {
             last_seen_at: r.get(7)?,
             revoked_at: r.get(8)?,
             volumes_json: r.get(9)?,
+            home_path: r.get(10)?,
+            start_path: r.get(11)?,
+            places_json: r.get(12)?,
         })
     }
 
@@ -66,9 +128,9 @@ impl NodeRow {
             writable: false,
             read_only_paths: Vec::new(),
             transfers: false,
-            home_path: None,
-            start_path: None,
-            places: Vec::new(),
+            home_path: self.home_path.clone(),
+            start_path: self.start_path.clone(),
+            places: serde_json::from_str::<Vec<Place>>(&self.places_json).unwrap_or_default(),
         }
     }
 }

@@ -457,3 +457,104 @@ async fn hello_updates_the_node_and_stores_volumes() {
     assert!(n.last_seen_ms.unwrap() > before.enrolled_at_ms - 1);
     hub.shutdown().await;
 }
+
+fn place(name: &str, path: &str, kind: keepnet_proto::PlaceKind) -> keepnet_proto::Place {
+    keepnet_proto::Place {
+        name: name.into(),
+        path: path.into(),
+        kind,
+    }
+}
+
+#[tokio::test]
+async fn hello_stores_places_and_an_older_agent_clears_them() {
+    use keepnet_proto::PlaceKind;
+    let hub = Hub::start().await;
+    let cookie = hub.setup_owner().await;
+    let a = hub.enroll(&cookie, Some("node-a")).await;
+    let root = tempfile::tempdir().unwrap();
+
+    let before = nodes(&hub, &cookie).await.remove(0);
+    assert_eq!(before.home_path, None);
+    assert_eq!(before.start_path, None);
+    assert!(before.places.is_empty());
+
+    let opts = FakeOpts {
+        home_path: Some("/home//alice/".into()),
+        start_path: Some("/srv/data".into()),
+        places: vec![
+            place("Home", "/home/alice", PlaceKind::Home),
+            place(
+                "  Documents ",
+                "/home/alice/Documents/",
+                PlaceKind::Documents,
+            ),
+            place("Relative", "home/alice", PlaceKind::Custom),
+            place("Traversal", "/home/../etc", PlaceKind::Custom),
+            place("   ", "/srv/blank", PlaceKind::Custom),
+            place("Data", "/srv/data", PlaceKind::Custom),
+        ],
+        ..FakeOpts::default()
+    };
+    let agent = FakeAgent::connect(&hub, &a.credential, root.path(), opts).await;
+    let n = nodes(&hub, &cookie).await.remove(0);
+    assert_eq!(n.home_path.as_deref(), Some("/home/alice"));
+    assert_eq!(n.start_path.as_deref(), Some("/srv/data"));
+    assert_eq!(
+        n.places,
+        [
+            place("Home", "/home/alice", PlaceKind::Home),
+            place("Documents", "/home/alice/Documents", PlaceKind::Documents),
+            place("Data", "/srv/data", PlaceKind::Custom),
+        ],
+        "paths are normalized, names trimmed, invalid entries dropped"
+    );
+
+    // Offline: kept.
+    agent.close();
+    eventually(5, "offline", || {
+        !hub.hub.state().agents.is_online(&a.node_id)
+    })
+    .await;
+    let n = nodes(&hub, &cookie).await.remove(0);
+    assert!(!n.online);
+    assert_eq!(n.home_path.as_deref(), Some("/home/alice"));
+    assert_eq!(n.start_path.as_deref(), Some("/srv/data"));
+    assert_eq!(n.places.len(), 3);
+
+    // Back with an older agent that sends none: the stale values go.
+    let agent = FakeAgent::connect(&hub, &a.credential, root.path(), FakeOpts::default()).await;
+    let n = nodes(&hub, &cookie).await.remove(0);
+    assert_eq!(n.home_path, None);
+    assert_eq!(n.start_path, None);
+    assert!(n.places.is_empty());
+    drop(agent);
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn hello_places_are_capped_and_bad_paths_dropped() {
+    use keepnet_proto::PlaceKind;
+    let hub = Hub::start().await;
+    let cookie = hub.setup_owner().await;
+    let a = hub.enroll(&cookie, Some("node-a")).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut places: Vec<_> = (0..100)
+        .map(|i| place(&format!("p{i}"), &format!("/p/{i}"), PlaceKind::Custom))
+        .collect();
+    places[0].name = "n".repeat(500);
+    let opts = FakeOpts {
+        home_path: Some("not-absolute".into()),
+        start_path: Some("/a/../b".into()),
+        places,
+        ..FakeOpts::default()
+    };
+    let _agent = FakeAgent::connect(&hub, &a.credential, root.path(), opts).await;
+    let n = nodes(&hub, &cookie).await.remove(0);
+    assert_eq!(n.home_path, None);
+    assert_eq!(n.start_path, None);
+    assert_eq!(n.places.len(), 64);
+    assert_eq!(n.places[0].name.chars().count(), 100);
+    assert_eq!(n.places[63].path, "/p/63");
+    hub.shutdown().await;
+}
