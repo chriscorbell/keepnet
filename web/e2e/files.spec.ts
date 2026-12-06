@@ -210,7 +210,17 @@ test("an upload that clashes asks: Keep both numbers the name, Replace trashes t
   await expect(dialog).toBeVisible();
   await dialog.getByRole("button", { name: "Replace", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect.poll(() => readFileSync(existing, "utf8")).toBe("third, longer replacement\n");
+  // Replace moves the old file to the trash before the new one takes its name, so the
+  // name can be missing for a moment: read it as empty until it's there.
+  await expect
+    .poll(() => {
+      try {
+        return readFileSync(existing, "utf8");
+      } catch {
+        return "";
+      }
+    })
+    .toBe("third, longer replacement\n");
   expect(readFileSync(numbered, "utf8")).toBe("second\n");
 
   await expect
