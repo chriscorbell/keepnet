@@ -15,6 +15,10 @@ pub fn routes() -> Router<Shared> {
     Router::new().route(keepnet_proto::routes::SEARCH, get(search_index))
 }
 
+/// The palette aborts the request of every earlier keystroke. The server
+/// drops this handler's future when the client disconnects, and dropping the
+/// search future stops its database work (see `index::search`), so abandoned
+/// searches don't pile up on the shared readers.
 async fn search_index(
     State(state): State<Shared>,
     ApiQuery(query): ApiQuery<SearchQuery>,

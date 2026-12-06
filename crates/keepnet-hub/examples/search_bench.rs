@@ -6,7 +6,10 @@
 //! ```
 //!
 //! Prefer `scripts/bench-search.sh`, which also keeps SQLite's temporary
-//! files next to the database. An existing `db-path` is reused as is.
+//! files next to the database. An existing `db-path` is reused (the run fails
+//! when it is empty or from another schema version, so a stale file can't
+//! pass for a benchmark); a new one is generated into `<db-path>.tmp` and
+//! renamed when complete, so an interrupted run leaves no half-built file.
 //!
 //! The generator writes `entries` rows with triggers and secondary indexes
 //! dropped (fast), then recreates them from the SQL the hub itself created
@@ -15,7 +18,7 @@
 
 use keepnet_hub::index::IndexStore;
 use keepnet_hub::index::search::{SearchNode, search};
-use keepnet_hub::index::store::{category_code, ext_of, kind_code};
+use keepnet_hub::index::store::{SCHEMA_VERSION, category_code, ext_of, kind_code};
 use keepnet_proto::api::{SearchQuery, SearchResponse};
 use keepnet_proto::{EntryKind, FileCategory};
 use rusqlite::{Connection, params};
@@ -284,6 +287,8 @@ enum Area {
     Docs,
     Downloads,
     Deep,
+    /// Names with accents and other scripts (decomposed on the macOS node).
+    Intl,
 }
 
 fn photo_unit(em: &mut Em, base: &str) {
@@ -565,6 +570,74 @@ fn docs_unit(em: &mut Em, base: &str) {
     }
 }
 
+/// `s` with accented Latin letters written as a letter plus a combining
+/// mark, the way macOS stores file names.
+fn decompose(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        let (base, mark) = match c {
+            'é' => ('e', '\u{301}'),
+            'è' => ('e', '\u{300}'),
+            'ê' => ('e', '\u{302}'),
+            'ë' => ('e', '\u{308}'),
+            'É' => ('E', '\u{301}'),
+            'ü' => ('u', '\u{308}'),
+            'û' => ('u', '\u{302}'),
+            'ö' => ('o', '\u{308}'),
+            'ô' => ('o', '\u{302}'),
+            'ä' => ('a', '\u{308}'),
+            'å' => ('a', '\u{30a}'),
+            'Å' => ('A', '\u{30a}'),
+            'ï' => ('i', '\u{308}'),
+            'ñ' => ('n', '\u{303}'),
+            'ç' => ('c', '\u{327}'),
+            c => {
+                out.push(c);
+                continue;
+            }
+        };
+        out.push(base);
+        out.push(mark);
+    }
+    out
+}
+
+fn intl_unit(em: &mut Em, base: &str) {
+    const TOPICS: &[&str] = &[
+        "Crème brûlée",
+        "Résumé",
+        "Café notes",
+        "Ångström",
+        "Münchner Notizen",
+        "Élan vital",
+        "Señor",
+        "naïve",
+        "Zoë",
+        "日本語のメモ",
+        "Привет",
+        "Éclair",
+    ];
+    let mac = em.nkey == 3;
+    let spell = |s: &str| if mac { decompose(s) } else { s.to_string() };
+    let t = em.recent();
+    let topic = TOPICS[em.rng.below(TOPICS.len())];
+    let Some(dir) = em.fresh_dir(base, &spell(topic), t) else {
+        return;
+    };
+    for _ in 0..em.rng.range(3, 20) {
+        if em.full() {
+            return;
+        }
+        let ext = ["pdf", "docx", "txt", "jpg", "md"][em.rng.below(5)];
+        let word = TOPICS[em.rng.below(TOPICS.len())];
+        let name = format!("{} {}.{ext}", spell(word), em.counter);
+        em.counter += 1;
+        let size = em.size(200e3, 1.4);
+        let mt = em.recent();
+        em.file(&dir, &name, size, mt);
+    }
+}
+
 fn downloads_unit(em: &mut Em, base: &str) {
     for _ in 0..em.rng.range(10, 60) {
         if em.full() {
@@ -643,6 +716,7 @@ const PROFILES: &[Profile] = &[
             (Area::Docs, "/home/alex/Documents", 15),
             (Area::Downloads, "/home/alex/Downloads", 8),
             (Area::Deep, "/home/alex/archive", 9),
+            (Area::Intl, "/home/alex/Documents/International", 3),
         ],
     },
     Profile {
@@ -654,6 +728,7 @@ const PROFILES: &[Profile] = &[
             (Area::Media, "/srv/media", 8),
             (Area::Docs, "/srv/docs", 12),
             (Area::Deep, "/srv/backup", 24),
+            (Area::Intl, "/srv/docs/international", 3),
         ],
     },
     Profile {
@@ -665,6 +740,7 @@ const PROFILES: &[Profile] = &[
             (Area::Docs, "/Users/sam/Documents", 20),
             (Area::Downloads, "/Users/sam/Downloads", 10),
             (Area::Music, "/Users/sam/Music", 10),
+            (Area::Intl, "/Users/sam/Documents/International", 6),
         ],
     },
     Profile {
@@ -695,6 +771,7 @@ const PROFILES: &[Profile] = &[
             (Area::Music, "/C:/Users/pat/Music", 10),
             (Area::Projects, "/D:/projects", 20),
             (Area::Deep, "/D:/backup", 10),
+            (Area::Intl, "/C:/Users/pat/Documents/International", 3),
         ],
     },
 ];
@@ -800,6 +877,7 @@ fn generate(path: &Path, total: u64, now: i64) -> anyhow::Result<()> {
                 Area::Docs => docs_unit(&mut em, base),
                 Area::Downloads => downloads_unit(&mut em, base),
                 Area::Deep => deep_unit(&mut em, base),
+                Area::Intl => intl_unit(&mut em, base),
             }
         }
         done += budget + 1 - em.left;
@@ -854,6 +932,43 @@ fn generate(path: &Path, total: u64, now: i64) -> anyhow::Result<()> {
     let got = schema_objects(&Connection::open(path)?);
     anyhow::ensure!(want == got, "generated schema differs from the hub's");
     Ok(())
+}
+
+/// Refuses a database that isn't a usable benchmark input.
+fn check_reusable(path: &Path) -> anyhow::Result<()> {
+    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| anyhow::anyhow!("{} can't be opened: {e}", path.display()))?;
+    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    anyhow::ensure!(
+        version == SCHEMA_VERSION,
+        "{} has schema version {version}, this hub uses {SCHEMA_VERSION}; delete it to regenerate",
+        path.display()
+    );
+    let n: i64 = c
+        .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+        .map_err(|e| anyhow::anyhow!("{} has no entries table: {e}", path.display()))?;
+    anyhow::ensure!(
+        n > 0,
+        "{} has no entries (an interrupted run?); delete it to regenerate",
+        path.display()
+    );
+    Ok(())
+}
+
+fn remove_db_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+}
+
+fn remove_db_files_but_main(path: &Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
 }
 
 // --- Queries ----------------------------------------------------------------------------
@@ -1006,6 +1121,51 @@ fn suite(rare: &[String], now: i64) -> Vec<Case> {
     v.push(with(qs("filtered", "a"), "folders", |q| {
         q.kind = vec![FileCategory::Folder]
     }));
+    // A common term with a filter that leaves a sliver of its matches: the
+    // newest-first walk can't find them, so the search has to read them all.
+    v.push(with(qs("selective filter", "report"), "node-e", |q| {
+        q.node = vec!["node-e".into()]
+    }));
+    v.push(with(qs("selective filter", "notes"), ">2 GB", |q| {
+        q.min_size = Some(2_000_000_000)
+    }));
+    v.push(with(qs("selective filter", "config"), "before 2021", |q| {
+        q.modified_before = Some(now - 5 * 365 * DAY_MS)
+    }));
+    v.push(with(qs("selective filter", "photo"), "archives", |q| {
+        q.kind = vec![FileCategory::Archive]
+    }));
+    v.push(with(qs("selective filter", "re"), "node-e", |q| {
+        q.node = vec!["node-e".into()]
+    }));
+    v.push(with(qs("selective filter", "invoice"), "tiny files", |q| {
+        q.max_size = Some(1_000)
+    }));
+    // Accented names, precomposed and decomposed (macOS), and queries that
+    // spell them either way.
+    for q in [
+        "creme",
+        "Crème brûlée",
+        "resume",
+        "résumé",
+        "eclair",
+        "angstrom",
+        "munchner notizen",
+        "e",
+        "é",
+        "el",
+        "日本語",
+    ] {
+        v.push(qs("non-ASCII", q));
+    }
+    v.push(with(
+        qs("non-ASCII", "re\u{301}sume\u{301}"),
+        "decomposed",
+        |_| {},
+    ));
+    v.push(with(qs("non-ASCII", "cafe"), "node-c", |q| {
+        q.node = vec!["node-c".into()]
+    }));
     v.push(with(qs("filter only", ""), "video", |q| {
         q.kind = vec![FileCategory::Video]
     }));
@@ -1092,11 +1252,21 @@ fn main() -> anyhow::Result<()> {
 
     let mut gen_secs = None;
     if db.exists() {
+        check_reusable(&db)?;
         eprintln!("reusing {}", db.display());
     } else {
         eprintln!("generating {entries} entries into {}", db.display());
+        // Build next to the final name and rename when complete: a run that
+        // is interrupted leaves no half-built database that a later run would
+        // reuse.
+        let mut tmp = db.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        remove_db_files(&tmp);
         let t = Instant::now();
-        generate(&db, entries, now)?;
+        generate(&tmp, entries, now)?;
+        remove_db_files_but_main(&tmp);
+        std::fs::rename(&tmp, &db)?;
         gen_secs = Some(t.elapsed().as_secs_f64());
     }
 
@@ -1173,6 +1343,33 @@ fn main() -> anyhow::Result<()> {
             per_case.push((i, times, last.unwrap()));
         }
 
+        // Four searches at once (the palette on several tabs, or a slow
+        // client): two that read a lot and two that don't. Only two searches
+        // read at a time, so the others wait for a place: times are per
+        // search, as the client sees them.
+        let mixed: Vec<Case> = vec![
+            qs("4 concurrent", "pdf"),
+            qs("4 concurrent", "report"),
+            qs("4 concurrent", "projects src"),
+            with(qs("4 concurrent", "config"), "node-a", |q| {
+                q.node = vec!["node-a".into()]
+            }),
+        ];
+        let mut concurrent: Vec<f64> = Vec::new();
+        for _ in 0..rounds {
+            let mut set = tokio::task::JoinSet::new();
+            for c in &mixed {
+                let (index, nodes, query) = (index.clone(), nodes.clone(), c.query.clone());
+                set.spawn(async move {
+                    let t = Instant::now();
+                    search(&index, &nodes, &query).await.map(|_| t.elapsed())
+                });
+            }
+            while let Some(r) = set.join_next().await {
+                concurrent.push(r??.as_secs_f64() * 1000.0);
+            }
+        }
+
         println!("\n## search_bench: {total} entries, {rounds} timed rounds per query\n");
         let size = std::fs::metadata(&db)?.len();
         let wal = std::fs::metadata(format!("{}-wal", db.display()))
@@ -1202,6 +1399,8 @@ fn main() -> anyhow::Result<()> {
             kinds.entry(c.kind).or_default().extend(times);
             all.extend(times);
         }
+        all.extend(&concurrent);
+        kinds.entry("4 concurrent").or_default().extend(&concurrent);
         println!("\n| type | samples | p50 ms | p95 ms | max ms |");
         println!("|---|---:|---:|---:|---:|");
         let line = |name: &str, v: &mut Vec<f64>| {

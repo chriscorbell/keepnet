@@ -893,6 +893,50 @@ fn build_rows(seed: u64, n: usize) -> Vec<Row> {
     rows
 }
 
+/// Names that only agree with a plain query after folding accents (precomposed
+/// and decomposed), spread over the nodes. Few enough that no query on them
+/// fills a page.
+fn accent_rows() -> Vec<Row> {
+    let names = [
+        "Crème brûlée.txt",
+        "creme.txt",
+        "CRÈME",
+        "re\u{301}sume\u{301}.pdf",
+        "résumé final.txt",
+        "RÉSUMÉ",
+        "Élan.md",
+        "e\u{301}lan vital.md",
+        "élan",
+        "ÉCLAIR report.txt",
+        "Eclair",
+        "naïve-notes.txt",
+        "Ångström photo.jpg",
+        "Éa",
+        "ea",
+    ];
+    let mut rows = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        for node in 0..3usize {
+            if (i + node) % 2 == 1 {
+                continue;
+            }
+            rows.push(Row {
+                node,
+                parent: ["/", "/docs", "/Café/docs"][(i + node) % 3].to_string(),
+                name: name.to_string(),
+                kind: if i % 5 == 0 {
+                    EntryKind::Dir
+                } else {
+                    EntryKind::File
+                },
+                size: (i as i64 + 1) * 1000,
+                mtime: Some(1_000 + (i * 7 + node * 3) as i64 * 100),
+            });
+        }
+    }
+    rows
+}
+
 fn model_class(q_terms: &[String], q_full: &str, row: &Row) -> Option<MatchKind> {
     let name = fold(&row.name);
     let path = fold(&format!("{}/{}", row.parent, row.name));
@@ -925,8 +969,9 @@ async fn engine_matches_a_brute_force_model() {
             online: i == 0,
         })
         .collect();
-    let rows = build_rows(7, 1500);
+    let mut rows = build_rows(7, 1500);
     assert!(rows.len() > 1000);
+    rows.extend(accent_rows());
     {
         let rows = rows.clone();
         index
@@ -985,6 +1030,47 @@ async fn engine_matches_a_brute_force_model() {
         "ort",
         "arch",
     ];
+    // Accented names. Each matches fewer rows than a page holds, so the
+    // plans must agree exactly.
+    let accent_texts = [
+        "creme",
+        "Crème",
+        "cr",
+        "crème brûlée",
+        "e",
+        "é",
+        "É",
+        "el",
+        "elan",
+        "élan",
+        "e\u{301}lan",
+        "resume",
+        "résumé",
+        "re\u{301}sume\u{301}",
+        "eclair",
+        "eclair report",
+        "ea",
+        "éa",
+        "cafe docs",
+        "angstrom",
+        "naive",
+        "ive-notes",
+    ];
+    for t in accent_texts {
+        queries.push(SearchQuery {
+            q: t.into(),
+            limit: Some(200),
+            ..Default::default()
+        });
+        queries.push(SearchQuery {
+            q: t.into(),
+            node: vec!["node-1".into()],
+            kind: vec![FileCategory::Document, FileCategory::Folder],
+            min_size: Some(2_000),
+            limit: Some(200),
+            ..Default::default()
+        });
+    }
     for t in texts {
         queries.push(SearchQuery {
             q: t.into(),
@@ -1052,10 +1138,24 @@ async fn engine_matches_a_brute_force_model() {
             force_sorted: true,
             ..Default::default()
         },
-        // A walk budget and sample size of a few rows: the walk still
-        // finds dense terms exactly.
+        // A small walk budget: the walk finds dense terms exactly, and
+        // gives up on the others, which the scan then answers.
         Tuning {
             threshold: Some(1500),
+            ..Default::default()
+        },
+        Tuning {
+            threshold: Some(1),
+            ..Default::default()
+        },
+        Tuning {
+            threshold: Some(40),
+            ..Default::default()
+        },
+        Tuning {
+            threshold: Some(300),
+            force_sorted: false,
+            force_scan: false,
             ..Default::default()
         },
     ];
@@ -1149,7 +1249,7 @@ async fn engine_matches_a_brute_force_model() {
 }
 
 #[tokio::test]
-async fn a_sample_is_valid_and_says_so() {
+async fn a_walk_that_gives_up_still_finds_the_old_matches_exactly() {
     let dir = tempfile::tempdir().unwrap();
     let index = IndexStore::open(&dir.path().join("index.db")).unwrap();
     let nodes = vec![SearchNode {
@@ -1158,8 +1258,7 @@ async fn a_sample_is_valid_and_says_so() {
         online: true,
     }];
     // The matching rows are the oldest ones (the last 1000 rows are "hay"),
-    // so a newest-first walk can't find them within its budget and the
-    // search samples instead.
+    // so a newest-first walk can't find them within its budget.
     index
         .write(|c| {
             let tx = c.transaction()?;
@@ -1188,19 +1287,203 @@ async fn a_sample_is_valid_and_says_so() {
         ..Default::default()
     };
     // Matches (2000) are far above the threshold; the newest 1000 rows are
-    // "hay", more than the walk may visit.
+    // "hay", more than the walk may visit. The scan that follows reads every
+    // match: the answer is exact, with nothing to apologize for.
     let r = search_with(&index, &nodes, &q, tuning).await.unwrap();
-    assert_eq!(r.hits.len(), 10);
+    let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
+    assert_eq!(names.first(), Some(&"needle-1999.txt"));
+    assert_eq!(names.len(), 10);
     assert!(r.truncated);
-    assert!(r.hits.iter().all(|h| h.entry.name.starts_with("needle-")));
-    assert!(r.note.as_deref().unwrap().contains("newest may be missing"));
-    // The sample is sorted newest first.
+    assert!(r.note.is_none(), "{:?}", r.note);
     let times: Vec<_> = r.hits.iter().map(|h| h.entry.mtime_ms.unwrap()).collect();
     assert!(times.windows(2).all(|w| w[0] >= w[1]));
-    // Unconstrained, the same search is exact and has no note.
-    let r = search(&index, &nodes, &q).await.unwrap();
-    assert!(r.note.is_none());
-    assert_eq!(r.hits[0].entry.name, "needle-1999.txt");
+    let r2 = search(&index, &nodes, &q).await.unwrap();
+    assert_eq!(r2.hits, r.hits);
+}
+
+/// A tiny index with a node for every id in `ids`.
+struct Mini {
+    index: IndexStore,
+    nodes: Vec<SearchNode>,
+    _dir: tempfile::TempDir,
+}
+
+impl Mini {
+    fn new(names: &[&str]) -> Mini {
+        let dir = tempfile::tempdir().unwrap();
+        let index = IndexStore::open(&dir.path().join("index.db")).unwrap();
+        let nodes = names
+            .iter()
+            .map(|n| SearchNode {
+                id: format!("id-{n}"),
+                name: n.to_string(),
+                online: true,
+            })
+            .collect();
+        Mini {
+            index,
+            nodes,
+            _dir: dir,
+        }
+    }
+
+    /// `(node, path, size, mtime)`, all files.
+    async fn files(&self, rows: Vec<(String, String, i64, i64)>) {
+        self.index
+            .write(move |c| {
+                let tx = c.transaction()?;
+                for (node, path, size, mtime) in &rows {
+                    insert_row(
+                        &tx,
+                        &format!("id-{node}"),
+                        path,
+                        EntryKind::File,
+                        *size,
+                        Some(*mtime),
+                    )?;
+                }
+                tx.commit()
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn run(&self, q: &SearchQuery, tuning: Tuning) -> SearchResponse {
+        search_with(&self.index, &self.nodes, q, tuning)
+            .await
+            .unwrap()
+    }
+
+    /// Every way the engine can run `q`, which must all agree. Returns the
+    /// default plan's answer.
+    async fn all_ways(&self, q: &SearchQuery) -> SearchResponse {
+        let first = self.run(q, patient(Tuning::default())).await;
+        for t in all_tunings() {
+            let t = patient(t);
+            let r = self.run(q, t.clone()).await;
+            assert_eq!(r.hits, first.hits, "{q:?} with {t:?}");
+            assert_eq!(r.truncated, first.truncated, "{q:?} with {t:?}");
+            assert_eq!(r.note, first.note, "{q:?} with {t:?}");
+        }
+        first
+    }
+}
+
+/// Lets a scan run as long as it needs (a debug build is slow, and these tests
+/// are about what the answer is, not how quickly it comes).
+fn patient(mut t: Tuning) -> Tuning {
+    t.scan_slice = Some(std::time::Duration::from_secs(30));
+    t
+}
+
+fn all_tunings() -> Vec<Tuning> {
+    vec![
+        Tuning {
+            force_scan: true,
+            ..Default::default()
+        },
+        Tuning {
+            force_sorted: true,
+            ..Default::default()
+        },
+        // The walk gives up at once, then the scan answers.
+        Tuning {
+            threshold: Some(1),
+            ..Default::default()
+        },
+        Tuning {
+            threshold: Some(40),
+            ..Default::default()
+        },
+    ]
+}
+
+fn sq(q: &str) -> SearchQuery {
+    SearchQuery {
+        q: q.into(),
+        ..Default::default()
+    }
+}
+
+fn hit_names(r: &SearchResponse) -> Vec<&str> {
+    r.hits.iter().map(|h| h.entry.name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn selective_filters_survive_a_common_term() {
+    let m = Mini::new(&["big", "small"]);
+    // 40,000 newer matches on one node, 5 older ones on another.
+    let mut rows: Vec<(String, String, i64, i64)> = (0..40_000i64)
+        .map(|i| {
+            (
+                "big".to_string(),
+                format!("/b{}/alpha-{i}.txt", i % 50),
+                1,
+                1_000_000 + i,
+            )
+        })
+        .collect();
+    rows.extend((0..5i64).map(|k| ("small".to_string(), format!("/s/alpha-small-{k}.txt"), 1, k)));
+    m.files(rows).await;
+    let want: Vec<String> = (0..5)
+        .rev()
+        .map(|k| format!("alpha-small-{k}.txt"))
+        .collect();
+    for text in ["alpha", "al", "alp", "alpha-small"] {
+        let mut q = sq(text);
+        q.node = vec!["small".into()];
+        let r = m.run(&q, patient(Tuning::default())).await;
+        assert_eq!(hit_names(&r), want, "{text}");
+        assert!(!r.truncated, "{text}");
+        assert!(
+            r.note.as_deref().is_none_or(|n| n.contains("start")),
+            "{text}"
+        );
+    }
+    // Other filters, same story: the rows that pass are old, the term is common.
+    let mut q = sq("alpha");
+    q.max_size = Some(0);
+    assert!(m.run(&q, patient(Tuning::default())).await.hits.is_empty());
+    let mut q = sq("alpha");
+    q.modified_before = Some(10);
+    let r = m.run(&q, patient(Tuning::default())).await;
+    assert_eq!(hit_names(&r), want);
+    assert!(!r.truncated);
+}
+
+#[tokio::test]
+async fn a_rare_size_filter_over_a_common_term_finds_every_match() {
+    let m = Mini::new(&["node-a"]);
+    // 30,000 matches; the 60 big ones are the oldest.
+    let rows: Vec<(String, String, i64, i64)> = (0..30_000i64)
+        .map(|i| {
+            (
+                "node-a".to_string(),
+                format!("/d{}/common-{i}.dat", i % 30),
+                if i < 60 { 5_000_000 } else { 10 },
+                i,
+            )
+        })
+        .collect();
+    m.files(rows).await;
+    for text in ["common", "comm"] {
+        let mut q = sq(text);
+        q.min_size = Some(1_000_000);
+        q.limit = Some(100);
+        let r = m.all_ways(&q).await;
+        assert_eq!(r.hits.len(), 60, "{text}");
+        assert!(!r.truncated, "{text}");
+        assert!(r.note.is_none(), "{text}: {:?}", r.note);
+        assert!(r.hits.iter().all(|h| h.entry.size >= 1_000_000));
+        assert_eq!(r.hits[0].entry.name, "common-59.dat");
+    }
+    // A folder of the same words (path matches) behaves the same.
+    let mut q = sq("d7 common");
+    q.min_size = Some(1_000_000);
+    let r = m.all_ways(&q).await;
+    assert_eq!(hit_names(&r), ["common-37.dat", "common-7.dat"]);
+    assert_eq!(kinds(&r), [MatchKind::Path, MatchKind::Path]);
+    assert!(!r.truncated);
 }
 
 #[tokio::test]
@@ -1291,4 +1574,427 @@ async fn a_common_term_walks_newest_first_and_stays_correct() {
     let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
     assert_eq!(names, ["common-5967.txt", "common-5927.txt"]);
     assert!(r.truncated);
+}
+
+#[tokio::test]
+async fn running_out_of_time_says_so_and_never_hides_it() {
+    let m = Mini::new(&["node-a"]);
+    // 2,000 old matches under 1,000 newer rows that don't match.
+    let rows: Vec<(String, String, i64, i64)> = (0..3000i64)
+        .map(|i| {
+            let name = if i < 2000 { "needle" } else { "hay" };
+            (
+                "node-a".to_string(),
+                format!("/d{}/{name}-{i}.txt", i % 10),
+                if i % 7 == 0 { 9_000_000 } else { 1 },
+                i,
+            )
+        })
+        .collect();
+    m.files(rows).await;
+    let mut q = sq("needle");
+    q.limit = Some(10);
+    // Reading stops after 100 rows of the walk: nothing found yet.
+    let stop_early = Tuning {
+        force_scan: true,
+        row_limit: Some(100),
+        ..Default::default()
+    };
+    let r = m.run(&q, stop_early.clone()).await;
+    assert!(r.hits.is_empty());
+    assert!(r.truncated, "an incomplete answer is flagged");
+    assert!(r.note.as_deref().unwrap().contains("ran out of time"));
+    // The same for a scan that is cut short: what it read is returned.
+    let cut_scan = Tuning {
+        threshold: Some(1),
+        row_limit: Some(500),
+        ..Default::default()
+    };
+    let r = m.run(&q, cut_scan).await;
+    assert!(r.truncated);
+    // A full page of real matches, the newest of which may be missing.
+    assert_eq!(r.hits.len(), 10);
+    assert!(r.note.as_deref().unwrap().contains("newest may be missing"));
+    assert!(r.hits.iter().all(|h| h.entry.name.starts_with("needle-")));
+    // No time for scanning after the walk gave up: flagged, not silent.
+    let no_scan = Tuning {
+        threshold: Some(300),
+        scan_slice: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    };
+    let r = m.run(&q, no_scan).await;
+    assert!(r.hits.is_empty() && r.truncated);
+    assert!(r.note.as_deref().unwrap().contains("ran out of time"));
+    // No time at all.
+    let none = Tuning {
+        scan_budget: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    };
+    let r = m.run(&q, none.clone()).await;
+    assert!(r.hits.is_empty() && r.truncated && r.note.is_some());
+    // Fewer hits than the limit, but the search stopped early: still flagged.
+    let mut q = sq("needle");
+    q.min_size = Some(9_000_000);
+    q.limit = Some(200);
+    let r = m.run(&q, stop_early).await;
+    assert!(r.hits.len() < 200 && r.truncated);
+    // A filter-only query for something rare gives up the same way.
+    let q = SearchQuery {
+        min_size: Some(5_000_000_000),
+        ..Default::default()
+    };
+    let r = m
+        .run(
+            &q,
+            Tuning {
+                row_limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(r.hits.is_empty() && r.truncated);
+    assert!(r.note.as_deref().unwrap().contains("ran out of time"));
+    // The connections are fine afterwards, and unconstrained it is exact.
+    let mut q = sq("needle");
+    q.min_size = Some(9_000_000);
+    q.limit = Some(200);
+    let r = m.run(&q, Tuning::default()).await;
+    // 286 old matches have a big size; one page of 200 comes back.
+    assert_eq!(r.hits.len(), 200);
+    assert!(r.truncated);
+    assert!(r.note.is_none());
+}
+
+#[tokio::test]
+async fn the_deadline_starts_when_the_search_has_a_reader() {
+    let m = Mini::new(&["node-a"]);
+    m.files(
+        (0..50i64)
+            .map(|i| ("node-a".to_string(), format!("/d/needle-{i}.txt"), 1, i))
+            .collect(),
+    )
+    .await;
+    // Every reader is busy for a while.
+    let busy: Vec<_> = (0..4)
+        .map(|_| {
+            let index = m.index.clone();
+            tokio::spawn(async move {
+                index
+                    .read(|_| {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let started = std::time::Instant::now();
+    let r = m
+        .run(
+            &sq("needle"),
+            Tuning {
+                scan_budget: Some(std::time::Duration::from_millis(100)),
+                ..Default::default()
+            },
+        )
+        .await;
+    // It waited longer than its budget for a reader, and still had all of
+    // the budget once it got one.
+    assert!(started.elapsed() > std::time::Duration::from_millis(250));
+    assert_eq!(r.hits.len(), 50);
+    assert!(r.note.is_none(), "{:?}", r.note);
+    assert!(!r.truncated);
+    for b in busy {
+        b.await.unwrap();
+    }
+}
+
+/// An index of `rows` plain rows (no trigram index) that a filter-only query
+/// has to walk entirely when nothing matches.
+async fn big_plain_index(rows: i64) -> Mini {
+    let m = Mini::new(&["node-a"]);
+    m.index
+        .write(move |c| {
+            c.execute_batch("DROP TRIGGER entries_ai")?;
+            c.execute("INSERT INTO index_nodes(node_id) VALUES ('id-node-a')", [])?;
+            c.execute(
+                "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < ?1) \
+                 INSERT INTO entries(nkey, parent, name, ext, kind, category, size, mtime, flags) \
+                 SELECT 1, '/d' || (i % 100), 'file-' || i || '.txt', 'txt', 0, 0, 1, i, 0 FROM s",
+                [rows],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    m
+}
+
+#[tokio::test]
+async fn a_dropped_search_stops_and_frees_its_place() {
+    let m = big_plain_index(2_000_000).await;
+    let q = SearchQuery {
+        min_size: Some(1_000_000_000),
+        ..Default::default()
+    };
+    let slow = Tuning {
+        scan_budget: Some(std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
+    // How long the whole walk takes.
+    let t = std::time::Instant::now();
+    let r = m.run(&q, slow.clone()).await;
+    let full = t.elapsed();
+    assert!(r.hits.is_empty() && !r.truncated);
+    assert!(
+        full > std::time::Duration::from_millis(500),
+        "the walk is too quick to tell ({full:?}): grow the index"
+    );
+    // Two searches (all the slots) are dropped after 50 ms, like palette
+    // requests aborted by the next keystroke.
+    let jobs: Vec<_> = (0..2)
+        .map(|_| {
+            let (index, nodes, q, slow) =
+                (m.index.clone(), m.nodes.clone(), q.clone(), slow.clone());
+            tokio::spawn(async move { search_with(&index, &nodes, &q, slow).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let dropped = std::time::Instant::now();
+    for j in &jobs {
+        j.abort();
+    }
+    // The next search gets its place long before the walks would have ended.
+    let r = m.run(&sq("file-77"), Tuning::default()).await;
+    assert!(!r.hits.is_empty());
+    let waited = dropped.elapsed();
+    assert!(
+        waited < full / 3,
+        "waited {waited:?} for a place; a whole walk takes {full:?}"
+    );
+}
+
+// --- Accents, folding and short terms -------------------------------------------------------
+
+fn file_rows(paths: &[(&str, i64)]) -> Vec<(String, String, i64, i64)> {
+    paths
+        .iter()
+        .map(|(p, t)| ("node-a".to_string(), p.to_string(), 1, *t))
+        .collect()
+}
+
+#[tokio::test]
+async fn decomposed_accents_match_like_precomposed_ones() {
+    let m = Mini::new(&["node-a"]);
+    m.files(file_rows(&[
+        ("/cv/re\u{301}sume\u{301}.pdf", 10), // macOS: e + combining acute
+        ("/cv/résumé-final.txt", 20),
+        ("/cv/resume-old.txt", 30),
+        ("/cv/ÉCLAIR.txt", 40),
+        ("/cv/Eclair.md", 50),
+        ("/cv/cafe\u{301}.txt", 60),
+        ("/Mu\u{308}nchen/notes.txt", 70),
+    ]))
+    .await;
+    let all_resume = [
+        "resume-old.txt",
+        "résumé-final.txt",
+        "re\u{301}sume\u{301}.pdf",
+    ];
+    // However the query and the name spell the accents.
+    for text in [
+        "resume",
+        "RESUME",
+        "résumé",
+        "re\u{301}sume\u{301}",
+        "re\u{301}sume",
+    ] {
+        let r = m.all_ways(&sq(text)).await;
+        assert_eq!(hit_names(&r), all_resume, "{text}");
+        assert!(
+            r.hits.iter().all(|h| h.matched == MatchKind::Prefix),
+            "{text}"
+        );
+    }
+    let r = m.all_ways(&sq("e\u{301}clair")).await;
+    assert_eq!(hit_names(&r), ["Eclair.md", "ÉCLAIR.txt"]);
+    let r = m.all_ways(&sq("eclair.txt")).await;
+    assert_eq!(hit_names(&r), ["ÉCLAIR.txt"]);
+    assert_eq!(kinds(&r), [MatchKind::Exact]);
+    let r = m.all_ways(&sq("café")).await;
+    assert_eq!(hit_names(&r), ["cafe\u{301}.txt"]);
+    // A folder with a decomposed name is found by the files inside it.
+    let r = m.all_ways(&sq("munchen notes")).await;
+    assert_eq!(plain(&r), ["/Mu\u{308}nchen/notes.txt"]);
+    assert_eq!(kinds(&r), [MatchKind::Path]);
+    let r = m.all_ways(&sq("Mu\u{308}nchen")).await;
+    assert_eq!(plain(&r), ["/Mu\u{308}nchen/notes.txt"]);
+}
+
+#[tokio::test]
+async fn classes_do_not_depend_on_the_plan() {
+    let m = Mini::new(&["node-a"]);
+    m.files(file_rows(&[
+        ("/f/Crème brûlée.txt", 10),
+        ("/f/Crème", 20),
+        ("/f/creme.txt", 30),
+        ("/f/Élan.txt", 40),
+        ("/f/e\u{301}lan vital.md", 50),
+        ("/f/elan", 60),
+        ("/f/Éa", 70),
+        ("/f/straße.txt", 80),
+        ("/f/Ångström.txt", 90),
+        ("/f/пРиВет.txt", 100),
+    ]))
+    .await;
+    // The same class in every plan.
+    let r = m.all_ways(&sq("creme")).await;
+    assert_eq!(hit_names(&r), ["Crème", "creme.txt", "Crème brûlée.txt"]);
+    assert_eq!(
+        kinds(&r),
+        [MatchKind::Exact, MatchKind::Prefix, MatchKind::Prefix]
+    );
+    let r = m.all_ways(&sq("crème brûlée")).await;
+    assert_eq!(hit_names(&r), ["Crème brûlée.txt"]);
+    assert_eq!(kinds(&r), [MatchKind::Prefix]);
+    let r = m.all_ways(&sq("rûlée")).await;
+    assert_eq!(kinds(&r), [MatchKind::Substring]);
+    // One and two characters: the first letter in any spelling.
+    for text in ["e", "É", "é", "el", "éla", "ELAN"] {
+        let r = m.all_ways(&sq(text)).await;
+        let names = hit_names(&r);
+        assert!(names.contains(&"Élan.txt"), "{text}: {names:?}");
+        assert!(names.contains(&"e\u{301}lan vital.md"), "{text}: {names:?}");
+        assert!(r.hits.iter().all(|h| h.matched != MatchKind::Substring));
+    }
+    let r = m.all_ways(&sq("elan")).await;
+    assert_eq!(hit_names(&r)[0], "elan");
+    assert_eq!(r.hits[0].matched, MatchKind::Exact);
+    // `éa` is a whole name that folds to the two-letter query.
+    let r = m.all_ways(&sq("ea")).await;
+    assert_eq!(hit_names(&r), ["Éa"]);
+    assert_eq!(kinds(&r), [MatchKind::Exact]);
+    // Other scripts only change case.
+    let r = m.all_ways(&sq("ПРИВЕТ")).await;
+    assert_eq!(hit_names(&r), ["пРиВет.txt"]);
+    let r = m.all_ways(&sq("angstrom")).await;
+    assert_eq!(hit_names(&r), ["Ångström.txt"]);
+    // Letters that don't decompose are different letters.
+    assert!(m.all_ways(&sq("strasse")).await.hits.is_empty());
+    assert_eq!(hit_names(&m.all_ways(&sq("straße")).await), ["straße.txt"]);
+}
+
+#[tokio::test]
+async fn short_terms_are_judged_after_folding() {
+    let m = Mini::new(&["node-a"]);
+    m.files(file_rows(&[
+        ("/f/abe\u{301}.txt", 10),
+        ("/f/ab.txt", 20),
+        ("/docs/a/b.txt", 30),
+        ("/docs/reports/q1.txt", 40),
+    ]))
+    .await;
+    // "ab" + a mark the trigram index drops is a two-letter term: it matches
+    // name starts and says so, instead of finding nothing.
+    let r = m.all_ways(&sq("ab\u{301}")).await;
+    assert_eq!(hit_names(&r), ["ab.txt", "abe\u{301}.txt"]);
+    assert!(r.note.as_deref().unwrap().contains("start of a name"));
+    // Three letters with a mark that is kept are a trigram term.
+    let r = m.all_ways(&sq("abe\u{301}")).await;
+    assert_eq!(hit_names(&r), ["abe\u{301}.txt"]);
+    assert!(r.note.is_none());
+    // Slash terms need 3 characters in a part; the note says that, not
+    // "short searches only match the start of a name".
+    let r = m.all_ways(&sq("a/b")).await;
+    assert!(r.hits.is_empty());
+    let note = r.note.unwrap();
+    assert!(
+        note.contains("3 characters") && !note.contains("start of a name"),
+        "{note}"
+    );
+    let r = m.all_ways(&sq("docs/rep")).await;
+    assert_eq!(plain(&r), ["/docs/reports/q1.txt"]);
+    assert!(r.note.is_none());
+    // A short slash term beside a long one is checked on the candidates.
+    let r = m.all_ways(&sq("a/b docs")).await;
+    assert_eq!(plain(&r), ["/docs/a/b.txt"]);
+    assert!(r.note.is_none());
+}
+
+/// The Rust-side fold never claims two characters are the same when the
+/// trigram index keeps them apart: every name the Rust checks accept is one
+/// the index offers as a candidate. Checked against the bundled SQLite for
+/// the Basic Multilingual Plane.
+#[test]
+fn fold_agrees_with_the_trigram_tokenizer() {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE VIRTUAL TABLE f USING fts5(name, tokenize = 'trigram remove_diacritics 1');",
+    )
+    .unwrap();
+    let mut chars = Vec::new();
+    {
+        let mut ins = c
+            .prepare("INSERT INTO f(rowid, name) VALUES (?1, ?2)")
+            .unwrap();
+        c.execute_batch("BEGIN").unwrap();
+        for cp in 0x80u32..=0xFFFF {
+            if let Some(ch) = char::from_u32(cp) {
+                ins.execute(params![cp, format!("xyz{ch}xyz")]).unwrap();
+                chars.push((cp, ch));
+            }
+        }
+        c.execute_batch("COMMIT").unwrap();
+    }
+    let mut probe = c
+        .prepare("SELECT rowid FROM f WHERE f MATCH ?1 AND rowid = ?2")
+        .unwrap();
+    let mut bad = Vec::new();
+    for (cp, ch) in chars {
+        let folded = fold(&format!("xyz{ch}xyz"));
+        let hit = probe
+            .query_row(params![format!("\"{folded}\""), cp], |r| r.get::<_, i64>(0))
+            .is_ok();
+        if !hit {
+            bad.push(format!("U+{cp:04X} -> {folded:?}"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "fold is coarser than the index for: {bad:?}"
+    );
+    // And the cases that matter: accents, marks, the usual suspects.
+    for (name, query) in [
+        ("e\u{301}", "e"),
+        ("é", "e"),
+        ("É", "e"),
+        ("ǅ", "ǆ"),
+        ("ẞ", "ß"),
+        ("Σ", "σ"),
+    ] {
+        assert_eq!(fold(name), fold(query), "{name} vs {query}");
+    }
+}
+
+#[tokio::test]
+async fn the_endpoint_folds_accents_and_explains_short_slash_queries() {
+    let env = Env::new(&["node-a"], &[]).await;
+    env.file("node-a", "/cv/re\u{301}sume\u{301}.pdf", 1, 10)
+        .await;
+    env.file("node-a", "/docs/a/b.txt", 1, 20).await;
+    let r = env.q("résumé").await;
+    assert_eq!(plain(&r), ["/cv/re\u{301}sume\u{301}.pdf"]);
+    assert_eq!(kinds(&r), [MatchKind::Prefix]);
+    assert_eq!(plain(&env.q("RESUME").await), plain(&r));
+    let r = env.q("a/b").await;
+    assert!(r.hits.is_empty());
+    let note = r.note.unwrap();
+    assert!(note.contains("3 characters") && !note.contains("start of a name"));
+    // Only combining marks is nothing to search for.
+    assert_eq!(env.bad(&[("q", "\u{301}")]).await, "invalid_request");
+    // Selective filters give the same answer as no filters, restricted.
+    let r = env.search(&[("q", "txt"), ("max_size", "0")]).await;
+    assert!(r.hits.is_empty() && !r.truncated);
 }
