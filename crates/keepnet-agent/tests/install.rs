@@ -789,6 +789,24 @@ fn windows_task_without_start_or_explicit_paths() {
 }
 
 #[test]
+fn windows_task_runs_as_the_account_the_context_names() {
+    // The principal is the context's domain and name (read from the process
+    // token), so a local account carries the computer name and an unusual
+    // domain is escaped for the XML.
+    let mut ctx = win();
+    ctx.user_domain = Some("WORK-PC".into());
+    let plan = plan_install(&ctx, &win_req()).unwrap();
+    let xml = text_of(&plan);
+    assert!(xml.contains(r"<UserId>WORK-PC\alice</UserId>"), "{xml}");
+    assert!(!xml.contains("WORKGROUP"));
+
+    ctx.user_domain = Some("A&B".into());
+    let plan = plan_install(&ctx, &win_req()).unwrap();
+    let xml = text_of(&plan);
+    assert!(xml.contains(r"<UserId>A&amp;B\alice</UserId>"), "{xml}");
+}
+
+#[test]
 fn windows_task_warns_when_elevated() {
     let mut ctx = win();
     ctx.is_elevated = true;

@@ -43,7 +43,10 @@ fn task_xml_path(ctx: &Context) -> Result<String> {
     ))
 }
 
-/// `DOMAIN\user`, as Task Scheduler wants it.
+/// `DOMAIN\user`, as Task Scheduler wants it: the domain and name of the
+/// account's token (`Context::detect`), which for a local account is the
+/// computer name. Environment variables play no part: over SSH `%USERDOMAIN%`
+/// is `WORKGROUP`, which `schtasks` can't map to a SID.
 fn task_user_id(ctx: &Context) -> String {
     match &ctx.user_domain {
         Some(d) => format!("{d}\\{}", ctx.user),

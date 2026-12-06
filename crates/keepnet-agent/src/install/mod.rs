@@ -69,7 +69,10 @@ pub struct Context {
     pub local_app_data: Option<PathBuf>,
     /// `%APPDATA%` (Windows).
     pub app_data: Option<PathBuf>,
-    /// `%USERDOMAIN%` (Windows): the computer or domain the account belongs to.
+    /// The domain of the invoking account (Windows), read from the process
+    /// token's SID: the computer name for a local account. Never taken from
+    /// `%USERDOMAIN%`, which a remote shell can set to anything (OpenSSH sets it
+    /// to `WORKGROUP`).
     pub user_domain: Option<String>,
     /// Whether a path exists. Plans use it for the config file, the binary
     /// and the systemd linger marker.
@@ -143,10 +146,20 @@ impl Context {
         let abs_env = |k: &str| env(k).map(PathBuf::from).filter(|p| p.is_absolute());
         let home = crate::sysuser::home_dir()
             .context("cannot find your home folder (is HOME or USERPROFILE set?)")?;
+        // Windows: who this process is comes from its token, never from the
+        // environment (`%USERNAME%` and `%USERDOMAIN%` are whatever the
+        // launching shell says), and a failure is an error, not a guess.
+        #[cfg(windows)]
+        let account = crate::sysuser::current_account().context(
+            "cannot tell which Windows account this is: reading the account of this process \
+             failed",
+        )?;
+        #[cfg(windows)]
+        let user = account.name.clone();
+        #[cfg(not(windows))]
         let user = crate::sysuser::user_name()
             .or_else(|| env("USER"))
             .or_else(|| env("LOGNAME"))
-            .or_else(|| env("USERNAME"))
             .context("cannot tell which user this is")?;
         let mut ctx = Context::new(Platform::current(), home, user);
         ctx.is_elevated = crate::sysuser::is_elevated();
@@ -163,7 +176,7 @@ impl Context {
         {
             ctx.local_app_data = abs_env("LOCALAPPDATA");
             ctx.app_data = abs_env("APPDATA");
-            ctx.user_domain = env("USERDOMAIN");
+            ctx.user_domain = account.domain;
             ctx.service_installed = windows_service_installed();
         }
         #[cfg(not(any(unix, windows)))]
