@@ -310,12 +310,20 @@ pub struct ModeInputs<'a> {
     pub needs_reconcile: bool,
     /// The journal still holds everything after the cursor.
     pub journal_covers: bool,
+    /// A full walk with the current settings is running, and the hub has
+    /// applied nothing of the journal's epoch (its cursor is from an older
+    /// one, or it has none): every batch it needs is still held, from 1 on.
+    pub fresh_walk: bool,
 }
 
 /// The sync mode `Start` answers with.
 pub fn decide_mode(i: &ModeInputs<'_>) -> IndexSyncMode {
     if !i.enabled {
         IndexSyncMode::Disabled
+    } else if i.fresh_walk {
+        // Restarting the walk (or reconciling, which cancels it) would throw
+        // away work the hub hasn't even seen yet.
+        IndexSyncMode::Journal
     } else if i.cursor.is_none() || !i.built_with_matches || i.full_scan_due {
         IndexSyncMode::Full
     } else if i.needs_reconcile {
@@ -570,6 +578,7 @@ mod tests {
             full_scan_due: false,
             needs_reconcile: false,
             journal_covers: true,
+            fresh_walk: false,
         };
         use IndexSyncMode::*;
         assert_eq!(decide_mode(&base), Journal);
@@ -632,6 +641,28 @@ mod tests {
                 ..base
             }),
             Full
+        );
+        // A running walk the hub has seen nothing of yet goes on, whatever
+        // the cursor says.
+        for c in [None, Some(&c)] {
+            assert_eq!(
+                decide_mode(&ModeInputs {
+                    cursor: c,
+                    needs_reconcile: true,
+                    journal_covers: false,
+                    fresh_walk: true,
+                    ..base
+                }),
+                Journal
+            );
+        }
+        assert_eq!(
+            decide_mode(&ModeInputs {
+                enabled: false,
+                fresh_walk: true,
+                ..base
+            }),
+            Disabled
         );
     }
 }

@@ -502,6 +502,7 @@ impl Indexer {
             state_path,
             settings,
             scope,
+            handled: None,
             worker: None,
             full_gen: None,
             full_built: BuiltWith::default(),
@@ -700,7 +701,9 @@ impl IndexSession {
 
     /// Every chunk of a `DirStamps` answer reached the hub: the reconcile the
     /// last `Start` asked for is under way, so the next `Start` needn't ask
-    /// for it again. (An answer cut short leaves it pending.)
+    /// for it again. (An answer cut short leaves it pending. The rescans
+    /// that follow are the hub's to finish: it keeps its own flag until the
+    /// last one was accepted.)
     pub fn stamps_delivered(&self, done: &StampsDone) {
         if done.complete.load(Ordering::SeqCst) {
             let mut j = lock(&self.shared().journal);
@@ -783,6 +786,11 @@ struct Actor {
     /// The settings in effect (the hub's, or the cached/default ones).
     settings: IndexSettings,
     scope: Arc<Scope>,
+    /// The scope the index's mount clears and relistings were last brought
+    /// in line with (`None` before the first `Start`: what the index
+    /// reflects from an earlier process is unknown, and a full walk or a
+    /// reconcile catches up).
+    handled: Option<Arc<Scope>>,
     worker: Option<std_mpsc::Sender<Job>>,
     /// Generation of the full walk that is queued or running.
     full_gen: Option<u64>,
@@ -923,13 +931,23 @@ impl Actor {
         self.shared.watch.sync_roots(&self.scope.roots);
     }
 
-    /// Reads the mount table again. Mounts that appeared under an indexed
-    /// tree are cleared from the index (and left out from now on); ones that
-    /// went away are listed again; a changed set of roots means a new walk.
+    /// Reads the mount table again and brings the index in line with it
+    /// (see [`Self::apply_scope_change`]).
     async fn refresh_scope(&mut self) {
-        let old = self.scope.clone();
         self.rebuild_scope().await;
+        self.apply_scope_change(&BTreeSet::new()).await;
+    }
+
+    /// Brings the index in line with the scope as rebuilt since the last
+    /// call (whoever rebuilt it). Mounts that appeared under an indexed tree
+    /// are cleared from the index (and left out from now on); ones that went
+    /// away are listed again; a changed set of roots means a new walk.
+    /// Folders in `skip` were already queued by the caller.
+    async fn apply_scope_change(&mut self, skip: &BTreeSet<String>) {
         let new = self.scope.clone();
+        let Some(old) = self.handled.replace(new.clone()) else {
+            return;
+        };
         if Arc::ptr_eq(&old, &new) {
             return;
         }
@@ -939,7 +957,11 @@ impl Actor {
             return;
         }
         let (old_x, new_x) = (old.excluded_points(), new.excluded_points());
-        let appeared: Vec<String> = new_x.difference(&old_x).cloned().collect();
+        let appeared: Vec<String> = new_x
+            .difference(&old_x)
+            .filter(|m| !skip.contains(*m))
+            .cloned()
+            .collect();
         let gone: Vec<String> = old_x.difference(&new_x).cloned().collect();
         let net_old: BTreeSet<&String> = old.enabled_network.iter().collect();
         let joined: Vec<String> = new
@@ -957,7 +979,13 @@ impl Actor {
             }
             self.enqueue(JobKind::Clear { dirs: appeared }, generation, sweep, false);
         }
-        let relist: Vec<String> = gone.into_iter().chain(joined).collect();
+        let relist: Vec<String> = gone
+            .into_iter()
+            .chain(joined)
+            .filter(|m| !skip.contains(m))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         if !relist.is_empty() {
             self.enqueue(
                 JobKind::Rescan {
@@ -1083,6 +1111,8 @@ impl Actor {
         self.shared.progress.unreadable.store(0, Ordering::Relaxed);
         self.full_gen = Some(generation);
         self.full_built = self.fingerprint();
+        // The walk lists the scope as it is now.
+        self.handled = Some(self.scope.clone());
         self.shared.full_active.store(true, Ordering::SeqCst);
         self.enqueue(JobKind::Full { dropped }, generation, sweep, false);
     }
@@ -1297,7 +1327,9 @@ impl Actor {
         let fingerprint = self.fingerprint();
         // A full walk that is still running (the hub reconnected in the
         // middle of it) counts as built with its own settings: the walk goes
-        // on, and the journal hands the hub what it missed.
+        // on, and the journal hands the hub what it missed. That holds even
+        // when the walk started a new epoch the hub hasn't applied a batch of
+        // yet (its cursor is older): all of it is still held, from seq 1.
         let walking = self.full_gen.is_some() && self.full_built == fingerprint;
         let built_with_matches = walking || self.state.built_with.as_ref() == Some(&fingerprint);
         let full_scan_due = !walking
@@ -1307,6 +1339,8 @@ impl Actor {
                 .is_none_or(|t| t + hours_ms(self.shared.cfg.full_scan_hours) <= now_ms());
         let mode = {
             let j = lock(&self.shared.journal);
+            let fresh_walk =
+                walking && j.acked() == 0 && cursor.as_ref().is_none_or(|c| c.epoch != j.epoch());
             decide_mode(&ModeInputs {
                 enabled: true,
                 cursor: cursor.as_ref(),
@@ -1314,6 +1348,7 @@ impl Actor {
                 full_scan_due,
                 needs_reconcile: j.needs_reconcile(),
                 journal_covers: cursor.as_ref().is_some_and(|c| j.covers(c)),
+                fresh_walk,
             })
         };
         tracing::info!("index sync mode: {mode:?}");
@@ -1329,11 +1364,18 @@ impl Actor {
                 self.reconcile_until = Some(Instant::now() + RECONCILE_GRACE);
             }
             IndexSyncMode::Journal => {
-                if let Some(c) = &cursor {
-                    lock(&self.shared.journal).resume(c.seq);
+                let mut j = lock(&self.shared.journal);
+                match &cursor {
+                    Some(c) if c.epoch == j.epoch() => j.resume(c.seq),
+                    // A fresh walk: the hub gets this epoch from its start.
+                    _ => j.resume(0),
                 }
             }
             IndexSyncMode::Disabled => {}
+        }
+        if matches!(mode, IndexSyncMode::Journal | IndexSyncMode::Reconcile) {
+            // Mounts that came or went while the hub was away.
+            self.apply_scope_change(&BTreeSet::new()).await;
         }
         self.shared.started.store(true, Ordering::SeqCst);
         if self.next_partial.is_none() {
@@ -1364,13 +1406,17 @@ impl Actor {
         if old.ignore != new.ignore || old_roots != self.scope.roots {
             tracing::info!("index settings changed; rescanning everything");
             self.start_full_now(false).await;
-        } else if old_m != new_m {
+        } else if old_m == new_m {
+            // Mounts may have come or gone since the scope was last read.
+            self.apply_scope_change(&BTreeSet::new()).await;
+        } else {
             self.state.built_with = None;
             self.save_state().await;
             let generation = self.shared.job_gen.load(Ordering::SeqCst);
             let sweep = self.shared.watch.current_sweep();
             let added: Vec<String> = new_m.difference(&old_m).cloned().collect();
             let removed: Vec<String> = old_m.difference(&new_m).cloned().collect();
+            let skip: BTreeSet<String> = added.iter().chain(&removed).cloned().collect();
             if !added.is_empty() {
                 self.enqueue(
                     JobKind::Rescan {
@@ -1385,6 +1431,9 @@ impl Actor {
             if !removed.is_empty() {
                 self.enqueue(JobKind::Clear { dirs: removed }, generation, sweep, false);
             }
+            // Mount changes the settings didn't cover; before the mark, so
+            // the index counts as built only once they are in.
+            self.apply_scope_change(&skip).await;
             self.enqueue(JobKind::Mark, generation, sweep, false);
         }
         self.shared.touch();
@@ -1653,6 +1702,151 @@ mod actor_tests {
         let (mut rx, _) = h.session.dir_stamps();
         while rx.recv().await.is_some() {}
         assert_eq!(shared.progress.dirs.load(Ordering::Relaxed), 4);
+    }
+
+    static MOUNTS_AT_RECONNECT: StdMutex<Vec<Mount>> = StdMutex::new(Vec::new());
+    fn mounts_at_reconnect() -> Vec<Mount> {
+        MOUNTS_AT_RECONNECT.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_mount_change_first_seen_at_a_reconnect_is_still_applied() {
+        // The periodic mount check never runs: only the reconnect's `Start`
+        // reads the mount table.
+        let mut h = harness(mounts_at_reconnect, Duration::from_secs(3600));
+        first_walk(&h).await;
+        let mnt = h.root.join("mnt").to_str().unwrap().to_string();
+        let epoch = lock(&h.idx.shared.journal).epoch().to_string();
+        let reconnect = |h: &Harness| {
+            let j = lock(&h.idx.shared.journal);
+            IndexCursor {
+                epoch: j.epoch().to_string(),
+                seq: j.acked(),
+            }
+        };
+
+        *MOUNTS_AT_RECONNECT.lock().unwrap() = vec![Mount {
+            mount_point: mnt.clone(),
+            fs_type: "tmpfs".into(),
+            kind: MountKind::Pseudo,
+        }];
+        let session = h.idx.attach();
+        let IndexResponse::Started { epoch: e, mode } = session
+            .start(settings(), Some(reconnect(&h)))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((e, mode), (epoch.clone(), IndexSyncMode::Journal));
+        session.open_stream();
+        h.session = session;
+        wait_for(&h, "the clear of the mount", |c| {
+            c.contains(&IndexChange::Clear { dir: mnt.clone() })
+        })
+        .await;
+
+        // And it goes away before the next reconnect: listed again.
+        MOUNTS_AT_RECONNECT.lock().unwrap().clear();
+        let session = h.idx.attach();
+        let IndexResponse::Started { mode, .. } = session
+            .start(settings(), Some(reconnect(&h)))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(mode, IndexSyncMode::Journal);
+        session.open_stream();
+        h.session = session;
+        wait_for(&h, "the listing of the unmounted folder", |c| {
+            c.iter()
+                .any(|c| matches!(c, IndexChange::Listing { dir, .. } if *dir == mnt))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_walk_in_a_new_epoch_survives_a_reconnect_before_the_hub_applied_any_of_it() {
+        let mut h = harness(Vec::new, Duration::from_secs(3600));
+        for i in 0..20_000 {
+            std::fs::write(h.root.join(format!("docs/f{i:06}")), b"").unwrap();
+        }
+        first_walk(&h).await;
+        let old = {
+            let j = lock(&h.idx.shared.journal);
+            IndexCursor {
+                epoch: j.epoch().to_string(),
+                seq: j.acked(),
+            }
+        };
+        // The ignore list changed: a full walk in a new epoch.
+        let changed = IndexSettings {
+            ignore: vec!["*.bak".into()],
+            network_mounts: vec![],
+        };
+        let session = h.idx.attach();
+        let IndexResponse::Started { epoch, mode } = session
+            .start(changed.clone(), Some(old.clone()))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(mode, IndexSyncMode::Full);
+        assert_ne!(epoch, old.epoch);
+        session.open_stream();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(h.idx.status().phase, IndexPhase::Walking);
+        // The hub received some batches but applied none (a long prune, say)
+        // when the connection dropped.
+        let mut sent = 0;
+        while let Some(b) = lock(&h.idx.shared.journal).next_to_send(session.generation) {
+            sent = b.seq;
+        }
+        assert!(sent >= 3);
+        drop(session);
+
+        // It still holds the old cursor. The walk goes on, from seq 1.
+        let session = h.idx.attach();
+        let IndexResponse::Started { epoch: again, mode } =
+            session.start(changed.clone(), Some(old)).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (again.clone(), mode),
+            (epoch.clone(), IndexSyncMode::Journal)
+        );
+        assert_eq!(h.idx.status().phase, IndexPhase::Walking);
+        session.open_stream();
+        let first = lock(&h.idx.shared.journal).next_to_send(session.generation);
+        assert_eq!(first.map(|b| (b.epoch, b.seq)), Some((epoch.clone(), 1)));
+
+        // It finishes and counts as built with the new settings: the next
+        // start resumes the journal instead of walking again.
+        h.session = session;
+        let limit = Instant::now() + Duration::from_secs(20);
+        while h.idx.status().phase != IndexPhase::Watching && Instant::now() < limit {
+            drain(&h);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(h.idx.status().phase, IndexPhase::Watching);
+        drain(&h);
+        let cursor = {
+            let j = lock(&h.idx.shared.journal);
+            IndexCursor {
+                epoch: j.epoch().to_string(),
+                seq: j.acked(),
+            }
+        };
+        let session = h.idx.attach();
+        let IndexResponse::Started { mode, .. } =
+            session.start(changed, Some(cursor)).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(mode, IndexSyncMode::Journal);
     }
 
     #[tokio::test]
