@@ -498,12 +498,12 @@ async fn create_errors() {
 
     // An offline node on either side.
     p.b.stop_keeping_config().await;
-    wait_offline(&p, "node-b").await;
+    p.wait_offline("node-b").await;
     let (status, v) = p.create_raw(body.clone()).await;
     assert_eq!((status, code(&v).as_str()), (503, "node_offline"), "{v}");
     p.b.restart(&p.hub, &p.cookie).await;
     p.a.stop_keeping_config().await;
-    wait_offline(&p, "node-a").await;
+    p.wait_offline("node-a").await;
     let (status, v) = p.create_raw(body.clone()).await;
     assert_eq!((status, code(&v).as_str()), (503, "node_offline"), "{v}");
     p.a.restart(&p.hub, &p.cookie).await;
@@ -524,24 +524,6 @@ async fn create_errors() {
     p.wait_done(&job.id).await;
     assert_eq!(std::fs::read(p.db("a.txt")).unwrap(), b"hello");
     p.stop().await;
-}
-
-async fn wait_offline(p: &Pair, name: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        let list: keepnet_proto::api::NodeList = p
-            .hub
-            .get(routes::NODES, &p.cookie)
-            .await
-            .json()
-            .await
-            .unwrap();
-        if list.nodes.iter().any(|n| n.name == name && !n.online) {
-            return;
-        }
-        assert!(std::time::Instant::now() < deadline, "{name} stayed online");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
 }
 
 /// Controls on jobs in the wrong state answer 409, `ask` is no answer, and

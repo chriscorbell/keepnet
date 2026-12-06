@@ -35,6 +35,20 @@ impl RealAgent {
         files: &Path,
         setup: AgentSetup,
     ) -> RealAgent {
+        RealAgent::start_via(hub, &hub.base, cookie, name, files, setup).await
+    }
+
+    /// Like [`RealAgent::start`], with the agent joining (and reconnecting
+    /// forever after) at `base` instead of the hub's own address: a test can
+    /// put a forwarder in between whose address outlives a hub restart.
+    pub async fn start_via(
+        hub: &Hub,
+        base: &str,
+        cookie: &str,
+        name: &str,
+        files: &Path,
+        setup: AgentSetup,
+    ) -> RealAgent {
         let token: JoinTokenResponse = hub
             .create_token(
                 cookie,
@@ -53,7 +67,7 @@ impl RealAgent {
             30,
             "the agent to join",
             keepnet_agent::join(
-                &hub.base,
+                base,
                 &token.token,
                 &config,
                 JoinOptions {

@@ -372,12 +372,10 @@ async fn waits_while_a_node_is_offline_and_finishes_when_it_returns() {
     assert_eq!(paused.state, TransferState::Paused);
 
     big.p.b.restart(&big.p.hub, &big.p.cookie).await;
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    assert_eq!(
-        big.p.job(&id).await.state,
-        TransferState::Paused,
-        "a node coming back doesn't override the user's pause"
-    );
+    // The runner looks at its jobs about once a second: stay a few ticks.
+    big.p
+        .assert_stays(&id, TransferState::Paused, Duration::from_secs(4))
+        .await;
     big.p.resume(&id).await;
     let seen = big.p.wait_done_watching_stage(&id, &big.inbox).await;
     Big::assert_continued(&seen);
@@ -423,8 +421,8 @@ async fn a_paused_job_stays_paused_across_a_hub_restart() {
     p.settle_stage_len(&inbox).await;
 
     let p = p.restart_hub(throttled(BPS)).await;
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    assert_eq!(p.job(&id).await.state, TransferState::Paused);
+    p.assert_stays(&id, TransferState::Paused, Duration::from_secs(4))
+        .await;
     p.resume(&id).await;
     let seen = p.wait_done_watching_stage(&id, &inbox).await;
     Big::assert_continued(&seen);
@@ -433,15 +431,17 @@ async fn a_paused_job_stays_paused_across_a_hub_restart() {
     big.p.stop().await;
 }
 
-/// The test harness itself: a hub restarted on the same address and data
-/// folder gets both agents back, with their node ids unchanged.
+/// The test harness itself: a hub restarted on the same data folder gets both
+/// agents back at the address they already have, with their node ids
+/// unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_hub_restart_helper_brings_both_agents_back() {
     let p = Pair::start().await;
     let (a, b) = (p.id_a.clone(), p.id_b.clone());
-    let addr = p.hub.hub.addr;
+    let (old_addr, proxy) = (p.hub.hub.addr, p.proxy.addr);
     let p = p.restart_hub(|_| {}).await;
-    assert_eq!(p.hub.hub.addr, addr, "same address");
+    assert_ne!(p.hub.hub.addr, old_addr, "a new hub on a new free port");
+    assert_eq!(p.proxy.addr, proxy, "the agents' address stays");
     assert_eq!(p.node_id("node-a").await, a);
     assert_eq!(p.node_id("node-b").await, b);
     assert!(p.hub.hub.state().agents.is_online(&a));

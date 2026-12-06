@@ -14,13 +14,99 @@ use keepnet_proto::routes;
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+
+/// A loopback TCP forwarder the agents connect through. Its address is chosen
+/// once and kept for the test's life, so a restarted hub (which binds a new
+/// free port, never one it might lose to another test) is reached at the same
+/// address the agents already have in their configs.
+pub struct Proxy {
+    pub addr: SocketAddr,
+    target: Arc<Mutex<SocketAddr>>,
+    /// Ends every connection through the proxy and the accept loop.
+    connections: Arc<Mutex<CancellationToken>>,
+    stop: CancellationToken,
+}
+
+impl Proxy {
+    async fn start(target: SocketAddr) -> Proxy {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let addr = listener.local_addr().unwrap();
+        let proxy = Proxy {
+            addr,
+            target: Arc::new(Mutex::new(target)),
+            connections: Arc::new(Mutex::new(CancellationToken::new())),
+            stop: CancellationToken::new(),
+        };
+        tokio::spawn(accept_loop(
+            listener,
+            proxy.target.clone(),
+            proxy.stop.clone(),
+            proxy.connections.clone(),
+        ));
+        proxy
+    }
+
+    /// Cuts every open connection, as the death of the hub process would.
+    fn cut(&self) {
+        let mut guard = self.connections.lock().unwrap();
+        guard.cancel();
+        *guard = CancellationToken::new();
+    }
+
+    /// Points new connections at `target`.
+    fn retarget(&self, target: SocketAddr) {
+        *self.target.lock().unwrap() = target;
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.connections.lock().unwrap().cancel();
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    target: Arc<Mutex<SocketAddr>>,
+    stop: CancellationToken,
+    connections: Arc<Mutex<CancellationToken>>,
+) {
+    loop {
+        let (client, _) = tokio::select! {
+            _ = stop.cancelled() => return,
+            accepted = listener.accept() => match accepted {
+                Ok(a) => a,
+                Err(_) => continue,
+            },
+        };
+        let to = *target.lock().unwrap();
+        let ended = connections.lock().unwrap().clone();
+        tokio::spawn(async move {
+            let Ok(upstream) = TcpStream::connect(to).await else {
+                return; // no hub there (yet): the client retries
+            };
+            let (mut client, mut upstream) = (client, upstream);
+            tokio::select! {
+                _ = ended.cancelled() => {}
+                _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+            }
+        });
+    }
+}
 
 /// Two nodes behind one hub. `files_a` and `files_b` are the nodes' index
 /// roots; each node's trash lives in its own `work_*` folder.
 pub struct Pair {
     pub hub: Hub,
+    /// The agents' address for the hub (see [`Proxy`]).
+    pub proxy: Proxy,
     pub cookie: String,
     pub a: RealAgent,
     pub b: RealAgent,
@@ -48,6 +134,8 @@ impl Pair {
     /// configs; `{files}` in them is replaced by that agent's files folder.
     pub async fn start_with(toml_a: &str, toml_b: &str, config: impl FnOnce(&mut Config)) -> Pair {
         let hub = Hub::start_with(config).await;
+        let proxy = Proxy::start(hub.hub.addr).await;
+        let via = format!("http://{}", proxy.addr);
         let cookie = hub.setup_owner().await;
         let work_a = tempfile::tempdir().unwrap();
         let work_b = tempfile::tempdir().unwrap();
@@ -55,8 +143,9 @@ impl Pair {
         let files_b = work_b.path().join("files");
         std::fs::create_dir_all(&files_a).unwrap();
         std::fs::create_dir_all(&files_b).unwrap();
-        let a = RealAgent::start(
+        let a = RealAgent::start_via(
             &hub,
+            &via,
             &cookie,
             "node-a",
             &files_a,
@@ -65,8 +154,9 @@ impl Pair {
             },
         )
         .await;
-        let b = RealAgent::start(
+        let b = RealAgent::start_via(
             &hub,
+            &via,
             &cookie,
             "node-b",
             &files_b,
@@ -77,6 +167,7 @@ impl Pair {
         .await;
         let mut pair = Pair {
             hub,
+            proxy,
             cookie,
             a,
             b,
@@ -151,6 +242,25 @@ impl Pair {
             }
             assert!(Instant::now() < deadline, "the nodes never came online");
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Waits until the hub shows `name` as offline (up to 15 s).
+    pub async fn wait_offline(&self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let list: NodeList = self
+                .hub
+                .get(routes::NODES, &self.cookie)
+                .await
+                .json()
+                .await
+                .unwrap();
+            if list.nodes.iter().any(|n| n.name == name && !n.online) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{name} stayed online");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -431,10 +541,10 @@ impl Pair {
 
     // --- Restarting the hub ---------------------------------------------------
 
-    /// Shuts the hub down and starts a new one on the same address and data
-    /// folder. The agents' configs point at that address, so they reconnect
-    /// by themselves. Logs in again for a new cookie and waits until both
-    /// nodes are back.
+    /// Shuts the hub down and starts a new one on the same data folder. The
+    /// agents keep their configured address (the [`Proxy`]'s), which now
+    /// leads to the new hub, so they reconnect by themselves. Logs in again
+    /// for a new cookie and waits until both nodes are back.
     pub async fn restart_hub(self, config: impl FnOnce(&mut Config)) -> Pair {
         self.restart_hub_with(config, |_| {}, true).await
     }
@@ -452,6 +562,7 @@ impl Pair {
     ) -> Pair {
         let Pair {
             hub,
+            proxy,
             a,
             b,
             id_a,
@@ -465,25 +576,18 @@ impl Pair {
         let Hub {
             hub: running, data, ..
         } = hub;
-        let addr = running.addr;
         within(30, "the old hub to shut down", running.shutdown()).await;
+        // The old process is gone: whatever still runs through the proxy
+        // belongs to it.
+        proxy.cut();
         between(data.path());
 
         let mut cfg = Config::for_tests(data.path());
-        cfg.listen = addr;
         config(&mut cfg);
-        // The port is free as soon as the old listener is gone; retry briefly
-        // in case the OS is slow to release it.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let running = loop {
-            match within(30, "the new hub to start", start(cfg.clone())).await {
-                Ok(r) => break r,
-                Err(e) => {
-                    assert!(Instant::now() < deadline, "the hub didn't restart: {e:#}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            }
-        };
+        let running = within(30, "the new hub to start", start(cfg))
+            .await
+            .expect("the hub restarts");
+        proxy.retarget(running.addr);
         let hub = Hub {
             base: format!("http://{}", running.addr),
             hub: running,
@@ -495,6 +599,7 @@ impl Pair {
         let cookie = session_cookie(&resp).expect("login sets a cookie");
         let pair = Pair {
             hub,
+            proxy,
             cookie,
             a,
             b,
@@ -509,6 +614,24 @@ impl Pair {
             pair.wait_nodes_online(60).await;
         }
         pair
+    }
+
+    // --- Waiting for nothing to happen ----------------------------------------
+
+    /// Checks every 100 ms for `dur` that the job is still in `state`. The
+    /// runner looks at its jobs about once a second, so a wrong change of
+    /// state (a node coming back overriding a pause) needs a few seconds to
+    /// show; pass at least 4.
+    pub async fn assert_stays(&self, id: &str, state: TransferState, dur: Duration) {
+        let end = Instant::now() + dur;
+        while Instant::now() < end {
+            let job = self.job(id).await;
+            assert_eq!(
+                job.state, state,
+                "the job changed state by itself: {job:#?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 
