@@ -4,6 +4,7 @@ import { baseName, joinPath, parentPath } from '../../app/paths'
 import { confirmDiscardEdits, editWithin } from '../../app/unsaved'
 import type { ErrorBody, FileEntry, ItemResult, NodeSummary, TransferJob } from '../../proto/generated'
 import { getKnownNodes } from '../nodes/nodes'
+import { restoreTrash } from '../trash/api'
 import type { TransferStore } from '../transfers/types'
 import { createTransfer } from '../transfers/server'
 import { useTransfers } from '../transfers/TransferProvider'
@@ -13,6 +14,23 @@ import { notifyFolderChanged, notifyTrashChanged, publishChange } from './change
 import { createConflictPolicy, runWithConflicts, type RunOutcome } from './conflicts'
 import type { ConflictResolver } from './conflictTypes'
 import { useConfirm, useConflictResolver, useNotices } from './FileOpsProvider'
+import type { NoticeOptions } from './Notices'
+import {
+  UNDO_NOTICE_MS,
+  canUndoRename,
+  copiedMessage,
+  movedBackMessage,
+  movedMessage,
+  namesLabel,
+  planMoveBack,
+  quote,
+  renameUndoTakenMessage,
+  renamedBackMessage,
+  renamedMessage,
+  restoredMessage,
+  trashUndoOf,
+  trashedMessage,
+} from './undo'
 
 /**
  * File operations with everything around them: jobs in the transfer panel, the conflict dialog,
@@ -41,17 +59,15 @@ export interface FileOps {
 export interface FileOpsDeps {
   store: TransferStore
   resolver: ConflictResolver
-  notices: { error(message: string): void; info(message: string): void }
+  notices: { error(message: string): void; info(message: string, opts?: NoticeOptions): void }
   confirm: (q: { title: string; body: string; confirmLabel: string; danger?: boolean }) => Promise<boolean>
   /** The nodes as last listed (offline, capabilities), for checks before a paste goes to the hub. */
   nodes?: () => readonly NodeSummary[]
 }
 
-const quote = (name: string) => `“${name}”`
-
 /** "“a.txt”" for one item, "3 items" for several. */
 function itemsLabel(entries: readonly { name: string }[]): string {
-  return entries.length === 1 ? quote(entries[0]!.name) : `${entries.length} items`
+  return namesLabel(entries.map((e) => e.name))
 }
 
 function destLabel(node: string, destDir: string): string {
@@ -103,16 +119,22 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
   const { store, resolver, notices, confirm } = deps
   const nodesNow = deps.nodes ?? (() => [])
 
-  /** Copies or moves with a job in the transfer panel. `ok` is false when anything failed or the user cancelled. */
+  /**
+   * Copies or moves with a job in the transfer panel. `ok` is false when anything failed or the user
+   * cancelled. Unless `offerUndo` is false (it is for the undo itself), a finished move says so with an
+   * Undo button and a finished copy with a plain notice. `moved` are the items that went through, as they
+   * are now.
+   */
   async function runTransfer(
     op: 'copy' | 'move',
     node: string,
     entries: readonly FileEntry[],
     destDir: string,
-  ): Promise<{ ok: boolean }> {
-    if (entries.length === 0) return { ok: true }
+    { offerUndo = true }: { offerUndo?: boolean } = {},
+  ): Promise<{ ok: boolean; moved: FileEntry[] }> {
+    if (entries.length === 0) return { ok: true, moved: [] }
     // Moving the file that is open in the editor with unsaved changes would lose them.
-    if (op === 'move' && editWithin(node, entries) && !(await confirmDiscardEdits())) return { ok: false }
+    if (op === 'move' && editWithin(node, entries) && !(await confirmDiscardEdits())) return { ok: false, moved: [] }
     const word = op === 'copy' ? 'Copying' : 'Moving'
     let userCancelled = false
     let current: AbortController | null = null
@@ -205,7 +227,7 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
       for (const dir of uniqueParents(moved)) notifyFolderChanged(node, dir)
       if (moved.some((e) => e.kind === 'dir')) publishChange({ kind: 'node', node })
     }
-    if (!outcome) return { ok: false }
+    if (!outcome) return { ok: false, moved: [] }
 
     store.update(jobId, { currentItem: null })
     const failures = outcome.failed.map((f) => ({ name: byPath.get(f.result.source)?.name ?? baseName(f.result.source), error: f.result.error }))
@@ -220,7 +242,26 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     } else {
       store.finish(jobId, 'done', summary)
     }
-    return { ok: failures.length === 0 && !outcome.cancelled && !userCancelled }
+    const moved = outcome.done.map((d) => d.result.entry ?? { ...d.item, path: joinPath(destDir, d.item.name) })
+    if (offerUndo && outcome.done.length > 0 && !outcome.cancelled && !userCancelled) {
+      const names = outcome.done.map((d) => d.item.name)
+      const done = outcome.done
+      if (op === 'copy') notices.info(copiedMessage(names, destLabel(node, destDir)))
+      else notices.info(movedMessage(names, destLabel(node, destDir)), undoOffer(() => undoMove(node, done, destDir)))
+    }
+    return { ok: failures.length === 0 && !outcome.cancelled && !userCancelled, moved }
+  }
+
+  const undoOffer = (run: () => Promise<void>): NoticeOptions => ({ action: { label: 'Undo', run }, durationMs: UNDO_NOTICE_MS })
+
+  /** Moves what a move moved back to the folders it came from. A name that is taken there goes through the conflict dialog. */
+  async function undoMove(node: string, done: Parameters<typeof planMoveBack>[0], destDir: string): Promise<void> {
+    const back: FileEntry[] = []
+    for (const { dir, entries } of planMoveBack(done, destDir)) {
+      const res = await runTransfer('move', node, entries, dir, { offerUndo: false })
+      back.push(...res.moved)
+    }
+    if (back.length > 0) notices.info(movedBackMessage(back.map((e) => e.name)))
   }
 
   /**
@@ -293,7 +334,8 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     const byPath = new Map(entries.map((e) => [e.path, e]))
     const nameOf = (source: string) => byPath.get(source)?.name ?? baseName(source)
     const problems: Array<{ name: string; error?: ErrorBody }> = []
-    let trashed = 0
+    const trashedNames: string[] = []
+    const trashedResults: ItemResult[] = []
     let deleted = 0
     try {
       const results = await inBatches(
@@ -302,8 +344,10 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
       )
       const cannot: string[] = []
       for (const r of results) {
-        if (r.status === 'done') trashed++
-        else if (r.error?.code === 'cannot_trash') cannot.push(r.source)
+        if (r.status === 'done') {
+          trashedNames.push(nameOf(r.source))
+          trashedResults.push(r)
+        } else if (r.error?.code === 'cannot_trash') cannot.push(r.source)
         else problems.push({ name: nameOf(r.source), error: r.error })
       }
       if (cannot.length > 0) {
@@ -334,10 +378,40 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
       notifyTrashChanged(node)
     }
     if (problems.length > 0) notices.error(summarizeFailures('moved to the trash', problems))
-    const parts: string[] = []
-    if (trashed > 0) parts.push(`Moved ${trashed === 1 ? 'one item' : `${trashed} items`} to the trash`)
-    if (deleted > 0) parts.push(`Deleted ${deleted === 1 ? 'one item' : `${deleted} items`} permanently`)
-    if (parts.length > 0) notices.info(`${parts.join('. ')}.`)
+    const message = trashedMessage(trashedNames, deleted)
+    if (!message) return
+    // Only what went to the trash can come back; items deleted for good can't.
+    const undo = trashUndoOf(trashedResults)
+    notices.info(message, undo ? undoOffer(() => undoTrash(node, undo)) : undefined)
+  }
+
+  /** Puts trashed items back with the trash's own restore, which never overwrites: a taken name gets a number. */
+  async function undoTrash(node: string, undo: NonNullable<ReturnType<typeof trashUndoOf>>): Promise<void> {
+    const restored: Array<{ from: string; to: string }> = []
+    const problems: Array<{ name: string; error?: ErrorBody }> = []
+    const dirs = new Set<string>()
+    let folders = false
+    try {
+      const res = await restoreTrash(node, undo.ids)
+      for (const r of res.results) {
+        const item = undo.items.get(r.source)
+        if (r.status === 'done') {
+          restored.push({ from: item?.name ?? baseName(r.source), to: r.entry?.name ?? item?.name ?? baseName(r.source) })
+          dirs.add(parentPath(r.entry?.path ?? item?.original_path ?? '/'))
+          if ((r.entry?.kind ?? item?.kind) === 'dir') folders = true
+        } else {
+          problems.push({ name: item?.name ?? baseName(r.source), error: r.error })
+        }
+      }
+    } catch (e) {
+      notices.error(`Couldn't restore ${namesLabel([...undo.items.values()].map((i) => i.name))}. ${describeError(e)}`)
+    } finally {
+      for (const dir of dirs) notifyFolderChanged(node, dir)
+      if (folders) publishChange({ kind: 'node', node })
+      notifyTrashChanged(node)
+    }
+    if (problems.length > 0) notices.error(summarizeFailures('restored', problems))
+    if (restored.length > 0) notices.info(restoredMessage(restored))
   }
 
   async function mkdir(node: string, dir: string, name: string): Promise<FileEntry> {
@@ -350,7 +424,24 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     const res = await api.rename(node, { path: entry.path, new_name: newName })
     notifyFolderChanged(node, parentPath(entry.path))
     if (entry.kind === 'dir') publishChange({ kind: 'node', node })
+    if (canUndoRename(entry.name, res.entry.name)) {
+      notices.info(renamedMessage(res.entry.name), undoOffer(() => undoRename(node, entry, res.entry)))
+    }
     return res.entry
+  }
+
+  /** Renames back. If the old name has been taken since, say so and leave everything as it is. */
+  async function undoRename(node: string, before: FileEntry, after: FileEntry): Promise<void> {
+    if (editWithin(node, [after]) && !(await confirmDiscardEdits())) return
+    try {
+      await api.rename(node, { path: after.path, new_name: before.name })
+    } catch (e) {
+      notices.error(e instanceof ApiError && e.code === 'conflict' ? renameUndoTakenMessage(before.name) : `Couldn't undo the rename. ${describeError(e)}`)
+      return
+    }
+    notifyFolderChanged(node, parentPath(after.path))
+    if (after.kind === 'dir') publishChange({ kind: 'node', node })
+    notices.info(renamedBackMessage(before.name))
   }
 
   return { paste, transfer, trash, mkdir, rename }

@@ -4,11 +4,12 @@ import { ConfirmDialog, type ConfirmQuestion } from './ConfirmDialog'
 import { ConflictDialog } from './ConflictDialog'
 import { DropChip } from './DropChip'
 import type { ConflictChoice, ConflictInfo, ConflictResolver } from './conflictTypes'
-import { NoticeStack, type Notice } from './Notices'
+import { NoticeStack, type Notice, type NoticeOptions } from './Notices'
 import { ServerConflicts } from './ServerConflicts'
 
 type Confirm = (q: ConfirmQuestion) => Promise<boolean>
-type Notices = { error(message: string): void; info(message: string): void }
+/** `info` takes an optional action (an Undo button); one notice with an action at a time. */
+type Notices = { error(message: string): void; info(message: string, opts?: NoticeOptions): void }
 
 interface Value {
   resolver: ConflictResolver
@@ -42,8 +43,14 @@ export function FileOpsProvider({ children }: { children: ReactNode }) {
   const done = useCallback((id: number) => setQueue((q) => q.filter((p) => p.id !== id)), [])
 
   const value = useMemo<Value>(() => {
-    const push = (kind: Notice['kind'], message: string) =>
-      setNotices((list) => [...list, { id: nextId++, kind, message }].slice(-MAX_NOTICES))
+    const push = (kind: Notice['kind'], message: string, opts?: NoticeOptions) =>
+      setNotices((list) =>
+        [
+          // A new notice with an action takes the place of the old one: its action is no longer offered.
+          ...(opts?.action ? list.filter((n) => !n.action) : list),
+          { id: nextId++, kind, message, action: opts?.action, durationMs: opts?.durationMs },
+        ].slice(-MAX_NOTICES),
+      )
     return {
       resolver: (info, signal) =>
         new Promise<ConflictChoice>((resolve) => {
@@ -64,7 +71,7 @@ export function FileOpsProvider({ children }: { children: ReactNode }) {
         new Promise<boolean>((resolve) => {
           enqueue({ id: nextId++, kind: 'confirm', question, resolve })
         }),
-      notices: { error: (m) => push('error', m), info: (m) => push('info', m) },
+      notices: { error: (m) => push('error', m), info: (m, opts) => push('info', m, opts) },
     }
   }, [enqueue, done])
 

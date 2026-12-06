@@ -3,10 +3,11 @@ import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../../api/client'
-import type { BatchResponse, ConflictMode, ItemResult, NodeSummary, TransferJob } from '../../proto/generated'
+import type { BatchResponse, ConflictMode, FileEntry, ItemResult, NodeSummary, TransferJob, TrashItem } from '../../proto/generated'
 import { entry, folder } from '../browser/testData'
 import type { JobControls, JobInit, JobUpdate, TransferStore } from '../transfers/types'
 import * as api from './api'
+import { restoreTrash } from '../trash/api'
 import { subscribeChanges, type Change } from './changes'
 import { clearClipboard, copyToClipboard, cutToClipboard, getClipboard } from './clipboard'
 import { registerUnsavedEdit } from '../../app/unsaved'
@@ -17,6 +18,7 @@ import { testNode } from './testNodes'
 import { useFileOps } from './useFileOps'
 
 vi.mock('./api')
+vi.mock('../trash/api')
 // The hub's job list, as the clipboard watches it to settle a cut that is moving.
 const hubList = vi.hoisted(() => ({ jobs: [] as unknown[], listeners: new Set<() => void>() }))
 vi.mock('../transfers/server', () => ({
@@ -352,7 +354,7 @@ describe('trash', () => {
     const ops = setup()
     await act(() => ops.current.trash('node-a', [a, b]))
     expect(api.trash).toHaveBeenCalledWith('node-a', { paths: [a.path, b.path] })
-    expect(await screen.findByText('Moved 2 items to the trash.')).toBeTruthy()
+    expect(await screen.findByText('Moved 2 items to the trash')).toBeTruthy()
     expect(changes).toContainEqual({ kind: 'folder', node: 'node-a', dir: '/srv/src' })
     expect(changes).toContainEqual({ kind: 'trash', node: 'node-a' })
   })
@@ -373,7 +375,7 @@ describe('trash', () => {
     await userEvent.setup().click(screen.getByRole('button', { name: 'Delete permanently' }))
     await act(() => finished)
     expect(api.deletePermanently).toHaveBeenCalledWith('node-a', { paths: [b.path] })
-    expect(await screen.findByText('Moved one item to the trash. Deleted one item permanently.')).toBeTruthy()
+    expect(await screen.findByText('Moved “a.txt” to the trash, and deleted one item permanently')).toBeTruthy()
   })
 
   it('leaves the items alone when the user declines', async () => {
@@ -615,6 +617,355 @@ describe('between nodes', () => {
       expect(createTransfer).toHaveBeenCalled()
     } finally {
       off()
+    }
+  })
+})
+
+describe('undo', () => {
+  const undoButton = () => screen.queryByRole('button', { name: 'Undo' })
+  const press = async () => {
+    const button = await screen.findByRole('button', { name: 'Undo' })
+    await act(async () => void button.click())
+  }
+  const trashItem = (e: FileEntry, id = `/srv/.keepnet-trash/${e.name}`): TrashItem => ({
+    id,
+    name: e.name,
+    original_path: e.path,
+    deleted_at_ms: 1,
+    kind: e.kind,
+    category: e.category,
+    size: e.size,
+    trash_dir: '/srv/.keepnet-trash',
+  })
+  const trashed = (e: FileEntry): ItemResult => ({ source: e.path, status: 'done', trash_item: trashItem(e) })
+  /** A done move result: the entry in its new folder. */
+  const movedTo = (e: FileEntry, dir: string, name = e.name): ItemResult => ({
+    source: e.path,
+    status: 'done',
+    entry: { ...e, name, path: `${dir}/${name}` },
+  })
+
+  describe('trash', () => {
+    it('offers Undo for what went to the trash, and restores it by trash id', async () => {
+      vi.mocked(api.trash).mockResolvedValue(batch(trashed(a), trashed(b)))
+      vi.mocked(restoreTrash).mockResolvedValue(
+        batch(
+          { source: trashItem(a).id, status: 'done', entry: a },
+          { source: trashItem(b).id, status: 'done', entry: b },
+        ),
+      )
+      const ops = setup()
+      await act(() => ops.current.trash('node-a', [a, b]))
+      expect(screen.getByText('Moved 2 items to the trash')).toBeTruthy()
+      changes.length = 0
+      await press()
+      expect(restoreTrash).toHaveBeenCalledWith('node-a', [trashItem(a).id, trashItem(b).id])
+      expect(await screen.findByText('Restored 2 items')).toBeTruthy()
+      expect(undoButton()).toBeNull()
+      expect(changes).toContainEqual({ kind: 'folder', node: 'node-a', dir: '/srv/src' })
+      expect(changes).toContainEqual({ kind: 'trash', node: 'node-a' })
+    })
+
+    it('names one item, and says when the restore had to pick another name', async () => {
+      vi.mocked(api.trash).mockResolvedValue(batch(trashed(a)))
+      vi.mocked(restoreTrash).mockResolvedValue(
+        batch({ source: trashItem(a).id, status: 'done', entry: { ...a, name: 'a (2).txt', path: '/srv/src/a (2).txt' } }),
+      )
+      const ops = setup()
+      await act(() => ops.current.trash('node-a', [a]))
+      expect(screen.getByText('Moved “a.txt” to the trash')).toBeTruthy()
+      await press()
+      expect(await screen.findByText('Restored “a.txt” as “a (2).txt”')).toBeTruthy()
+    })
+
+    it('reports a partial restore as an error and still refreshes', async () => {
+      vi.mocked(api.trash).mockResolvedValue(batch(trashed(a), trashed(b)))
+      vi.mocked(restoreTrash).mockResolvedValue(
+        batch(
+          { source: trashItem(a).id, status: 'done', entry: a },
+          { source: trashItem(b).id, status: 'failed', error: { code: 'not_found', message: 'gone' } },
+        ),
+      )
+      const ops = setup()
+      await act(() => ops.current.trash('node-a', [a, b]))
+      await press()
+      expect((await screen.findByRole('alert')).textContent).toContain('“b.txt” couldn\'t be restored.')
+      expect(screen.getByText('Restored “a.txt”')).toBeTruthy()
+      expect(changes).toContainEqual({ kind: 'folder', node: 'node-a', dir: '/srv/src' })
+    })
+
+    it('reports a restore that fails altogether', async () => {
+      vi.mocked(api.trash).mockResolvedValue(batch(trashed(a)))
+      vi.mocked(restoreTrash).mockRejectedValue(new ApiError('node_offline', 503, 'offline'))
+      const ops = setup()
+      await act(() => ops.current.trash('node-a', [a]))
+      await press()
+      expect((await screen.findByRole('alert')).textContent).toContain('That node is offline.')
+      expect(undoButton()).toBeNull()
+    })
+
+    it('has no Undo when everything was deleted permanently, and only restores the trashed part otherwise', async () => {
+      vi.mocked(api.trash).mockResolvedValue(
+        batch({ source: b.path, status: 'failed', error: { code: 'cannot_trash', message: 'no trash' } }),
+      )
+      vi.mocked(api.deletePermanently).mockResolvedValue(batch(done(b.path)))
+      const ops = setup()
+      let finished: Promise<void>
+      act(() => {
+        finished = ops.current.trash('node-a', [b])
+      })
+      await screen.findByRole('dialog')
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Delete permanently' }))
+      await act(() => finished)
+      expect(await screen.findByText('Deleted one item permanently')).toBeTruthy()
+      expect(undoButton()).toBeNull()
+
+      cleanup()
+      vi.mocked(api.trash).mockResolvedValue(
+        batch(trashed(a), { source: b.path, status: 'failed', error: { code: 'cannot_trash', message: 'no trash' } }),
+      )
+      vi.mocked(restoreTrash).mockResolvedValue(batch({ source: trashItem(a).id, status: 'done', entry: a }))
+      const again = setup()
+      act(() => {
+        finished = again.current.trash('node-a', [a, b])
+      })
+      await screen.findByRole('dialog')
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Delete permanently' }))
+      await act(() => finished)
+      await press()
+      expect(restoreTrash).toHaveBeenCalledWith('node-a', [trashItem(a).id])
+    })
+
+    it('has no Undo when the node reports no trash ids', async () => {
+      vi.mocked(api.trash).mockResolvedValue(batch(done(a.path)))
+      const ops = setup()
+      await act(() => ops.current.trash('node-a', [a]))
+      expect(screen.getByText('Moved “a.txt” to the trash')).toBeTruthy()
+      expect(undoButton()).toBeNull()
+    })
+  })
+
+  describe('move', () => {
+    it('offers Undo that moves the items back to the folders they came from', async () => {
+      const inDocs = entry('c.txt', {}, '/srv/other')
+      vi.mocked(api.move).mockImplementation(async (_n, body) => {
+        const source = [a, b, inDocs].find((e) => e.path === body.sources[0])
+        return batch(source ? movedTo(source, body.dest_dir) : done(body.sources[0]!))
+      })
+      const ops = setup()
+      await act(() => ops.current.transfer('move', 'node-a', [a, b, inDocs], '/srv/dest'))
+      expect(screen.getByText('Moved 3 items to dest')).toBeTruthy()
+      vi.mocked(api.move).mockClear()
+      changes.length = 0
+      await press()
+      await screen.findByText('Moved 3 items back')
+      expect(vi.mocked(api.move).mock.calls.map((c) => [c[1].sources, c[1].dest_dir, c[1].conflict])).toEqual([
+        [['/srv/dest/a.txt'], '/srv/src', 'ask'],
+        [['/srv/dest/b.txt'], '/srv/src', 'ask'],
+        [['/srv/dest/c.txt'], '/srv/other', 'ask'],
+      ])
+      expect(changes).toContainEqual({ kind: 'folder', node: 'node-a', dir: '/srv/src' })
+      expect(changes).toContainEqual({ kind: 'folder', node: 'node-a', dir: '/srv/other' })
+      // The undo is not itself undoable.
+      expect(undoButton()).toBeNull()
+    })
+
+    it('undoes only what moved: skipped and failed items are not part of it', async () => {
+      vi.mocked(api.move).mockImplementation(async (_n, body) => {
+        const src = body.sources[0]!
+        if (src === a.path) return batch(movedTo(a, body.dest_dir))
+        if (src === b.path) return batch({ source: b.path, status: 'failed', error: { code: 'io', message: 'disk' } })
+        return batch(conflictOn(src))
+      })
+      const c = entry('c.txt', {}, '/srv/src')
+      const ops = setup()
+      let finished: Promise<void>
+      act(() => {
+        finished = ops.current.transfer('move', 'node-a', [a, b, c], '/srv/dest')
+      })
+      await screen.findByRole('dialog', { name: /already exists/ })
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Skip' }))
+      await act(() => finished)
+      expect(screen.getByText('Moved “a.txt” to dest')).toBeTruthy()
+      vi.mocked(api.move).mockClear()
+      vi.mocked(api.move).mockImplementation(async (_n, body) => batch(movedTo(a, body.dest_dir)))
+      await press()
+      await screen.findByText('Moved “a.txt” back')
+      expect(vi.mocked(api.move).mock.calls.map((x) => x[1].sources)).toEqual([['/srv/dest/a.txt']])
+    })
+
+    it('moves back under the name it got when the move kept both', async () => {
+      vi.mocked(api.move).mockResolvedValue(batch(movedTo(a, '/srv/dest', 'a (2).txt')))
+      const ops = setup()
+      await act(() => ops.current.transfer('move', 'node-a', [a], '/srv/dest'))
+      vi.mocked(api.move).mockClear()
+      vi.mocked(api.move).mockResolvedValue(batch(done('/srv/dest/a (2).txt')))
+      await press()
+      await waitFor(() => expect(api.move).toHaveBeenCalled())
+      expect(vi.mocked(api.move).mock.calls[0]![1].sources).toEqual(['/srv/dest/a (2).txt'])
+    })
+
+    it('asks when the original name is taken now, and skipping leaves things as they are', async () => {
+      vi.mocked(api.move).mockResolvedValueOnce(batch(movedTo(a, '/srv/dest')))
+      const ops = setup()
+      await act(() => ops.current.transfer('move', 'node-a', [a], '/srv/dest'))
+      vi.mocked(api.move).mockClear()
+      vi.mocked(api.move).mockResolvedValue(batch(conflictOn('/srv/dest/a.txt')))
+      await press()
+      expect(await screen.findByRole('dialog', { name: /“a.txt” already exists in src/ })).toBeTruthy()
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Skip' }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(vi.mocked(api.move).mock.calls.every((c) => c[1].conflict === 'ask')).toBe(true)
+      expect(screen.queryByText(/back/)).toBeNull()
+    })
+
+    it('gives a cancelled move and a failed move no Undo', async () => {
+      vi.mocked(api.move).mockResolvedValue(batch({ source: a.path, status: 'failed', error: { code: 'io', message: 'disk' } }))
+      const ops = setup()
+      await act(() => ops.current.transfer('move', 'node-a', [a], '/srv/dest'))
+      expect(undoButton()).toBeNull()
+      expect(screen.queryByText(/^Moved/)).toBeNull()
+
+      // Cancelled in the conflict dialog: item a was moved, c wasn't asked about.
+      cleanup()
+      const c = entry('c.txt', {}, '/srv/src')
+      vi.mocked(api.move).mockImplementation(async (_n, body) =>
+        batch(body.sources[0] === a.path ? movedTo(a, body.dest_dir) : conflictOn(body.sources[0]!)),
+      )
+      const again = setup()
+      let finished: Promise<void>
+      act(() => {
+        finished = again.current.transfer('move', 'node-a', [a, c], '/srv/dest')
+      })
+      await screen.findByRole('dialog')
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Cancel' }))
+      await act(() => finished)
+      expect(undoButton()).toBeNull()
+    })
+
+    it('shows a pasted cut within the node with Undo', async () => {
+      vi.mocked(api.move).mockResolvedValue(batch(movedTo(a, '/srv/dest')))
+      cutToClipboard('node-a', '/srv/src', [a])
+      const ops = setup()
+      await act(() => ops.current.paste({ node: 'node-a', dir: '/srv/dest' }))
+      expect(screen.getByText('Moved “a.txt” to dest')).toBeTruthy()
+      expect(undoButton()).toBeTruthy()
+    })
+
+    it('asks before moving back the file that is open with unsaved edits', async () => {
+      vi.mocked(api.move).mockResolvedValue(batch(movedTo(a, '/srv/dest')))
+      const ops = setup()
+      await act(() => ops.current.transfer('move', 'node-a', [a], '/srv/dest'))
+      vi.mocked(api.move).mockClear()
+      const off = registerUnsavedEdit({ node: 'node-a', path: '/srv/dest/a.txt', name: 'a.txt' })
+      try {
+        await press()
+        await screen.findByRole('dialog', { name: 'Discard unsaved changes?' })
+        expect(api.move).not.toHaveBeenCalled()
+        await userEvent.setup().click(screen.getByRole('button', { name: 'Cancel' }))
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+        expect(api.move).not.toHaveBeenCalled()
+      } finally {
+        off()
+      }
+    })
+
+    it('has no Undo between nodes', async () => {
+      vi.mocked(createTransfer).mockResolvedValue({ id: 'job-1' } as TransferJob)
+      const ops = setup()
+      await act(() => ops.current.transfer('move', 'node-a', [a], '/srv/dest', 'node-b'))
+      expect(undoButton()).toBeNull()
+    })
+  })
+
+  describe('copy', () => {
+    it('says what was copied, without Undo', async () => {
+      vi.mocked(api.copy).mockImplementation(async (_n, body) => batch(done(body.sources[0]!)))
+      const ops = setup()
+      await act(() => ops.current.transfer('copy', 'node-a', [a, b, docs], '/srv/dest'))
+      expect(screen.getByRole('status').textContent).toContain('Copied 3 items to dest')
+      expect(undoButton()).toBeNull()
+    })
+  })
+
+  describe('rename', () => {
+    const renamed = { ...a, name: 'y.txt', path: '/srv/src/y.txt' }
+
+    it('offers Undo that renames back and refreshes the folder', async () => {
+      vi.mocked(api.rename).mockResolvedValueOnce({ node: 'node-a', entry: renamed })
+      const ops = setup()
+      await act(() => ops.current.rename('node-a', a, 'y.txt'))
+      expect(screen.getByText('Renamed to “y.txt”')).toBeTruthy()
+      vi.mocked(api.rename).mockResolvedValue({ node: 'node-a', entry: a })
+      changes.length = 0
+      await press()
+      expect(api.rename).toHaveBeenLastCalledWith('node-a', { path: '/srv/src/y.txt', new_name: 'a.txt' })
+      expect(await screen.findByText('Renamed back to “a.txt”')).toBeTruthy()
+      expect(changes).toContainEqual({ kind: 'folder', node: 'node-a', dir: '/srv/src' })
+      expect(undoButton()).toBeNull()
+    })
+
+    it('says so and changes nothing when the old name is taken now', async () => {
+      vi.mocked(api.rename).mockResolvedValueOnce({ node: 'node-a', entry: renamed })
+      const ops = setup()
+      await act(() => ops.current.rename('node-a', a, 'y.txt'))
+      vi.mocked(api.rename).mockRejectedValue(new ApiError('conflict', 409, 'exists'))
+      changes.length = 0
+      await press()
+      expect((await screen.findByRole('alert')).textContent).toBe('Couldn\'t undo: “a.txt” is taken now')
+      expect(changes).toEqual([])
+      expect(undoButton()).toBeNull()
+    })
+
+    it('offers no Undo when the name did not change', async () => {
+      vi.mocked(api.rename).mockResolvedValue({ node: 'node-a', entry: a })
+      const ops = setup()
+      await act(() => ops.current.rename('node-a', a, 'a.txt'))
+      expect(undoButton()).toBeNull()
+    })
+
+    it('asks before renaming back the file that is open with unsaved edits', async () => {
+      vi.mocked(api.rename).mockResolvedValueOnce({ node: 'node-a', entry: renamed })
+      const ops = setup()
+      await act(() => ops.current.rename('node-a', a, 'y.txt'))
+      vi.mocked(api.rename).mockClear()
+      const off = registerUnsavedEdit({ node: 'node-a', path: renamed.path, name: renamed.name })
+      try {
+        await press()
+        await screen.findByRole('dialog', { name: 'Discard unsaved changes?' })
+        await userEvent.setup().click(screen.getByRole('button', { name: 'Cancel' }))
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+        expect(api.rename).not.toHaveBeenCalled()
+      } finally {
+        off()
+      }
+    })
+  })
+
+  it('keeps one undo notice: a new undoable action takes the old one away', async () => {
+    vi.mocked(api.trash).mockResolvedValue(batch(trashed(a)))
+    vi.mocked(api.rename).mockResolvedValue({ node: 'node-a', entry: { ...b, name: 'z.txt', path: '/srv/src/z.txt' } })
+    const ops = setup()
+    await act(() => ops.current.trash('node-a', [a]))
+    await act(() => ops.current.rename('node-a', b, 'z.txt'))
+    expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(1)
+    expect(screen.queryByText('Moved “a.txt” to the trash')).toBeNull()
+    expect(screen.getByText('Renamed to “z.txt”')).toBeTruthy()
+    expect(restoreTrash).not.toHaveBeenCalled()
+  })
+
+  it('stays for about 8 seconds', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      vi.mocked(api.trash).mockResolvedValue(batch(trashed(a)))
+      const ops = setup()
+      await act(() => ops.current.trash('node-a', [a]))
+      await act(() => vi.advanceTimersByTimeAsync(7000))
+      expect(undoButton()).toBeTruthy()
+      await act(() => vi.advanceTimersByTimeAsync(1500))
+      expect(undoButton()).toBeNull()
+    } finally {
+      vi.useRealTimers()
     }
   })
 })

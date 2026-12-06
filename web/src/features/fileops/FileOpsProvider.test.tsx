@@ -1,9 +1,9 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useEffect } from 'react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { entry } from '../browser/testData'
 import type { ConflictChoice, ConflictInfo, ConflictResolver } from './conflictTypes'
-import { FileOpsProvider, useConflictResolver } from './FileOpsProvider'
+import { FileOpsProvider, useConflictResolver, useNotices } from './FileOpsProvider'
 
 afterEach(cleanup)
 
@@ -68,5 +68,178 @@ describe('FileOpsProvider conflict questions', () => {
     ac.abort()
     await expect(resolver(info('a.txt'), ac.signal)).resolves.toEqual({ mode: 'cancel' })
     expect(screen.queryByRole('dialog')).toBeNull()
+  })
+})
+
+describe('notices with an action', () => {
+  let notices!: ReturnType<typeof useNotices>
+  function GrabNotices() {
+    const current = useNotices()
+    useEffect(() => {
+      notices = current
+    }, [current])
+    return null
+  }
+  const mountNotices = () =>
+    render(
+      <FileOpsProvider>
+        <GrabNotices />
+      </FileOpsProvider>,
+    )
+  const timed = async (body: () => Promise<void>) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      await body()
+    } finally {
+      vi.useRealTimers()
+    }
+  }
+
+  it('keeps working for plain callers', () => {
+    mountNotices()
+    act(() => {
+      notices.info('Plain')
+      notices.error('Broken')
+    })
+    expect(screen.getByRole('status').textContent).toBe('Plain')
+    expect(screen.getByRole('alert').textContent).toBe('Broken')
+    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
+  })
+
+  it('shows a status with a focusable Undo button and a dismiss button', () => {
+    mountNotices()
+    act(() => notices.info('Moved “a” to the trash', { action: { label: 'Undo', run: () => undefined } }))
+    const status = screen.getByRole('status')
+    const undo = screen.getByRole('button', { name: 'Undo' })
+    expect(status.contains(undo)).toBe(true)
+    expect(status.contains(screen.getByRole('button', { name: 'Dismiss' }))).toBe(true)
+    undo.focus()
+    expect(document.activeElement).toBe(undo)
+  })
+
+  it('stays for 8 seconds, then goes away', async () => {
+    await timed(async () => {
+      mountNotices()
+      act(() => notices.info('Done', { action: { label: 'Undo', run: () => undefined } }))
+      await act(() => vi.advanceTimersByTimeAsync(7900))
+      expect(screen.getByRole('button', { name: 'Undo' })).toBeTruthy()
+      await act(() => vi.advanceTimersByTimeAsync(200))
+      expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
+    })
+  })
+
+  it('honors durationMs', async () => {
+    await timed(async () => {
+      mountNotices()
+      act(() => notices.info('Done', { durationMs: 1000 }))
+      await act(() => vi.advanceTimersByTimeAsync(1100))
+      expect(screen.queryByRole('status')).toBeNull()
+    })
+  })
+
+  it('pauses the timer while hovered and goes on with the time that was left', async () => {
+    await timed(async () => {
+      mountNotices()
+      act(() => notices.info('Done', { action: { label: 'Undo', run: () => undefined } }))
+      await act(() => vi.advanceTimersByTimeAsync(6000))
+      const status = screen.getByRole('status')
+      fireEvent.pointerEnter(status)
+      await act(() => vi.advanceTimersByTimeAsync(20_000))
+      expect(screen.getByRole('button', { name: 'Undo' })).toBeTruthy()
+      fireEvent.pointerLeave(status)
+      await act(() => vi.advanceTimersByTimeAsync(1500))
+      expect(screen.getByRole('button', { name: 'Undo' })).toBeTruthy()
+      await act(() => vi.advanceTimersByTimeAsync(700))
+      expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
+    })
+  })
+
+  it('pauses the timer while a button inside has the focus', async () => {
+    await timed(async () => {
+      mountNotices()
+      act(() => notices.info('Done', { action: { label: 'Undo', run: () => undefined } }))
+      const undo = screen.getByRole('button', { name: 'Undo' })
+      await act(async () => undo.focus())
+      await act(() => vi.advanceTimersByTimeAsync(30_000))
+      expect(screen.getByRole('button', { name: 'Undo' })).toBeTruthy()
+      // Moving the focus between the two buttons of the notice doesn't count as leaving it.
+      await act(async () => screen.getByRole('button', { name: 'Dismiss' }).focus())
+      await act(() => vi.advanceTimersByTimeAsync(30_000))
+      expect(screen.getByRole('button', { name: 'Undo' })).toBeTruthy()
+      await act(async () => (document.activeElement as HTMLElement).blur())
+      await act(() => vi.advanceTimersByTimeAsync(8100))
+      expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
+    })
+  })
+
+  it('runs the action once however often Undo is pressed, disables the button meanwhile and removes the notice', async () => {
+    mountNotices()
+    let finish!: () => void
+    const run = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)))
+    act(() => notices.info('Done', { action: { label: 'Undo', run } }))
+    const undo = screen.getByRole('button', { name: 'Undo' })
+    await act(async () => {
+      undo.click()
+      undo.click()
+      undo.click()
+    })
+    expect(run).toHaveBeenCalledTimes(1)
+    expect((undo as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByRole('status')).toBeTruthy()
+    await act(async () => finish())
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not time out while the action runs', async () => {
+    await timed(async () => {
+      mountNotices()
+      let finish!: () => void
+      act(() => notices.info('Done', { action: { label: 'Undo', run: () => new Promise<void>((r) => (finish = r)) } }))
+      await act(async () => screen.getByRole('button', { name: 'Undo' }).click())
+      await act(() => vi.advanceTimersByTimeAsync(30_000))
+      expect(screen.getByRole('status')).toBeTruthy()
+      await act(async () => finish())
+      expect(screen.queryByRole('status')).toBeNull()
+    })
+  })
+
+  it('removes the notice even when the action throws', async () => {
+    mountNotices()
+    act(() =>
+      notices.info('Done', {
+        action: {
+          label: 'Undo',
+          run: async () => {
+            throw new Error('boom')
+          },
+        },
+      }),
+    )
+    // The caller's action reports its own errors; a stray throw must not leave the notice stuck.
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await act(async () => screen.getByRole('button', { name: 'Undo' }).click())
+    log.mockRestore()
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('shows one undo notice at a time: a new one replaces the old, other notices stay', () => {
+    mountNotices()
+    const first = vi.fn()
+    const second = vi.fn()
+    act(() => {
+      notices.error('Something failed')
+      notices.info('First', { action: { label: 'Undo', run: first } })
+      notices.info('Plain')
+      notices.info('Second', { action: { label: 'Undo', run: second } })
+    })
+    expect(screen.queryByText('First')).toBeNull()
+    expect(screen.getByText('Second')).toBeTruthy()
+    expect(screen.getByText('Plain')).toBeTruthy()
+    expect(screen.getByRole('alert').textContent).toBe('Something failed')
+    expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(1)
+    act(() => screen.getByRole('button', { name: 'Undo' }).click())
+    expect(first).not.toHaveBeenCalled()
+    expect(second).toHaveBeenCalledTimes(1)
   })
 })

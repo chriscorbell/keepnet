@@ -123,6 +123,34 @@
   background: var(--bg-hover);
   color: var(--text);
 }
+/* A notice with a button (Undo) */
+.notice-action {
+  flex: none;
+  align-self: center;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--dur) var(--ease);
+}
+.notice-action:hover:not(:disabled) {
+  background: var(--accent-bg);
+}
+.notice-action:focus-visible,
+.notice-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.notice-action:disabled {
+  color: var(--text-faint);
+  cursor: default;
+}
 @keyframes notice-in {
   from {
     opacity: 0;
@@ -132,6 +160,9 @@
 @media (prefers-reduced-motion: reduce) {
   .notice {
     animation: none;
+  }
+  .notice-action {
+    transition: none;
   }
 }
 
@@ -183,6 +214,11 @@
     width: var(--touch-target);
     height: var(--touch-target);
     margin: -8px -4px -8px 0;
+  }
+  .notice-action {
+    height: var(--touch-target);
+    margin: -8px 0;
+    padding: 0 12px;
   }
 }
 @media (max-width: 767px) {
