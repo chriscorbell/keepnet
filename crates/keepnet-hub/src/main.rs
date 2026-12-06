@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "keepnet-hub", version, about = "Keepnet hub")]
+#[command(name = "keepnet-hub", version = keepnet_proto::VERSION, about = "Keepnet hub")]
 struct Cli {
     /// Path to the TOML config file.
     #[arg(long, global = true, env = "KEEPNET_CONFIG")]

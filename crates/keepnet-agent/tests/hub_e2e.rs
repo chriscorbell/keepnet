@@ -221,7 +221,7 @@ async fn hello_and_liveness() {
     );
     assert_eq!(conn.hello.os, std::env::consts::OS);
     assert_eq!(conn.hello.arch, std::env::consts::ARCH);
-    assert_eq!(conn.hello.agent_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(conn.hello.agent_version, keepnet_proto::VERSION);
     assert!(!conn.hello.hostname.is_empty());
 
     // The agent answers the hub's pings.

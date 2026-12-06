@@ -208,7 +208,7 @@ pub async fn run(opts: &DoctorOptions) -> Report {
     checks.push(local::windows_startup(opts));
 
     Report {
-        agent_version: env!("CARGO_PKG_VERSION").into(),
+        agent_version: keepnet_proto::VERSION.into(),
         config_path: opts.config_path.display().to_string(),
         checks,
     }

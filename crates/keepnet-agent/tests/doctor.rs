@@ -93,7 +93,7 @@ fn status_at(state: ConnState, index: Option<AgentIndexStatus>) -> AgentStatus {
         since_ms: NOW_MS - 3_600_000,
         updated_ms: NOW_MS - 5_000,
         pid: 4242,
-        agent_version: env!("CARGO_PKG_VERSION").into(),
+        agent_version: keepnet_proto::VERSION.into(),
         hub_url: "https://hub.example.lan".into(),
         last_error: None,
         index,
@@ -976,7 +976,7 @@ async fn the_report_serializes_and_renders_with_fix_lines() {
     let report = run(&sb, &config(&dead_url(), "kac_node-1.secret-one")).await;
 
     let json: serde_json::Value = serde_json::to_value(&report).unwrap();
-    assert_eq!(json["agent_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json["agent_version"], keepnet_proto::VERSION);
     assert_eq!(json["config_path"], sb.config_path().display().to_string());
     let checks = json["checks"].as_array().unwrap();
     let by_id = |id: &str| checks.iter().find(|c| c["id"] == id).unwrap();

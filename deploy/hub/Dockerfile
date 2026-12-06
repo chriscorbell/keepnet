@@ -127,10 +127,13 @@ ARG CARGO_CACHE_ID=default
 # The repository URL the hub's web UI links to as its source (AGPL-3.0). The
 # hub reads KEEPNET_SOURCE_URL when it is compiled; empty means none.
 ARG SOURCE=
+# The version the hub reports (keepnet_proto::VERSION), prerelease suffix
+# included; empty means the crate version.
+ARG VERSION=
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,id=keepnet-hub-target-${CARGO_CACHE_ID},target=/src/target,sharing=locked \
-    KEEPNET_SOURCE_URL="${SOURCE}" cargo build --release -p keepnet-hub --locked && \
+    KEEPNET_SOURCE_URL="${SOURCE}" KEEPNET_VERSION="${VERSION}" cargo build --release -p keepnet-hub --locked && \
     install -D target/release/keepnet-hub /out/keepnet-hub
 
 # ------------------------------------------------------------- hub-base

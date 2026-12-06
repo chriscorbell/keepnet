@@ -73,6 +73,11 @@ for t in "${agent_targets[@]}" "${hub_targets[@]}"; do
   grep -qx "$t" <<<"$installed" || { echo "release: rustup target add $t"; rustup target add "$t"; }
 done
 
+# The agent and hub report this version (`keepnet-agent version`, the hub's
+# session and web UI). Cargo's version has no prerelease suffix (0.1.0 for
+# v0.1.0-rc2), so the build reads KEEPNET_VERSION instead (keepnet_proto::VERSION).
+export KEEPNET_VERSION=$version
+
 # A separate target dir keeps release builds from disturbing a dev build.
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target/release-build}
 

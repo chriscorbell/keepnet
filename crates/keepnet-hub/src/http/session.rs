@@ -38,7 +38,7 @@ fn info(setup_required: bool, username: Option<String>, config: &Config) -> Sess
     SessionInfo {
         setup_required,
         user: username.map(|username| UserInfo { username }),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: keepnet_proto::VERSION.to_string(),
         dev_mode: config.dev_mode,
         source_url: config.effective_source_url(),
     }

@@ -67,7 +67,7 @@ pub fn client_config(ca_cert: Option<&Path>) -> Result<ClientConfig> {
 pub fn http_client(config: ClientConfig) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .tls_backend_preconfigured(config)
-        .user_agent(concat!("keepnet-agent/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("keepnet-agent/{}", keepnet_proto::VERSION))
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(30))
         // The hub is reached directly: WebSocket dialing ignores proxy

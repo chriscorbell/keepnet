@@ -44,7 +44,7 @@ pub async fn join(
         hostname: gethostname::gethostname().to_string_lossy().into_owned(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        agent_version: keepnet_proto::VERSION.to_string(),
         protocol_version: PROTOCOL_VERSION,
     };
     let base = endpoints.base_string();

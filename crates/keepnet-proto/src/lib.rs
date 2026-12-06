@@ -36,6 +36,19 @@ pub mod names;
 pub mod path;
 pub mod routes;
 
+/// This build's release version, such as `0.1.0` or `0.1.0-rc2`.
+///
+/// Release builds set `KEEPNET_VERSION` from the tag (without the `v`) while
+/// compiling (`scripts/release.sh`, `.github/workflows/release.yml`, the
+/// container images), which keeps a prerelease suffix that Cargo's version
+/// can't carry. Other builds use the crate version. Agent and hub report it
+/// for display only: whether they can work together is decided by
+/// [`PROTOCOL_VERSION`].
+pub const VERSION: &str = match option_env!("KEEPNET_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 /// Current agent <-> hub protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Oldest agent protocol version the hub still accepts.
@@ -44,3 +57,20 @@ pub const MIN_PROTOCOL_VERSION: u32 = 1;
 pub use error::{ErrorBody, ErrorCode};
 pub use fs::{EntryKind, FileCategory, FileEntry, Volume};
 pub use path::{Location, PathError};
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_version_is_the_crate_version_or_a_prerelease_of_it() {
+        // `0.1.0`, or `0.1.0-rc2` from a release build's KEEPNET_VERSION.
+        let crate_version = env!("CARGO_PKG_VERSION");
+        assert!(
+            super::VERSION == crate_version
+                || super::VERSION
+                    .strip_prefix(crate_version)
+                    .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1),
+            "VERSION {:?} doesn't match the crate version {crate_version}",
+            super::VERSION
+        );
+    }
+}

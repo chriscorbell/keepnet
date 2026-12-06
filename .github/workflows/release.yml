@@ -123,6 +123,9 @@ jobs:
       - run: cargo build --release --locked -p keepnet-agent --target ${{ matrix.target }}
         env:
           KEEPNET_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          # The version the agent reports, prerelease suffix included
+          # (scripts/release.sh sets it the same way for the other builds).
+          KEEPNET_VERSION: ${{ needs.version.outputs.version }}
       - name: Collect
         run: |
           mkdir -p dist

@@ -42,10 +42,13 @@ ARG CARGO_CACHE_ID=default
 # Passed to the build as KEEPNET_SOURCE_URL, the same as for the hub (the agent
 # doesn't read it); empty means none.
 ARG SOURCE=
+# The version the agent reports (keepnet_proto::VERSION), prerelease suffix
+# included; empty means the crate version.
+ARG VERSION=
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,id=keepnet-agent-target-${CARGO_CACHE_ID},target=/src/target,sharing=locked \
-    KEEPNET_SOURCE_URL="${SOURCE}" cargo build --release -p keepnet-agent --locked && \
+    KEEPNET_SOURCE_URL="${SOURCE}" KEEPNET_VERSION="${VERSION}" cargo build --release -p keepnet-agent --locked && \
     install -D target/release/keepnet-agent /out/keepnet-agent && \
     if readelf -l /out/keepnet-agent | grep -q INTERP || readelf -d /out/keepnet-agent 2>/dev/null | grep -q NEEDED; then \
       echo "keepnet-agent is not statically linked:" >&2; readelf -d /out/keepnet-agent >&2; exit 1; \

@@ -83,7 +83,7 @@ async fn the_status_file_follows_the_connection() {
     .await;
     assert_eq!(up.pid, std::process::id());
     assert_eq!(up.hub_url, hub.url());
-    assert_eq!(up.agent_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(up.agent_version, keepnet_proto::VERSION);
     assert!(up.last_error.is_none());
     assert!(up.index.is_some());
     assert!(up.updated_ms >= up.since_ms);

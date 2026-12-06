@@ -96,7 +96,8 @@ Build arguments: `ALPINE_VERSION`, `RUST_VERSION`, `NODE_VERSION` and
 `TOOL_PACKAGES` (the preview tools, as Alpine packages), `OFFICE_PACKAGES`
 (what the `full` image adds), `HW_PACKAGES` (VAAPI drivers; set it to an empty
 string for none, or to the Intel drivers alone to save about 200 MB), `VERSION`
-and `SOURCE` (image labels). `PDFIUM_RELEASE` and the `PDFIUM_SHA256_*` sums next
+(the version the binaries report, such as `0.1.0-rc2`, and the image label) and
+`SOURCE` (the source link and image label). `PDFIUM_RELEASE` and the `PDFIUM_SHA256_*` sums next
 to it pin the pdfium download; the build checks the archive against the sum before
 unpacking it, and `scripts/fetch-pdfium.sh` reads the same lines, so that is the one
 place to update. The Rust and web builds use BuildKit cache mounts, so rebuilds

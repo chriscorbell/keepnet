@@ -290,7 +290,7 @@ impl StatusReporter {
                 since_ms: now,
                 updated_ms: now,
                 pid: std::process::id(),
-                agent_version: env!("CARGO_PKG_VERSION").to_string(),
+                agent_version: keepnet_proto::VERSION.to_string(),
                 hub_url: hub_url.to_string(),
                 last_error: None,
                 index: None,

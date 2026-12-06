@@ -214,7 +214,7 @@ pub async fn run_with_timings(
                 );
                 tracing::error!(
                     "the hub can't work with this agent version ({}); update the agent or the hub",
-                    env!("CARGO_PKG_VERSION")
+                    keepnet_proto::VERSION
                 );
                 backoff.reset();
                 timings.backoff_max
@@ -421,7 +421,7 @@ async fn session(
 fn hello(config: &AgentConfig) -> Hello {
     Hello {
         protocol_version: PROTOCOL_VERSION,
-        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        agent_version: keepnet_proto::VERSION.to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         hostname: gethostname::gethostname().to_string_lossy().into_owned(),

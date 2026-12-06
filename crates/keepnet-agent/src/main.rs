@@ -186,7 +186,7 @@ fn real_main(cli: Cli) -> Result<i32> {
         Command::Version => {
             println!(
                 "keepnet-agent {} (protocol {}, {}-{})",
-                env!("CARGO_PKG_VERSION"),
+                keepnet_proto::VERSION,
                 keepnet_proto::PROTOCOL_VERSION,
                 std::env::consts::OS,
                 std::env::consts::ARCH
