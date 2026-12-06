@@ -498,6 +498,7 @@ impl Run {
             pipe = Some(relay::start(
                 self.engine.throttle.clone(),
                 self.engine.stats.clone(),
+                self.engine.faults.clone(),
                 move |n| {
                     rt.live.fetch_add(n, Ordering::Relaxed);
                     if !first {

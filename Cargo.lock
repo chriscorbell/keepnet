@@ -1334,6 +1334,7 @@ dependencies = [
  "httpdate",
  "jpeg-encoder",
  "keepnet-agent",
+ "keepnet-hub",
  "keepnet-proto",
  "libc",
  "mime_guess",

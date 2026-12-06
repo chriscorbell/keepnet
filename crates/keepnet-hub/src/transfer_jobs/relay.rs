@@ -69,6 +69,92 @@ impl Drop for Counted {
     }
 }
 
+/// Fault hooks for the integration tests, compiled only with the
+/// `test-hooks` feature (the tests enable it through a dev-dependency; a
+/// normal build has none of this). Without the feature [`Faults`] is an
+/// empty type and every call below does nothing.
+#[derive(Default)]
+pub struct Faults {
+    #[cfg(feature = "test-hooks")]
+    hooks: hooks::State,
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) mod hooks {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    #[derive(Default)]
+    pub struct State {
+        /// The destination's pull reads nothing while this is set.
+        pub blocked: AtomicBool,
+        /// Pipes to let through before the next one gets a flipped byte.
+        pub corrupt_after: Mutex<Option<u32>>,
+        /// Pipes started (files with bytes to send).
+        pub started: AtomicU64,
+        /// Bytes the pumps took from source uploads.
+        pub taken: AtomicU64,
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl Faults {
+    pub fn set_blocked(&self, blocked: bool) {
+        self.hooks.blocked.store(blocked, Ordering::SeqCst);
+    }
+
+    pub fn corrupt_after(&self, files: u32) {
+        *self.hooks.corrupt_after.lock().expect("hooks poisoned") = Some(files);
+    }
+
+    pub fn started(&self) -> u64 {
+        self.hooks.started.load(Ordering::SeqCst)
+    }
+
+    pub fn taken(&self) -> u64 {
+        self.hooks.taken.load(Ordering::SeqCst)
+    }
+
+    /// A pipe starts: is this the one to corrupt?
+    fn on_start(&self) -> bool {
+        self.hooks.started.fetch_add(1, Ordering::SeqCst);
+        let mut left = self.hooks.corrupt_after.lock().expect("hooks poisoned");
+        match *left {
+            Some(0) => {
+                *left = None;
+                true
+            }
+            Some(n) => {
+                *left = Some(n - 1);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Holds the destination's reads back while they are blocked.
+    async fn gate(&self) {
+        while self.hooks.blocked.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn on_taken(&self, n: u64) {
+        self.hooks.taken.fetch_add(n, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+impl Faults {
+    fn on_start(&self) -> bool {
+        false
+    }
+
+    async fn gate(&self) {}
+
+    fn on_taken(&self, _: u64) {}
+}
+
 /// Paces all transfers to `rate` bytes per second together (0: unlimited).
 pub struct Throttle {
     rate: u64,
@@ -128,19 +214,23 @@ pub type RelaySource = Box<dyn Stream<Item = io::Result<Bytes>> + Send + Unpin>;
 pub fn start(
     throttle: Arc<Throttle>,
     stats: Arc<RelayStats>,
+    faults: Arc<Faults>,
     on_delivered: impl FnMut(u64) + Send + 'static,
 ) -> Relay {
     let (source_tx, source_rx) = oneshot::channel::<RelaySource>();
     let (tx, rx) = mpsc::channel::<io::Result<Counted>>(RELAY_DEPTH);
+    let corrupt = faults.on_start();
+    let pump_faults = faults.clone();
     let handle = tokio::spawn(async move {
         if let Ok(source) = source_rx.await {
-            pump(source, tx, throttle, stats).await;
+            pump(source, tx, throttle, stats, pump_faults, corrupt).await;
         }
         // No source: `tx` drops and the body ends short.
     });
     let mut on_delivered = on_delivered;
-    let stream = futures_util::stream::unfold(rx, move |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
+    let stream = futures_util::stream::unfold((rx, faults), move |(mut rx, faults)| async move {
+        faults.gate().await;
+        rx.recv().await.map(|item| (item, (rx, faults)))
     })
     .map(move |item| {
         item.map(|mut c| {
@@ -160,15 +250,24 @@ async fn pump(
     tx: mpsc::Sender<io::Result<Counted>>,
     throttle: Arc<Throttle>,
     stats: Arc<RelayStats>,
+    faults: Arc<Faults>,
+    mut corrupt: bool,
 ) {
     while let Some(item) = source.next().await {
         match item {
             Ok(mut chunk) => {
                 while !chunk.is_empty() {
-                    let piece = chunk.split_to(chunk.len().min(RELAY_CHUNK));
+                    let mut piece = chunk.split_to(chunk.len().min(RELAY_CHUNK));
                     throttle.take(piece.len()).await;
                     let len = piece.len() as u64;
                     stats.add(len);
+                    faults.on_taken(len);
+                    if std::mem::take(&mut corrupt) {
+                        // A test hook: one wrong byte, as a bad disk would.
+                        let mut bad = piece.to_vec();
+                        bad[0] ^= 0xff;
+                        piece = Bytes::from(bad);
+                    }
                     let counted = Counted {
                         data: piece,
                         len,
@@ -209,9 +308,14 @@ mod tests {
         let stats = Arc::new(RelayStats::default());
         let delivered = Arc::new(AtomicU64::new(0));
         let d = delivered.clone();
-        let relay = start(Arc::new(Throttle::new(rate)), stats.clone(), move |n| {
-            d.fetch_add(n, Ordering::SeqCst);
-        });
+        let relay = start(
+            Arc::new(Throttle::new(rate)),
+            stats.clone(),
+            Arc::new(Faults::default()),
+            move |n| {
+                d.fetch_add(n, Ordering::SeqCst);
+            },
+        );
         (relay, stats, delivered)
     }
 

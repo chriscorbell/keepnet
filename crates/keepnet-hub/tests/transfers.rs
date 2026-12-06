@@ -716,34 +716,82 @@ async fn audit_rows_per_item() {
     p.stop().await;
 }
 
-/// A big file crosses a slow link with the hub holding only a few buffers.
+/// A destination that stops reading stops the source too: the hub holds only
+/// a few chunks, whatever the size of the file.
 ///
-/// The destination agent's disk can't be slowed from a test, so the hub's own
-/// `max_bytes_per_sec` stands in for a slow receiver: the relay is paced the
-/// way a slow destination would pace it, and the hub's peak in-transit bytes
-/// (`relay_peak_buffered_bytes`) must stay far below the file's size.
+/// The destination's pull is blocked by a test hook (as if its disk stalled).
+/// The hub must then stop taking bytes from the source's upload after the
+/// pipe's few chunks, so the source's progress stays at the destination's
+/// (nothing). When the destination reads again the copy finishes, and the
+/// most the hub ever held in transit stayed within the pipe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_slow_link_keeps_the_relay_small() {
+async fn a_stalled_destination_stalls_the_source() {
     const MIB: usize = 1024 * 1024;
-    let p = Pair::start_with("", "", throttled(4 * MIB as u64)).await;
+    // A fixed budget, not derived from the hub's constants (the pipe is a few
+    // 128 KiB chunks), so that raising the pipe's depth makes this fail.
+    let pipe = MIB as u64;
+    let p = Pair::start().await;
+    let jobs = &p.hub.hub.state().transfer_jobs;
     let data = pattern(32 * MIB, 5);
     put(&p.files_a, "huge.bin", &data);
     std::fs::create_dir_all(p.db("inbox")).unwrap();
 
+    jobs.set_destination_reads_blocked(true);
     let created = p.copy(&["huge.bin"], "inbox").await;
+
+    // The source starts uploading, fills the pipe and then stalls: its
+    // progress settles and stays put while 32 MiB are still waiting.
+    common::eventually(30, "the source to start uploading", || {
+        jobs.relay_bytes_taken() > 0
+    })
+    .await;
+    let mut last = jobs.relay_bytes_taken();
+    let mut quiet = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while quiet < 15 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = jobs.relay_bytes_taken();
+        if now == last {
+            quiet += 1;
+        } else {
+            quiet = 0;
+            last = now;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the source never stalled: the hub took {now} bytes"
+        );
+    }
+    assert!(
+        last <= pipe,
+        "the destination read nothing, yet the hub took {last} bytes from the source (pipe: {pipe})"
+    );
+    assert!(last > 0, "the source never sent anything");
+    assert!(jobs.relay_peak_buffered_bytes() <= pipe);
+    let job = p.job(&created.id).await;
+    assert!(
+        !matches!(job.state, TransferState::Done | TransferState::Failed),
+        "{job:#?}"
+    );
+    assert!(
+        stage_len(&p.db("inbox")).unwrap_or(0) == 0,
+        "nothing reached the destination"
+    );
+
+    // The destination reads again: the copy completes, still within the pipe.
+    jobs.set_destination_reads_blocked(false);
     let job = p.wait_done(&created.id).await;
     assert_eq!(item(&job, 0).status, TransferItemStatus::Done);
-
     let copied = std::fs::read(p.db("inbox/huge.bin")).unwrap();
-    assert_eq!(
-        blake3::hash(&copied),
-        blake3::hash(&data),
+    assert!(
+        blake3::hash(&copied) == blake3::hash(&data),
         "the 32 MiB copy is identical"
     );
-    let peak = p.hub.hub.state().transfer_jobs.relay_peak_buffered_bytes();
+    assert_eq!(jobs.relay_bytes_taken(), data.len() as u64);
+    let peak = jobs.relay_peak_buffered_bytes();
     assert!(
-        peak < 8 * MIB as u64,
-        "the hub held {peak} bytes in transit while relaying a {} byte file",
+        peak <= pipe,
+        "the hub held {peak} bytes in transit while relaying a {} byte file (pipe: {pipe})",
         data.len()
     );
     p.stop().await;

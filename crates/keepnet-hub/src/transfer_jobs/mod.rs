@@ -164,6 +164,7 @@ pub(crate) struct Engine {
     pub slots: Arc<slots::Slots>,
     pub throttle: Arc<relay::Throttle>,
     pub stats: Arc<relay::RelayStats>,
+    pub faults: Arc<relay::Faults>,
     loaded: tokio::sync::OnceCell<()>,
     /// Stages may be waiting in `transfer_cleanup`.
     cleanup_due: AtomicBool,
@@ -195,6 +196,7 @@ impl TransferJobs {
             slots: slots::Slots::new(config.max_active, config.per_node),
             throttle: Arc::new(relay::Throttle::new(config.max_bytes_per_sec)),
             stats: Arc::new(relay::RelayStats::default()),
+            faults: Arc::new(relay::Faults::default()),
             jobs: Mutex::new(HashMap::new()),
             loaded: tokio::sync::OnceCell::new(),
             cleanup_due: AtomicBool::new(false),
@@ -224,6 +226,33 @@ impl TransferJobs {
     /// destination slows the source instead of filling the hub's memory.
     pub fn relay_peak_buffered_bytes(&self) -> u64 {
         self.engine.stats.peak()
+    }
+
+    /// Test hook: while set, the destination's pulls read nothing, as if its
+    /// disk had stalled. Only with the `test-hooks` feature.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_destination_reads_blocked(&self, blocked: bool) {
+        self.engine.faults.set_blocked(blocked);
+    }
+
+    /// Test hook: flips one byte of a file in flight. The next `files` files
+    /// that have bytes to relay pass untouched; the one after that is
+    /// corrupted (once). Only with the `test-hooks` feature.
+    #[cfg(feature = "test-hooks")]
+    pub fn corrupt_a_relayed_file_after(&self, files: u32) {
+        self.engine.faults.corrupt_after(files);
+    }
+
+    /// Test hook: files relayed so far (zero-length files have no relay).
+    #[cfg(feature = "test-hooks")]
+    pub fn relays_started(&self) -> u64 {
+        self.engine.faults.started()
+    }
+
+    /// Test hook: bytes the hub has taken from source uploads so far.
+    #[cfg(feature = "test-hooks")]
+    pub fn relay_bytes_taken(&self) -> u64 {
+        self.engine.faults.taken()
     }
 
     /// Creates a job and starts it.

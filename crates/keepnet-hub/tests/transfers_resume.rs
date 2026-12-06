@@ -253,6 +253,139 @@ async fn a_corrupted_stage_fails_with_hash_mismatch() {
     big.p.stop().await;
 }
 
+/// A byte goes wrong on its way (a test hook flips one in the hub's relay)
+/// during a fresh copy, not a resume. The two digests differ at the end: the
+/// file fails with `hash_mismatch`, the bad copy and its stage are removed
+/// and nothing shows at the final name. A retry copies it again, correctly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_byte_flipped_in_flight_fails_a_fresh_copy() {
+    let p = Pair::start().await;
+    let jobs = &p.hub.hub.state().transfer_jobs;
+    let data = pattern(1536 * KIB, 21);
+    put(&p.files_a, "a.bin", &data);
+    let inbox = p.db("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+
+    jobs.corrupt_a_relayed_file_after(0);
+    let id = p.copy(&["a.bin"], "inbox").await.id;
+    let job = p.wait_state(&id, TransferState::Failed, 60).await;
+    let it = item(&job, 0);
+    assert_eq!(it.status, TransferItemStatus::Failed, "{it:?}");
+    let error = it.error.as_ref().expect("an error");
+    assert_eq!(code_of(error), "hash_mismatch", "{it:?}");
+    assert!(
+        error.message.contains("different copy") && error.message.contains("discarded"),
+        "{}",
+        error.message
+    );
+    assert_eq!(it.files_done, 0);
+    common::eventually(20, "the bad stage to be removed", || {
+        stages(&inbox).is_empty()
+    })
+    .await;
+    assert!(
+        names_in(&inbox).is_empty(),
+        "a copy that failed verification leaves nothing: {:?}",
+        names_in(&inbox)
+    );
+    let rows = p.audit("transfer.copy").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].result, "hash_mismatch", "{rows:?}");
+    assert_eq!(jobs.relays_started(), 1);
+
+    // The hook fired once: the retry starts from zero and verifies.
+    p.retry(&id).await;
+    p.wait_done(&id).await;
+    assert_eq!(jobs.relays_started(), 2, "the file was relayed once more");
+    let copied = std::fs::read(inbox.join("a.bin")).unwrap();
+    assert!(blake3::hash(&copied) == blake3::hash(&data), "identical");
+    assert!(stages(&inbox).is_empty());
+    let rows = p.audit("transfer.copy").await;
+    assert!(
+        rows.iter().any(|r| r.result == "hash_mismatch") && rows.iter().any(|r| r.result == "ok"),
+        "{rows:?}"
+    );
+    p.stop().await;
+}
+
+/// One file of a folder arrives different. That file fails, the others are
+/// verified and kept in the stage, and the item fails with the stage kept
+/// (nothing at the final name). A retry copies only the failed file, then
+/// finishes the folder with every file correct.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mismatch_in_one_file_of_a_folder_fails_only_that_file() {
+    let p = Pair::start().await;
+    let jobs = &p.hub.hub.state().transfer_jobs;
+    let tree = p.files_a.join("tree");
+    put(&tree, "one.bin", &pattern(300 * KIB, 31));
+    put(&tree, "sub/two.bin", &pattern(300 * KIB, 32));
+    put(&tree, "three.bin", &pattern(300 * KIB, 33));
+    put(&tree, "four.txt", b"small\n");
+    put(&tree, "zero.bin", b"");
+    let inbox = p.db("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let want = snapshot(&tree);
+
+    // The second file that has bytes to relay goes wrong.
+    jobs.corrupt_a_relayed_file_after(1);
+    let id = p.copy(&["tree"], "inbox").await.id;
+    let job = p.wait_state(&id, TransferState::Failed, 60).await;
+    let it = item(&job, 0);
+    assert_eq!(it.status, TransferItemStatus::Failed, "{it:?}");
+    assert_eq!(it.files_total, 5, "{it:?}");
+    assert_eq!(it.files_failed, 1, "{it:?}");
+    assert_eq!(it.files_done, 4, "the other files finished: {it:?}");
+    assert_eq!(it.failures.len(), 1, "{it:?}");
+    let bad = it.failures[0].rel.clone();
+    assert_eq!(code_of(&it.failures[0].error), "hash_mismatch", "{it:?}");
+    assert!(
+        want.get(&format!("{bad}")).is_some_and(|n| n.len > 0),
+        "{bad:?} is one of the files"
+    );
+    assert_eq!(
+        jobs.relays_started(),
+        4,
+        "every file with bytes was relayed"
+    );
+
+    // The stage is kept, holding the good files and not the bad one; nothing
+    // is at the final name.
+    assert!(!inbox.join("tree").exists(), "{:?}", names_in(&inbox));
+    let stage = stages(&inbox);
+    assert_eq!(stage.len(), 1, "the stage is kept: {:?}", names_in(&inbox));
+    let staged = snapshot(&stage[0]);
+    assert!(!staged.contains_key(&bad), "the bad copy was discarded");
+    for (rel, node) in &want {
+        if rel.is_empty() || node.kind == Kind::Dir || *rel == bad {
+            continue;
+        }
+        let got = staged
+            .get(rel)
+            .unwrap_or_else(|| panic!("{rel:?} is missing from the stage"));
+        assert_eq!(got.digest, node.digest, "{rel:?} in the stage is intact");
+    }
+    let rows = p.audit("transfer.copy").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].result, "hash_mismatch", "{rows:?}");
+
+    // Retry: only the failed file is copied again.
+    p.retry(&id).await;
+    let job = p.wait_done(&id).await;
+    assert_eq!(item(&job, 0).status, TransferItemStatus::Done);
+    assert_eq!(
+        jobs.relays_started(),
+        5,
+        "only the failed file was relayed again"
+    );
+    assert_same_content(&want, &snapshot(&inbox.join("tree")), "the retried copy");
+    assert_same_mtimes(&want, &snapshot(&inbox.join("tree")), "the retried copy");
+    assert!(stages(&inbox).is_empty(), "{:?}", stages(&inbox));
+    let rows = p.audit("transfer.copy").await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1].result, "ok", "{rows:?}");
+    p.stop().await;
+}
+
 /// The destination's connection is cut mid-copy. The agent reconnects, the
 /// job carries on from what the destination had confirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
