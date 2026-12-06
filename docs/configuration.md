@@ -177,7 +177,7 @@ container image.
 | `credential` | The agent's secret. Keep the file private; revoke it from the hub's admin page if it leaks. |
 | `allow_insecure_http` | Allow `http://`/`ws://` to the hub. Only honored for loopback hub URLs (development). |
 | `ca_cert` | Extra CA certificate (PEM) to trust for the hub, e.g. a private CA. Set with `join --ca-cert`. The agent stores the file's absolute path and reads it each time it connects, so keep the file where it is. |
-| `read_only_paths` | Folders (or files) the agent refuses to change: no uploads, edits, renames, moves out, trash or deletes at or below them. Enforced by the agent itself, also through symlinks and, on macOS and Windows, regardless of letter case. |
+| `read_only_paths` | Folders (or files) the agent refuses to change: no uploads, edits, renames, moves out, trash or deletes at or below them, and no deleting, moving or trashing a folder that contains one. Enforced by the agent itself, also through symlinks, regardless of letter case on macOS and Windows, and on Linux and macOS by file identity (another spelling on a case-insensitive drive, a bind mount or a hard link is still read-only). |
 | `trash_roots` | Extra folders that can hold a `.keepnet-trash`, used first for items on the same filesystem. Optional. |
 | `trash_roots_only` | `true` uses only `trash_roots` (no trash at volume roots or in the home folder). Meant for tests and development. |
 | `[index]` | Indexing knobs for this machine (below). `join` keeps this table when it rewrites the file. |

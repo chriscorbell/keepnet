@@ -1256,7 +1256,7 @@ async fn a_quick_edit_of_a_file_with_other_hard_links_is_refused() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.code, ErrorCode::Unsupported);
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
     assert!(
         err.message.contains("notes.txt has other hard links"),
         "{}",

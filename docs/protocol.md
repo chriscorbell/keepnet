@@ -188,17 +188,18 @@ Requests are `{"op":"write","write_op":...}`, answered with
 | `upload_status` | The partial's length. | `upload_state` or `not_found` |
 | `upload_finish` | Checks the size, applies the conflict mode, sets the mtime, fsyncs and renames the partial into place without overwriting anything. | `done`, `conflict` or `skipped` |
 | `upload_abort` | Removes the partial. | `ack` |
-| `write_file` | Replaces a whole file (quick text edits) through a partial file and an atomic rename, keeping its permissions. With `expect` (size and mtime the edit started from), a file that changed meanwhile is refused with `stale`, checked again just before the rename. | `done` |
+| `write_file` | Replaces a whole file (quick text edits) through a partial file and an atomic rename, keeping its permissions. With `expect` (size and mtime the edit started from), a file that changed meanwhile is refused with `stale`, checked again just before the rename. A file with other hard links is refused, since the swap would separate them. | `done` |
 | `mkdir`, `rename` | One folder; rename in place (a case-only rename is fine). A taken name is a `conflict` error. | `done` |
-| `transfer` | Copy or move within the node (`transfer_op`). Copies clone (reflink, `clonefile`, block cloning) when the filesystem can and copy plainly otherwise, through a partial name, keeping modification times. A move is a rename on the same filesystem, and a copy then delete across filesystems. | `done`, `conflict` or `skipped` |
+| `transfer` | Copy or move within the node (`transfer_op`). Copies clone (reflink, `clonefile`, block cloning) when the filesystem can and copy plainly otherwise, through a partial name, keeping modification times and permission bits. A move is a rename on the same filesystem. Across filesystems it is a copy, fsynced, then the source is deleted; a folder holding special files (sockets, pipes, devices) or Keepnet's own folders is refused rather than moved in part. Extended attributes, ACLs and ownership aren't carried across filesystems. | `done`, `conflict` or `skipped` |
 | `trash`, `delete` | Move to the trash on the item's own filesystem (`cannot_trash` if there's none), or delete permanently. | `trashed`, `ack` |
-| `trash_list`, `restore`, `purge`, `purge_expired`, `empty_trash` | Manage trashed items. Restoring onto a taken name picks `name (1).ext`. | `trash_items`, `done`, `ack`, `purged` |
+| `trash_list`, `restore`, `purge`, `purge_expired`, `empty_trash` | Manage trashed items. Restoring onto a taken name picks `name (1).ext`. `purge_expired` takes an age (`max_age_ms`) that the agent compares with its own clock, the one that stamped the items. | `trash_items`, `done`, `ack`, `purged` |
 
 **Conflicts.** Nothing is overwritten implicitly. Operations that create a name take
 a `conflict` mode: `ask` answers `conflict` with the existing entry and changes
 nothing, `skip` answers `skipped`, `keep_both` uses the first free numbered name
 (`report (1).pdf`, `photos (2)`, `backup (1).tar.gz`), and `replace` moves the
-existing item to the trash first (and fails with `cannot_trash` if it can't).
+existing item to the trash just before the new one takes its place, once the new
+one is complete (and fails with `cannot_trash`, changing nothing, if it can't).
 
 **Long requests.** While a request runs the agent sends
 `{"write_kind":"progress","bytes_done":...}` frames with `more: true` at least every
@@ -209,8 +210,10 @@ results.
 **Safety.** The hub isn't trusted. For every path the agent creates, changes or
 removes (including the source of a move, rename or trash) it checks
 `read_only_paths` against both the path as given and the path with symlinks in its
-parent folders resolved, using the OS's case rules, and refuses with
-`read_only_path`. `..` segments, the root, drive roots, and Keepnet's own names
+parent folders resolved, using the OS's case rules, and on Linux and macOS also by
+file identity (device and inode), so another spelling, a bind mount or a hard link
+of a read-only item is refused too. It refuses with `read_only_path`, also for a
+folder that contains a read-only path (deleting, moving or trashing it). `..` segments, the root, drive roots, and Keepnet's own names
 (`.keepnet-trash`, `.keepnet-partial*`) are refused too. Those internal names never
 appear in listings or the index.
 
@@ -264,7 +267,7 @@ and answer per item with `done`, `conflict`, `skipped` or `failed`):
 | `PUT /api/v1/uploads/<id>?offset=<n>` | One chunk (the body, with `Content-Length`). A wrong offset is `416`. |
 | `GET` / `DELETE /api/v1/uploads/<id>` | The confirmed offset (to resume after an error), or cancel. |
 | `POST /api/v1/uploads/<id>/finish` | Finish, optionally with a new conflict mode. |
-| `PUT /api/v1/nodes/<node>/text?path=..&base_size=..&base_mtime_ms=..` | Save a quick text edit (the body is the new text). A file that changed since it was opened is refused with `412 stale` unless `force=true`. |
+| `PUT /api/v1/nodes/<node>/text?path=..&base_size=..&base_mtime_ms=..` | Save a quick text edit (the body is the new text). `base_size` and `base_mtime_ms` are required unless `force=true`; a file that changed since it was opened is refused with `412 stale`. |
 | `/api/v1/pins`, `/api/v1/recent` | Pinned folders and recent files, stored on the hub. |
 | `GET /api/v1/audit?action=file.&node=..&result=error&q=..&before=..` | The audit log, newest first, with filters. |
 

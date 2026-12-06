@@ -240,31 +240,37 @@ fn move_item(job: &Job, target: (String, PathBuf)) -> Result<Placed, ErrorBody> 
     let crosses = job.replacing.is_some() && different_filesystems(&src.native, job.dest_parent);
     if !crosses {
         job.work.check()?;
-        job.trash_replaced()?;
-        match fsutil::rename_noreplace(&src.native, &native) {
-            Ok(()) => {
-                sync_parent(&native);
-                sync_parent(&src.native);
-                return Ok(Placed::Done { wire, native });
+        let attempt = if job.replacing.is_some() {
+            move_replacing(job, &wire, &native)?
+        } else {
+            match fsutil::rename_noreplace(&src.native, &native) {
+                Ok(()) => {
+                    sync_parent(&native);
+                    sync_parent(&src.native);
+                    Some(Placed::Done {
+                        wire: wire.clone(),
+                        native: native.clone(),
+                    })
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    Some(race(job, &native, |to| {
+                        fsutil::rename_noreplace(&src.native, to)
+                            .inspect(|_| sync_parent(&src.native))
+                    })?)
+                }
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => None,
+                Err(e) => return Err(io_error(&e, &src.wire)),
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                return race(job, &native, |to| {
-                    fsutil::rename_noreplace(&src.native, to).inspect(|_| sync_parent(&src.native))
-                });
-            }
-            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
-            Err(e) => return Err(io_error(&e, &src.wire)),
+        };
+        if let Some(placed) = attempt {
+            return Ok(placed);
         }
     }
 
-    // Another filesystem: copy (durably), then remove the source. A replaced
-    // destination was already trashed above unless the filesystems were
-    // known to differ.
-    let copy_job = Job {
-        replacing: job.replacing.filter(|_| crosses),
-        ..*job
-    };
-    let placed = copy_item(&copy_job, (wire, native), true)?;
+    // Another filesystem: copy (durably), then remove the source. Nothing has
+    // been trashed yet; the copy trashes a replaced destination only once the
+    // new item is complete.
+    let placed = copy_item(job, (wire, native), true)?;
     if matches!(placed, Placed::Done { .. }) {
         // The copy is in place and synced; finish the move even if the
         // request was cancelled meanwhile, so the item isn't left in both
@@ -278,6 +284,60 @@ fn move_item(job: &Job, target: (String, PathBuf)) -> Result<Placed, ErrorBody> 
         sync_parent(&src.native);
     }
     Ok(placed)
+}
+
+/// A move with `replace` on one filesystem. The source is first renamed to a
+/// partial name next to the destination, so every step that can fail (the
+/// rename across folders, a filesystem that turns out to be another one)
+/// happens before anything is trashed. Then the old item goes to the trash
+/// and the staged item takes its name. If either of those fails the source
+/// is put back. `None`: the filesystems differ after all (copy instead).
+fn move_replacing(job: &Job, wire: &str, native: &Path) -> Result<Option<Placed>, ErrorBody> {
+    let src = job.src;
+    let staged = job.dest_parent.join(fsutil::partial_name());
+    match fsutil::rename_noreplace(&src.native, &staged) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => return Ok(None),
+        Err(e) => return Err(io_error(&e, &src.wire)),
+    }
+    let put_back = || {
+        if let Err(e) = fsutil::rename_noreplace(&staged, &src.native) {
+            tracing::warn!(
+                "couldn't put {} back after a failed move (it is at {}): {e}",
+                src.wire,
+                staged.display()
+            );
+        }
+    };
+    if let Err(e) = job.trash_replaced() {
+        put_back();
+        return Err(e);
+    }
+    let placed = match fsutil::rename_noreplace(&staged, native) {
+        Ok(()) => Placed::Done {
+            wire: wire.to_string(),
+            native: native.to_path_buf(),
+        },
+        // Taken again since the old item was trashed: the mode decides.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            match race(job, native, |to| fsutil::rename_noreplace(&staged, to)) {
+                Ok(placed @ Placed::Done { .. }) => placed,
+                other => {
+                    put_back();
+                    return other.map(Some);
+                }
+            }
+        }
+        Err(e) => {
+            put_back();
+            return Err(io_error(&e, wire));
+        }
+    };
+    if let Placed::Done { native, .. } = &placed {
+        sync_parent(native);
+    }
+    sync_parent(&src.native);
+    Ok(Some(placed))
 }
 
 /// Whether the item at `item` and the folder `dest` are on different
@@ -349,8 +409,9 @@ fn copy_item(job: &Job, target: (String, PathBuf), durable: bool) -> Result<Plac
 }
 
 fn unmovable(wire: &str) -> ErrorBody {
+    // A refusal about this item, not a missing feature (`unsupported` reads as "update the agent").
     ErrorBody::new(
-        ErrorCode::Unsupported,
+        ErrorCode::InvalidRequest,
         format!(
             "{wire} contains special files or Keepnet's own folders, which can't be moved to another drive"
         ),
@@ -1516,6 +1577,40 @@ mod tests {
         assert_eq!(err.code, ErrorCode::CannotTrash);
         assert_eq!(fs::read(&src).unwrap(), b"newer");
         assert_eq!(fs::read(&existing).unwrap(), b"new");
+        no_partials(&a.root.join("b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_with_replace_that_cannot_take_the_source_trashes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = area();
+        let ctx = ctx_for(&a, &[]);
+        let src = a.root.join("a/doc.txt");
+        let existing = a.root.join("b/doc.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&existing, b"old").unwrap();
+        // The source's folder can't be changed, so the source can't be moved out of it.
+        let folder = a.root.join("a");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::File::create(folder.join("probe")).is_ok() {
+            // Running as root: permissions don't stop anything.
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result = go(
+            &ctx,
+            TransferOp::Move,
+            &src,
+            &a.root.join("b"),
+            ConflictMode::Replace,
+        );
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(result.unwrap_err().code, ErrorCode::PermissionDenied);
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&existing).unwrap(), b"old");
+        assert!(trash::list(&ctx, &Work::new()).unwrap().0.is_empty());
+        no_partials(&a.root.join("b"));
     }
 
     #[test]
@@ -1562,7 +1657,7 @@ mod tests {
         fs::write(with_fifo.join("f.txt"), b"data").unwrap();
         mkfifo(&with_fifo.join("pipe"));
         let err = go(&ctx, TransferOp::Move, &with_fifo, &dest, ConflictMode::Ask).unwrap_err();
-        assert_eq!(err.code, ErrorCode::Unsupported);
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
         assert!(
             err.message
                 .contains("special files or Keepnet's own folders"),
@@ -1586,7 +1681,7 @@ mod tests {
             ConflictMode::Ask,
         )
         .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Unsupported);
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
         assert!(with_trash.join("deep/.keepnet-trash").is_dir());
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
 

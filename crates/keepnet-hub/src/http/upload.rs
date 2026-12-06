@@ -522,6 +522,11 @@ async fn cleanup(state: &AppState, cutoff_ms: i64, only_node: Option<&str>) -> u
         match fileops::write_request(state, &node_id, abort).await {
             Ok(WriteResponse::Ack) => {}
             Err(e) if e.code == ErrorCode::NotFound => {}
+            // The agent will never remove this partial (its folder became read-only, or the path is
+            // no longer acceptable): retrying forever helps nobody.
+            Err(e) if matches!(e.code, ErrorCode::ReadOnlyPath | ErrorCode::InvalidRequest) => {
+                tracing::warn!("giving up on an abandoned upload's partial file: {e}");
+            }
             Ok(other) => {
                 tracing::warn!("aborting an abandoned upload: unexpected answer {other:?}");
                 continue;

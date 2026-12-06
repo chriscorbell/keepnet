@@ -603,7 +603,7 @@ pub async fn write_file(
             // it from its other names.
             if has_other_links(old) {
                 return Err(ErrorBody::new(
-                    ErrorCode::Unsupported,
+                    ErrorCode::InvalidRequest,
                     format!(
                         "{} has other hard links; saving would separate them",
                         path::file_name(&shown.wire)
