@@ -8,7 +8,8 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 44px;
+  /* 44px inside the 1px border, so the input itself is a full touch target. */
+  height: calc(var(--touch-target) + 2px);
   padding: 0 8px 0 16px;
   border: 1px solid transparent;
   border-radius: 999px;
