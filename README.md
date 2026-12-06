@@ -30,7 +30,8 @@ appliances, and keep your data safe.
 
 ## Status
 
-Early development. Working today (milestones M0 through M5):
+Feature-complete for v1 (milestones M0 through M6), pending hands-on checks on real
+phones, Macs and Windows machines. Working today:
 
 - Agent enrollment with one-time join tokens, rename, revoke and re-enroll
 - Owner login (Argon2id, 30-day sliding sessions, sign out everywhere, rate-limited
@@ -81,8 +82,22 @@ Early development. Working today (milestones M0 through M5):
   they survive closing the tab, wait for offline nodes and resume after an
   interruption, with progress, speed, pause and resume in the transfer panel
 
-Planned: a phone layout pass and performance checks against the targets in the
-spec.
+- Phones (M6): under 768 px wide the layout is one column with a sidebar drawer,
+  full-screen search and quick look, bottom-sheet dialogs and transfer panel, 44 px
+  touch targets and room for the notch and home indicator. Everything the desktop
+  does with the keyboard, hover or drag has a touch path: an actions menu on every
+  file and folder (open, quick look, download, rename, copy or move to any node, move
+  to the trash), a select mode for several items, and Upload opens the phone's
+  picker
+- Robustness (M6): hidden partial files that no upload or copy will come back for
+  are cleaned up safely (the agent only removes partials it journaled itself, after
+  a grace period, and gives back an item a crash left parked mid-move); the hub
+  finishes file changes already running before it shuts down; a move between nodes
+  is audited exactly once even when replayed after a crash
+- Performance (M6): every target in the spec is measured by a script, with the
+  method and numbers in [docs/performance.md](docs/performance.md). A 10,000-entry
+  folder lists in about 20 ms through the hub, the UI is ready in about 100 ms on a
+  cold load with 128 KiB of gzipped JavaScript, and the agent idles at about 11 MB
 
 ## Repository layout
 
@@ -171,15 +186,20 @@ built web UI and the `deploy/` folder as a tarball. It needs `zig`,
 `cargo-zigbuild` and pnpm, and leaves the macOS binaries and the container images to
 CI. `scripts/release.sh --version 0.2.0` names the files for another version.
 
-Two measurements are kept out of the checks because they take minutes and gigabytes:
+The performance measurements are kept out of the checks because they take minutes,
+gigabytes and a quiet machine; [docs/performance.md](docs/performance.md) has the
+method and the latest numbers for each:
 
 ```sh
+scripts/bench-list.sh              # 10,000-entry listing through the hub with a real agent
+scripts/bench-web.sh               # cold load and first rows of big folders (Playwright)
 scripts/bench-search.sh 5000000    # search timings on a synthetic 5M-entry index
+scripts/bench-agent.sh             # agent idle memory and CPU, walk rate, indexing throttle
 scripts/measure-agent-walk.sh      # agent walk throughput and memory on 100k files
 ```
 
-The benchmark databases go to `target/bench/` (about 0.5 GB per million entries);
-delete them when you're done.
+The search benchmark databases go to `target/bench/` (about 0.5 GB per million
+entries); delete them when you're done.
 
 The UI's API types are generated from `crates/keepnet-proto`. After changing a type
 there, regenerate them:
@@ -229,5 +249,8 @@ ships as a container image for storage appliances; see the guide and
 [deploy/README.md](deploy/README.md).
 
 See [docs/configuration.md](docs/configuration.md) for every setting,
-[docs/previews.md](docs/previews.md) for how previews work and what they need, and
-[docs/security.md](docs/security.md) for the security model.
+[docs/previews.md](docs/previews.md) for how previews work and what they need,
+[docs/security.md](docs/security.md) for the security model,
+[docs/protocol.md](docs/protocol.md) for the agent protocol and the HTTP API, and
+[docs/performance.md](docs/performance.md) for the performance targets and how they're
+measured.
