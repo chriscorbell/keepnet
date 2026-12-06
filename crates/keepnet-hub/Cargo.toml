@@ -52,3 +52,7 @@ zip.workspace = true
 tokio-tungstenite.workspace = true
 reqwest = { workspace = true, features = ["multipart", "query"] }
 rustls.workspace = true
+
+[[example]]
+name = "search_bench"
+path = "examples/search_bench.rs"

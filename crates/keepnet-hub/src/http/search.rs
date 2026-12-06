@@ -1,0 +1,43 @@
+//! `GET /api/v1/search`.
+
+use super::extract::ApiQuery;
+use crate::error::{ApiErr, ApiResult};
+use crate::index::search::{SearchError, SearchNode, search, validate};
+use crate::nodes;
+use crate::state::Shared;
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use keepnet_proto::api::{SearchQuery, SearchResponse};
+use std::time::Instant;
+
+pub fn routes() -> Router<Shared> {
+    Router::new().route(keepnet_proto::routes::SEARCH, get(search_index))
+}
+
+async fn search_index(
+    State(state): State<Shared>,
+    ApiQuery(query): ApiQuery<SearchQuery>,
+) -> ApiResult<Json<SearchResponse>> {
+    let started = Instant::now();
+    validate(&query).map_err(ApiErr::invalid)?;
+    let rows = state.db.call(|c| nodes::all(c)).await?;
+    let online = state.agents.online_ids();
+    let nodes: Vec<SearchNode> = rows
+        .into_iter()
+        .map(|r| SearchNode {
+            online: online.contains(&r.id),
+            id: r.id,
+            name: r.name,
+        })
+        .collect();
+    let mut resp = search(&state.index, &nodes, &query)
+        .await
+        .map_err(|e| match e {
+            SearchError::Invalid(m) => ApiErr::invalid(m),
+            SearchError::Db(e) => ApiErr::from(e),
+        })?;
+    // Include the node lookup in the time reported.
+    resp.took_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    Ok(Json(resp))
+}

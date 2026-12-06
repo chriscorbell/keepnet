@@ -1,0 +1,1294 @@
+//! `GET /api/v1/search`: ranking, terms, filters, offline nodes, validation.
+//!
+//! Index rows are written straight into `index.db` (the same rows the
+//! ingest code would write), so these tests exercise the search engine and
+//! its HTTP layer, not the agent protocol. `engine_matches_a_brute_force_model`
+//! checks the engine against a naive implementation of the documented rules.
+
+mod common;
+
+use common::fake_agent::{FakeAgent, FakeOpts};
+use common::{Hub, error_code};
+use keepnet_hub::index::IndexStore;
+use keepnet_hub::index::search::{SearchNode, Tuning, fold, search, search_with};
+use keepnet_hub::index::store::{category_code, ext_of, kind_code, node_key, split_path};
+use keepnet_proto::api::{
+    MatchKind, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_QUERY_CHARS, SearchQuery,
+    SearchResponse,
+};
+use keepnet_proto::routes;
+use keepnet_proto::{EntryKind, FileCategory};
+use rusqlite::params;
+use std::collections::HashMap;
+
+// --- Fixture --------------------------------------------------------------------
+
+struct Env {
+    hub: Hub,
+    cookie: String,
+    ids: HashMap<String, String>,
+    _agents: Vec<FakeAgent>,
+    _roots: Vec<tempfile::TempDir>,
+}
+
+impl Env {
+    /// A hub with `online` nodes connected and `offline` nodes enrolled only.
+    async fn new(online: &[&str], offline: &[&str]) -> Env {
+        let hub = Hub::start().await;
+        let cookie = hub.setup_owner().await;
+        let mut ids = HashMap::new();
+        let mut agents = Vec::new();
+        let mut roots = Vec::new();
+        for (name, up) in online
+            .iter()
+            .map(|n| (n, true))
+            .chain(offline.iter().map(|n| (n, false)))
+        {
+            let joined = hub.enroll(&cookie, Some(name)).await;
+            ids.insert(name.to_string(), joined.node_id.clone());
+            if up {
+                let root = tempfile::tempdir().unwrap();
+                let a =
+                    FakeAgent::connect(&hub, &joined.credential, root.path(), FakeOpts::default())
+                        .await;
+                agents.push(a);
+                roots.push(root);
+            }
+        }
+        // Wait for the registry to list the connected nodes.
+        let state = hub.hub.state().clone();
+        let want = online.len();
+        common::eventually(5, "agents online", move || {
+            state.agents.online_ids().len() == want
+        })
+        .await;
+        Env {
+            hub,
+            cookie,
+            ids,
+            _agents: agents,
+            _roots: roots,
+        }
+    }
+
+    async fn put_row(
+        &self,
+        node_id: &str,
+        path: &str,
+        kind: EntryKind,
+        size: i64,
+        mtime: Option<i64>,
+    ) {
+        let (id, path) = (node_id.to_string(), path.to_string());
+        self.hub
+            .hub
+            .state()
+            .index
+            .write(move |c| insert_row(c, &id, &path, kind, size, mtime))
+            .await
+            .unwrap();
+    }
+
+    async fn file(&self, node: &str, path: &str, size: i64, mtime: i64) {
+        self.put_row(&self.ids[node], path, EntryKind::File, size, Some(mtime))
+            .await;
+    }
+
+    async fn dir(&self, node: &str, path: &str, mtime: i64) {
+        self.put_row(&self.ids[node], path, EntryKind::Dir, 0, Some(mtime))
+            .await;
+    }
+
+    async fn get(&self, params: &[(&str, &str)]) -> reqwest::Response {
+        self.hub
+            .req(reqwest::Method::GET, routes::SEARCH, Some(&self.cookie))
+            .query(params)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn search(&self, params: &[(&str, &str)]) -> SearchResponse {
+        let resp = self.get(params).await;
+        assert_eq!(resp.status(), 200, "search {params:?}");
+        resp.json().await.unwrap()
+    }
+
+    async fn q(&self, q: &str) -> SearchResponse {
+        self.search(&[("q", q)]).await
+    }
+
+    async fn bad(&self, params: &[(&str, &str)]) -> String {
+        let (status, code) = error_code(self.get(params).await).await;
+        assert_eq!(status, 400, "{params:?}");
+        code
+    }
+}
+
+fn insert_row(
+    c: &rusqlite::Connection,
+    node_id: &str,
+    path: &str,
+    kind: EntryKind,
+    size: i64,
+    mtime: Option<i64>,
+) -> rusqlite::Result<()> {
+    let nkey = node_key(c, node_id, true)?.unwrap();
+    let (parent, name) = split_path(path);
+    let cat = FileCategory::from_name(&name, kind);
+    c.execute(
+        "INSERT INTO entries(nkey, parent, name, ext, kind, category, size, mtime, flags) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+        params![
+            nkey,
+            parent,
+            name,
+            ext_of(&name),
+            kind_code(kind),
+            category_code(cat),
+            size,
+            mtime
+        ],
+    )?;
+    Ok(())
+}
+
+/// `node:path` of every hit, in order.
+fn paths(r: &SearchResponse) -> Vec<String> {
+    r.hits
+        .iter()
+        .map(|h| format!("{}:{}", h.node, h.entry.path))
+        .collect()
+}
+
+/// Paths only, when one node is involved.
+fn plain(r: &SearchResponse) -> Vec<&str> {
+    r.hits.iter().map(|h| h.entry.path.as_str()).collect()
+}
+
+fn kinds(r: &SearchResponse) -> Vec<MatchKind> {
+    r.hits.iter().map(|h| h.matched).collect()
+}
+
+// --- Ranking and terms ---------------------------------------------------------------
+
+#[tokio::test]
+async fn ranks_exact_then_prefix_then_substring_then_path_newest_first() {
+    let env = Env::new(&["node-a"], &[]).await;
+    let n = "node-a";
+    // Written in no particular order.
+    env.file(n, "/reports/q2/notes.txt", 1, 40).await; // path
+    env.file(n, "/x/annual_report_final.docx", 1, 20).await; // substring
+    env.file(n, "/x/report", 1, 10).await; // exact
+    env.file(n, "/x/Report-2023.pdf", 1, 30).await; // prefix
+    env.file(n, "/y/my.REPORT.txt", 1, 60).await; // substring
+    env.file(n, "/y/report", 1, 50).await; // exact
+    env.file(n, "/x/reports.zip", 1, 70).await; // prefix
+    env.file(n, "/reports/q1/summary.txt", 1, 90).await; // path
+    env.dir(n, "/reports", 5).await; // prefix (a folder)
+    env.file(n, "/x/unrelated.txt", 1, 999).await;
+
+    let r = env.q("report").await;
+    assert_eq!(
+        plain(&r),
+        [
+            "/y/report",
+            "/x/report",
+            "/x/reports.zip",
+            "/x/Report-2023.pdf",
+            "/reports",
+            "/y/my.REPORT.txt",
+            "/x/annual_report_final.docx",
+            "/reports/q1/summary.txt",
+            "/reports/q2/notes.txt",
+        ]
+    );
+    use MatchKind::*;
+    assert_eq!(
+        kinds(&r),
+        [
+            Exact, Exact, Prefix, Prefix, Prefix, Substring, Substring, Path, Path
+        ]
+    );
+    assert_eq!(r.q, "report");
+    assert!(!r.truncated);
+    assert!(r.note.is_none());
+}
+
+#[tokio::test]
+async fn terms_must_all_match_the_path() {
+    let env = Env::new(&["node-a"], &[]).await;
+    let n = "node-a";
+    env.file(n, "/finance/invoice_2023.pdf", 1, 10).await; // both in the name
+    env.file(n, "/finance/2023/invoice-march.pdf", 1, 20).await; // 2023 only in a folder
+    env.file(n, "/finance/2022/invoice.pdf", 1, 30).await; // no 2023
+    env.file(n, "/2023/other.pdf", 1, 40).await; // no invoice
+    env.file(n, "/Invoices/2023/INVOICE.txt", 1, 50).await; // exact-ish? name "INVOICE.txt"
+
+    let r = env.q("invoice 2023").await;
+    assert_eq!(
+        plain(&r),
+        [
+            "/finance/invoice_2023.pdf",
+            "/Invoices/2023/INVOICE.txt",
+            "/finance/2023/invoice-march.pdf",
+        ]
+    );
+    assert_eq!(
+        kinds(&r),
+        [MatchKind::Substring, MatchKind::Path, MatchKind::Path]
+    );
+    // Term order and case don't matter, repeated terms don't either.
+    assert_eq!(plain(&env.q("2023 INVOICE invoice").await), plain(&r));
+    // A term with a slash spans a folder and a name.
+    let r = env.q("finance/inv").await;
+    assert_eq!(plain(&r), ["/finance/invoice_2023.pdf"]);
+    let r = env.q("2023/invoice").await;
+    assert_eq!(
+        plain(&r),
+        [
+            "/Invoices/2023/INVOICE.txt",
+            "/finance/2023/invoice-march.pdf"
+        ]
+    );
+    // A folder name matches only through the path class.
+    let r = env.q("finance 2022").await;
+    assert_eq!(plain(&r), ["/finance/2022/invoice.pdf"]);
+    assert_eq!(kinds(&r), [MatchKind::Path]);
+}
+
+#[tokio::test]
+async fn matching_ignores_case_and_finds_the_middle_of_names() {
+    let env = Env::new(&["node-a"], &[]).await;
+    let n = "node-a";
+    env.file(n, "/docs/README.md", 1, 10).await;
+    env.file(n, "/docs/importance.txt", 1, 20).await;
+    env.file(n, "/docs/SHOUTING_NAME.TXT", 1, 30).await;
+
+    assert_eq!(plain(&env.q("readme").await), ["/docs/README.md"]);
+    assert_eq!(plain(&env.q("ReadMe.MD").await), ["/docs/README.md"]);
+    assert_eq!(plain(&env.q("portan").await), ["/docs/importance.txt"]);
+    assert_eq!(plain(&env.q("shouting").await), ["/docs/SHOUTING_NAME.TXT"]);
+    assert_eq!(plain(&env.q("name.txt").await), ["/docs/SHOUTING_NAME.TXT"]);
+    // Exact and prefix match ignore case too.
+    let r = env.q("readme.md").await;
+    assert_eq!(kinds(&r), [MatchKind::Exact]);
+    let r = env.q("SHOUT").await;
+    assert_eq!(kinds(&r), [MatchKind::Prefix]);
+}
+
+#[tokio::test]
+async fn short_queries_match_name_starts_only_and_say_so() {
+    let env = Env::new(&["node-a"], &[]).await;
+    let n = "node-a";
+    env.file(n, "/w/quarterly.xlsx", 1, 10).await;
+    env.file(n, "/w/Q3-plan.md", 1, 20).await;
+    env.file(n, "/w/faq.md", 1, 30).await; // contains q, doesn't start with it
+    env.file(n, "/q/inside.txt", 1, 40).await; // folder starts with q: no
+    env.dir(n, "/q", 50).await; // the folder itself does
+    env.file(n, "/w/main.rs", 1, 60).await;
+    env.file(n, "/w/Makefile", 1, 70).await;
+    env.file(n, "/w/image.png", 1, 80).await; // contains "ma"
+    env.file(n, "/mail/inbox.txt", 1, 90).await; // path only
+    env.file(n, "/w/ma", 1, 5).await;
+
+    let r = env.q("q").await;
+    assert_eq!(plain(&r), ["/q", "/w/Q3-plan.md", "/w/quarterly.xlsx"]);
+    assert!(r.note.as_deref().unwrap().contains("start"), "{:?}", r.note);
+
+    let r = env.q("ma").await;
+    assert_eq!(plain(&r), ["/w/ma", "/w/Makefile", "/w/main.rs"]);
+    assert_eq!(
+        kinds(&r),
+        [MatchKind::Exact, MatchKind::Prefix, MatchKind::Prefix]
+    );
+    assert!(r.note.is_some());
+
+    // Two short terms: the whole query is the prefix.
+    env.file(n, "/w/ab cd.txt", 1, 15).await;
+    env.file(n, "/w/ab.txt", 1, 16).await;
+    let r = env.q("ab cd").await;
+    assert_eq!(plain(&r), ["/w/ab cd.txt"]);
+    assert!(r.note.is_some());
+
+    // Three characters search anywhere: no note.
+    let r = env.q("ain").await;
+    assert_eq!(plain(&r), ["/w/main.rs"]);
+    assert!(r.note.is_none());
+}
+
+#[tokio::test]
+async fn short_and_long_terms_mix() {
+    let env = Env::new(&["node-a"], &[]).await;
+    let n = "node-a";
+    env.file(n, "/x/abc-report.txt", 1, 10).await; // both in the name
+    env.file(n, "/ab/report.txt", 1, 20).await; // ab only in a folder
+    env.file(n, "/x/report.txt", 1, 30).await; // no ab
+    env.file(n, "/cab/y/report-final.txt", 1, 40).await; // ab inside a folder name
+    env.file(n, "/x/ab", 1, 50).await; // ab but no report
+
+    let r = env.q("ab report").await;
+    assert_eq!(
+        plain(&r),
+        [
+            "/x/abc-report.txt",
+            "/cab/y/report-final.txt",
+            "/ab/report.txt"
+        ]
+    );
+    assert_eq!(
+        kinds(&r),
+        [MatchKind::Substring, MatchKind::Path, MatchKind::Path]
+    );
+    assert!(r.note.is_none());
+    // A one-character term as well.
+    let r = env.q("y report").await;
+    assert_eq!(plain(&r), ["/cab/y/report-final.txt"]);
+    assert_eq!(kinds(&r), [MatchKind::Path]);
+}
+
+#[tokio::test]
+async fn special_characters_are_plain_text() {
+    let env = Env::new(&["node-a"], &[]).await;
+    let n = "node-a";
+    let names = [
+        r#"/s/He said "hi".txt"#,
+        "/s/a*b.txt",
+        "/s/-dash-.txt",
+        "/s/colon:name.txt",
+        "/s/(paren).txt",
+        "/s/café.txt",
+        "/s/naïve résumé.pdf",
+        "/s/日本語のファイル.txt",
+        "/s/ÉCLAIR.txt",
+        "/s/50% off_sale.txt",
+        "/s/back\\slash.txt",
+        "/s/it's.txt",
+    ];
+    for (i, p) in names.iter().enumerate() {
+        env.file(n, p, 1, i as i64 + 1).await;
+    }
+    let one = |r: &SearchResponse| plain(r).iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let find = |q: &'static str, want: &'static str| {
+        let env = &env;
+        async move {
+            let r = env.q(q).await;
+            assert_eq!(one(&r), [want], "query {q:?}");
+        }
+    };
+    find(r#""hi""#, r#"/s/He said "hi".txt"#).await;
+    find(r#"said "hi""#, r#"/s/He said "hi".txt"#).await;
+    find("a*b", "/s/a*b.txt").await;
+    find("-dash-", "/s/-dash-.txt").await;
+    find("colon:name", "/s/colon:name.txt").await;
+    find("(paren)", "/s/(paren).txt").await;
+    find("café", "/s/café.txt").await;
+    find("cafe", "/s/café.txt").await;
+    find("CAFÉ", "/s/café.txt").await;
+    find("resume", "/s/naïve résumé.pdf").await;
+    find("naive", "/s/naïve résumé.pdf").await;
+    find("日本語", "/s/日本語のファイル.txt").await;
+    find("eclair", "/s/ÉCLAIR.txt").await;
+    find("éclair", "/s/ÉCLAIR.txt").await;
+    find("50% off", "/s/50% off_sale.txt").await;
+    find("back\\slash", "/s/back\\slash.txt").await;
+    find("it's", "/s/it's.txt").await;
+
+    // Things that look like search syntax, or that no name contains, must
+    // not fail or match everything.
+    for q in [
+        "foo OR bar",
+        "NEAR(a b)",
+        "name:foo",
+        "\"",
+        "\"\"\"",
+        "*",
+        "a*",
+        ")",
+        "(",
+        "-",
+        "^",
+        "'; DROP TABLE entries; --",
+        "NOT x",
+        "%",
+        "_",
+        "\u{0}",
+        "tab\there",
+    ] {
+        let resp = env.get(&[("q", q)]).await;
+        let status = resp.status();
+        assert!(status == 200 || status == 400, "query {q:?} gave {status}");
+    }
+    // Still searchable afterwards (nothing was dropped).
+    assert_eq!(env.q("paren").await.hits.len(), 1);
+    assert!(env.q("foo OR bar").await.hits.is_empty());
+    assert!(env.q("\"\"\"").await.hits.is_empty());
+}
+
+#[tokio::test]
+async fn the_root_row_is_never_returned() {
+    let env = Env::new(&["node-a"], &[]).await;
+    let id = env.ids["node-a"].clone();
+    env.put_row(&id, "/", EntryKind::Dir, 0, Some(100)).await;
+    env.file("node-a", "/a.txt", 1, 50).await;
+    // Filter-only search would find it by mtime.
+    let r = env.search(&[("kind", "folder")]).await;
+    assert!(r.hits.is_empty(), "{:?}", paths(&r));
+    let r = env.search(&[("modified_after", "0")]).await;
+    assert_eq!(plain(&r), ["/a.txt"]);
+    assert!(env.q("/").await.hits.is_empty());
+}
+
+// --- Filters ---------------------------------------------------------------------------------
+
+async fn filter_env() -> Env {
+    let env = Env::new(&["node-a"], &["node-b"]).await;
+    let (a, b) = ("node-a", "node-b");
+    env.file(a, "/m/song.mp3", 5_000_000, 100).await;
+    env.file(a, "/m/clip.mp4", 700_000_000, 200).await;
+    env.file(a, "/m/pic.jpg", 3_000_000, 300).await;
+    env.dir(a, "/m/pics", 400).await;
+    env.file(a, "/m/doc.pdf", 1_000_000, 500).await;
+    env.file(a, "/m/code.rs", 4_000, 600).await;
+    env.file(a, "/m/bundle.zip", 90_000_000, 700).await;
+    env.file(b, "/m/b-song.flac", 30_000_000, 150).await;
+    env.file(b, "/m/b-photo.png", 2_000_000, 350).await;
+    env.dir(b, "/m/albums", 450).await;
+    env
+}
+
+#[tokio::test]
+async fn filters_by_node_and_kind() {
+    let env = filter_env().await;
+    let r = env.search(&[("kind", "audio")]).await;
+    assert_eq!(paths(&r), ["node-b:/m/b-song.flac", "node-a:/m/song.mp3"]);
+    assert!(r.hits.iter().all(|h| h.matched == MatchKind::Filter));
+
+    let r = env.search(&[("kind", "folder")]).await;
+    assert_eq!(paths(&r), ["node-b:/m/albums", "node-a:/m/pics"]);
+    // Repeated keys mean "any of".
+    let r = env.search(&[("kind", "image"), ("kind", "video")]).await;
+    assert_eq!(
+        paths(&r),
+        [
+            "node-b:/m/b-photo.png",
+            "node-a:/m/pic.jpg",
+            "node-a:/m/clip.mp4"
+        ]
+    );
+    let r = env.search(&[("node", "node-b")]).await;
+    assert_eq!(
+        paths(&r),
+        [
+            "node-b:/m/albums",
+            "node-b:/m/b-photo.png",
+            "node-b:/m/b-song.flac"
+        ]
+    );
+    let r = env
+        .search(&[("node", "node-a"), ("node", "node-b"), ("kind", "folder")])
+        .await;
+    assert_eq!(paths(&r), ["node-b:/m/albums", "node-a:/m/pics"]);
+    // Node and kind together.
+    let r = env.search(&[("node", "node-b"), ("kind", "folder")]).await;
+    assert_eq!(paths(&r), ["node-b:/m/albums"]);
+    // With a query.
+    let r = env.search(&[("q", "b-"), ("kind", "audio")]).await;
+    assert_eq!(paths(&r), ["node-b:/m/b-song.flac"]);
+    let r = env.search(&[("q", "m"), ("node", "node-a")]).await;
+    // "m" is short: names starting with m, and no name here does.
+    assert!(r.hits.is_empty(), "{:?}", paths(&r));
+    let r = env.search(&[("q", "song"), ("node", "node-a")]).await;
+    assert_eq!(paths(&r), ["node-a:/m/song.mp3"]);
+    let r = env.search(&[("q", "song"), ("kind", "document")]).await;
+    assert!(r.hits.is_empty());
+}
+
+#[tokio::test]
+async fn unknown_nodes_just_have_no_results() {
+    let env = filter_env().await;
+    let r = env.search(&[("node", "no-such-node")]).await;
+    assert!(r.hits.is_empty());
+    assert!(!r.truncated);
+    let r = env
+        .search(&[
+            ("node", "no-such-node"),
+            ("node", "node-b"),
+            ("kind", "folder"),
+        ])
+        .await;
+    assert_eq!(paths(&r), ["node-b:/m/albums"]);
+    let r = env.search(&[("q", "song"), ("node", "nope")]).await;
+    assert!(r.hits.is_empty());
+    // Node names are matched exactly.
+    let r = env.search(&[("node", "NODE-B")]).await;
+    assert!(r.hits.is_empty());
+}
+
+#[tokio::test]
+async fn filters_by_size_and_modified_time_are_inclusive() {
+    let env = filter_env().await;
+    let r = env
+        .search(&[("min_size", "3000000"), ("max_size", "5000000")])
+        .await;
+    assert_eq!(paths(&r), ["node-a:/m/pic.jpg", "node-a:/m/song.mp3"]);
+    let r = env.search(&[("min_size", "100000000")]).await;
+    assert_eq!(paths(&r), ["node-a:/m/clip.mp4"]);
+    let r = env.search(&[("max_size", "0")]).await;
+    assert_eq!(paths(&r), ["node-b:/m/albums", "node-a:/m/pics"]);
+    let r = env
+        .search(&[("modified_after", "300"), ("modified_before", "500")])
+        .await;
+    assert_eq!(
+        paths(&r),
+        [
+            "node-a:/m/doc.pdf",
+            "node-b:/m/albums",
+            "node-a:/m/pics",
+            "node-b:/m/b-photo.png",
+            "node-a:/m/pic.jpg"
+        ]
+    );
+    let r = env.search(&[("modified_before", "150")]).await;
+    assert_eq!(paths(&r), ["node-b:/m/b-song.flac", "node-a:/m/song.mp3"]);
+    let r = env.search(&[("modified_after", "700")]).await;
+    assert_eq!(paths(&r), ["node-a:/m/bundle.zip"]);
+}
+
+#[tokio::test]
+async fn filters_combine_with_each_other_and_with_terms() {
+    let env = filter_env().await;
+    let r = env
+        .search(&[
+            ("kind", "image"),
+            ("kind", "audio"),
+            ("min_size", "2500000"),
+            ("modified_after", "120"),
+        ])
+        .await;
+    assert_eq!(paths(&r), ["node-a:/m/pic.jpg", "node-b:/m/b-song.flac"]);
+    // Terms and filters, across the ranking classes.
+    env.file("node-a", "/m/songs/song", 7_000_000, 800).await; // exact
+    env.file("node-a", "/m/songs/song-two.mp3", 8_000_000, 810)
+        .await; // prefix
+    env.file("node-b", "/x/old-song.mp3", 9_000_000, 820).await; // substring
+    let r = env
+        .search(&[("q", "song"), ("min_size", "6000000"), ("kind", "audio")])
+        .await;
+    assert_eq!(
+        paths(&r),
+        [
+            "node-a:/m/songs/song-two.mp3",
+            "node-b:/x/old-song.mp3",
+            "node-b:/m/b-song.flac"
+        ]
+    );
+    let r = env
+        .search(&[
+            ("q", "song"),
+            ("node", "node-a"),
+            ("modified_before", "805"),
+        ])
+        .await;
+    assert_eq!(paths(&r), ["node-a:/m/songs/song", "node-a:/m/song.mp3"]);
+}
+
+#[tokio::test]
+async fn empty_queries_need_a_filter() {
+    let env = filter_env().await;
+    assert_eq!(env.bad(&[]).await, "invalid_request");
+    assert_eq!(env.bad(&[("q", "")]).await, "invalid_request");
+    assert_eq!(env.bad(&[("q", "   ")]).await, "invalid_request");
+    assert_eq!(env.bad(&[("limit", "10")]).await, "invalid_request");
+    // A filter makes it valid: newest first, matched = filter.
+    let r = env.search(&[("q", "  "), ("node", "node-a")]).await;
+    assert_eq!(r.q, "");
+    assert_eq!(r.hits.len(), 7);
+    assert_eq!(r.hits[0].entry.path, "/m/bundle.zip");
+    assert!(r.hits.iter().all(|h| h.matched == MatchKind::Filter));
+    let mut times: Vec<_> = r.hits.iter().map(|h| h.entry.mtime_ms.unwrap()).collect();
+    let sorted = {
+        let mut s = times.clone();
+        s.sort_by(|a, b| b.cmp(a));
+        s
+    };
+    assert_eq!(times, sorted);
+    times.dedup();
+}
+
+// --- Offline nodes, deleted nodes ----------------------------------------------------------------
+
+#[tokio::test]
+async fn offline_nodes_are_included_and_marked() {
+    let env = filter_env().await;
+    let r = env.q("song").await;
+    assert_eq!(paths(&r), ["node-a:/m/song.mp3", "node-b:/m/b-song.flac"]);
+    for h in &r.hits {
+        assert_eq!(h.online, h.node == "node-a", "{}", h.node);
+    }
+    // The entry data comes through intact.
+    let hit = r.hits.iter().find(|h| h.node == "node-b").unwrap();
+    assert_eq!(hit.entry.name, "b-song.flac");
+    assert_eq!(hit.entry.size, 30_000_000);
+    assert_eq!(hit.entry.mtime_ms, Some(150));
+    assert_eq!(hit.entry.category, FileCategory::Audio);
+    assert_eq!(hit.entry.kind, EntryKind::File);
+}
+
+#[tokio::test]
+async fn deleted_nodes_are_not_searched() {
+    let env = Env::new(&["node-a"], &["node-b"]).await;
+    env.file("node-a", "/keep/needle.txt", 1, 10).await;
+    env.file("node-b", "/gone/needle.txt", 1, 20).await;
+    // Rows of a node id the main database doesn't know (a deleted node whose
+    // index rows are still around).
+    env.put_row(
+        "ghost-node-id",
+        "/ghost/needle.txt",
+        EntryKind::File,
+        1,
+        Some(30),
+    )
+    .await;
+    env.put_row(
+        "ghost-node-id",
+        "/ghost/other.bin",
+        EntryKind::File,
+        1,
+        Some(40),
+    )
+    .await;
+    let r = env.q("needle").await;
+    assert_eq!(
+        paths(&r),
+        ["node-b:/gone/needle.txt", "node-a:/keep/needle.txt"]
+    );
+    // Filter-only queries skip them too.
+    let r = env.search(&[("modified_after", "0")]).await;
+    assert_eq!(r.hits.len(), 2, "{:?}", paths(&r));
+    // And so does a real delete of a node.
+    let resp = env
+        .hub
+        .req(
+            reqwest::Method::DELETE,
+            &routes::ADMIN_NODE.replace("{id}", &env.ids["node-b"]),
+            Some(&env.cookie),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let r = env.q("needle").await;
+    assert_eq!(paths(&r), ["node-a:/keep/needle.txt"]);
+}
+
+// --- Limits and validation -------------------------------------------------------------------------
+
+#[tokio::test]
+async fn limit_and_truncated() {
+    let env = Env::new(&["node-a"], &[]).await;
+    for i in 0..12 {
+        env.file("node-a", &format!("/d/item-{i:02}.txt"), 1, 100 + i)
+            .await;
+    }
+    let r = env.search(&[("q", "item"), ("limit", "5")]).await;
+    assert_eq!(r.hits.len(), 5);
+    assert!(r.truncated);
+    assert_eq!(r.hits[0].entry.name, "item-11.txt");
+    assert_eq!(r.hits[4].entry.name, "item-07.txt");
+    let r = env.search(&[("q", "item"), ("limit", "12")]).await;
+    assert_eq!(r.hits.len(), 12);
+    assert!(!r.truncated);
+    let r = env.search(&[("q", "item"), ("limit", "11")]).await;
+    assert_eq!(r.hits.len(), 11);
+    assert!(r.truncated);
+    let r = env.q("item").await;
+    assert_eq!(r.hits.len(), 12.min(SEARCH_DEFAULT_LIMIT as usize));
+    assert!(!r.truncated);
+    // Truncation across ranking classes.
+    env.file("node-a", "/d/item", 1, 1).await;
+    let r = env.search(&[("q", "item"), ("limit", "1")]).await;
+    assert_eq!(plain(&r), ["/d/item"]);
+    assert!(r.truncated);
+    // The maximum limit works.
+    let r = env
+        .search(&[("q", "item"), ("limit", &SEARCH_MAX_LIMIT.to_string())])
+        .await;
+    assert_eq!(r.hits.len(), 13);
+}
+
+#[tokio::test]
+async fn invalid_queries_are_rejected() {
+    let env = Env::new(&["node-a"], &[]).await;
+    env.file("node-a", "/a.txt", 1, 1).await;
+    assert_eq!(
+        env.bad(&[("q", "a"), ("limit", "0")]).await,
+        "invalid_request"
+    );
+    let over = (SEARCH_MAX_LIMIT + 1).to_string();
+    assert_eq!(
+        env.bad(&[("q", "a"), ("limit", &over)]).await,
+        "invalid_request"
+    );
+    assert_eq!(
+        env.bad(&[("q", "a"), ("limit", "abc")]).await,
+        "invalid_request"
+    );
+    assert_eq!(
+        env.bad(&[("q", "a"), ("limit", "-1")]).await,
+        "invalid_request"
+    );
+    let long = "x".repeat(SEARCH_MAX_QUERY_CHARS + 1);
+    assert_eq!(env.bad(&[("q", &long)]).await, "invalid_request");
+    let ok = "x".repeat(SEARCH_MAX_QUERY_CHARS);
+    assert_eq!(env.get(&[("q", &ok)]).await.status(), 200);
+    // Characters, not bytes.
+    let wide = "é".repeat(SEARCH_MAX_QUERY_CHARS);
+    assert_eq!(env.get(&[("q", &wide)]).await.status(), 200);
+    assert_eq!(
+        env.bad(&[("q", "a"), ("min_size", "10"), ("max_size", "5")])
+            .await,
+        "invalid_request"
+    );
+    assert_eq!(
+        env.bad(&[
+            ("q", "a"),
+            ("modified_after", "10"),
+            ("modified_before", "5")
+        ])
+        .await,
+        "invalid_request"
+    );
+    assert_eq!(
+        env.bad(&[("q", "a"), ("kind", "spaceship")]).await,
+        "invalid_request"
+    );
+    assert_eq!(
+        env.bad(&[("q", "a"), ("min_size", "-5")]).await,
+        "invalid_request"
+    );
+    // The message says what is wrong.
+    let body: serde_json::Value = env
+        .get(&[("q", "a"), ("limit", "0")])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(body["error"]["message"].as_str().unwrap().contains("limit"));
+}
+
+#[tokio::test]
+async fn search_requires_a_session() {
+    let env = Env::new(&["node-a"], &[]).await;
+    let resp = env
+        .hub
+        .req(reqwest::Method::GET, routes::SEARCH, None)
+        .query(&[("q", "x")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+}
+
+#[tokio::test]
+async fn took_ms_is_reported() {
+    let env = Env::new(&["node-a"], &[]).await;
+    env.file("node-a", "/a/needle.txt", 1, 1).await;
+    let r = env.q("needle").await;
+    assert_eq!(r.hits.len(), 1);
+    assert!(r.took_ms < 2000);
+}
+
+// --- Engine against a brute-force model --------------------------------------------------------------
+
+/// A tiny deterministic generator.
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+#[derive(Clone)]
+struct Row {
+    node: usize,
+    parent: String,
+    name: String,
+    kind: EntryKind,
+    size: i64,
+    mtime: Option<i64>,
+}
+
+const VOCAB: &[&str] = &[
+    "report", "Report", "photo", "IMG", "notes", "main", "src", "docs", "archive", "2023", "2024",
+    "final", "draft", "a", "ab", "io", "x", "budget", "invoice", "music", "trip", "readme",
+];
+const EXTS: &[&str] = &["txt", "pdf", "jpg", "rs", "mp3", "zip", "md", "mp4", ""];
+
+fn build_rows(seed: u64, n: usize) -> Vec<Row> {
+    let mut g = Lcg(seed);
+    let mut rows = Vec::new();
+    let mut dirs: Vec<String> = vec!["/".to_string()];
+    for i in 0..n {
+        let parent = dirs[g.below(dirs.len())].clone();
+        let words = 1 + g.below(3);
+        let mut name = (0..words)
+            .map(|_| VOCAB[g.below(VOCAB.len())])
+            .collect::<Vec<_>>()
+            .join(["_", "-", " ", ""][g.below(4)]);
+        let is_dir = g.below(6) == 0;
+        if !is_dir {
+            let ext = EXTS[g.below(EXTS.len())];
+            if !ext.is_empty() {
+                name = format!("{name}.{ext}");
+            }
+        }
+        let (kind, size) = if is_dir {
+            (EntryKind::Dir, 0)
+        } else {
+            (
+                EntryKind::File,
+                [0, 10, 1_000, 5_000_000, 3_000_000_000][g.below(5)],
+            )
+        };
+        // A few rows share a time, a few have none.
+        let mtime = match g.below(20) {
+            0 => None,
+            1 | 2 => Some(5_000),
+            _ => Some(1_000 + g.below(9_000) as i64),
+        };
+        let path = if parent == "/" {
+            format!("/{name}")
+        } else {
+            format!("{parent}/{name}")
+        };
+        if is_dir && dirs.len() < 60 {
+            dirs.push(path);
+        }
+        // Unique within a node, like the real index.
+        let node = g.below(3);
+        if rows
+            .iter()
+            .any(|r: &Row| r.node == node && r.parent == parent && r.name == name)
+        {
+            continue;
+        }
+        let _ = i;
+        rows.push(Row {
+            node,
+            parent,
+            name,
+            kind,
+            size,
+            mtime,
+        });
+    }
+    rows
+}
+
+fn model_class(q_terms: &[String], q_full: &str, row: &Row) -> Option<MatchKind> {
+    let name = fold(&row.name);
+    let path = fold(&format!("{}/{}", row.parent, row.name));
+    if !q_terms.iter().all(|t| path.contains(t.as_str())) {
+        return None;
+    }
+    let all_short = q_terms.iter().all(|t| t.chars().count() < 3);
+    let q = fold(q_full);
+    if name == q {
+        Some(MatchKind::Exact)
+    } else if name.starts_with(&q) {
+        Some(MatchKind::Prefix)
+    } else if all_short {
+        None
+    } else if q_terms.iter().all(|t| name.contains(t.as_str())) {
+        Some(MatchKind::Substring)
+    } else {
+        Some(MatchKind::Path)
+    }
+}
+
+#[tokio::test]
+async fn engine_matches_a_brute_force_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = IndexStore::open(&dir.path().join("index.db")).unwrap();
+    let nodes: Vec<SearchNode> = (0..3)
+        .map(|i| SearchNode {
+            id: format!("id-{i}"),
+            name: format!("node-{i}"),
+            online: i == 0,
+        })
+        .collect();
+    let rows = build_rows(7, 1500);
+    assert!(rows.len() > 1000);
+    {
+        let rows = rows.clone();
+        index
+            .write(move |c| {
+                let tx = c.transaction()?;
+                for r in &rows {
+                    let path = if r.parent == "/" {
+                        format!("/{}", r.name)
+                    } else {
+                        format!("{}/{}", r.parent, r.name)
+                    };
+                    insert_row(
+                        &tx,
+                        &format!("id-{}", r.node),
+                        &path,
+                        r.kind,
+                        r.size,
+                        r.mtime,
+                    )?;
+                }
+                tx.commit()
+            })
+            .await
+            .unwrap();
+    }
+    let by_pos: Vec<&Row> = rows.iter().collect();
+
+    let mut queries: Vec<SearchQuery> = Vec::new();
+    let texts = [
+        "report",
+        "Report",
+        "photo",
+        "img",
+        "notes",
+        "main src",
+        "docs 2023",
+        "a",
+        "ab",
+        "io x",
+        "ab report",
+        "a photo",
+        "2024",
+        "final draft",
+        "src/main",
+        "docs/rep",
+        "report.txt",
+        "report_notes",
+        "budget invoice music",
+        "readme",
+        "zz",
+        "tri",
+        "x a",
+        "REPORT 2023",
+        "photo.jpg",
+        "rep",
+        "ort",
+        "arch",
+    ];
+    for t in texts {
+        queries.push(SearchQuery {
+            q: t.into(),
+            limit: Some(200),
+            ..Default::default()
+        });
+        queries.push(SearchQuery {
+            q: t.into(),
+            limit: Some(7),
+            ..Default::default()
+        });
+    }
+    for t in ["report", "ab", "photo 2023", "notes"] {
+        queries.push(SearchQuery {
+            q: t.into(),
+            node: vec!["node-1".into(), "node-2".into()],
+            kind: vec![FileCategory::Document, FileCategory::Folder],
+            min_size: Some(5),
+            max_size: Some(4_000_000_000),
+            modified_after: Some(2_000),
+            modified_before: Some(8_000),
+            limit: Some(200),
+        });
+        queries.push(SearchQuery {
+            q: t.into(),
+            kind: vec![
+                FileCategory::Image,
+                FileCategory::Audio,
+                FileCategory::Video,
+            ],
+            limit: Some(200),
+            ..Default::default()
+        });
+        queries.push(SearchQuery {
+            q: t.into(),
+            min_size: Some(1_000_000),
+            limit: Some(50),
+            ..Default::default()
+        });
+    }
+    queries.push(SearchQuery {
+        node: vec!["node-0".into()],
+        limit: Some(200),
+        ..Default::default()
+    });
+    queries.push(SearchQuery {
+        kind: vec![FileCategory::Folder],
+        modified_after: Some(3_000),
+        limit: Some(30),
+        ..Default::default()
+    });
+    queries.push(SearchQuery {
+        min_size: Some(2_000_000_000),
+        limit: Some(200),
+        ..Default::default()
+    });
+
+    let tunings = [
+        Tuning::default(),
+        Tuning {
+            force_scan: true,
+            ..Default::default()
+        },
+        Tuning {
+            force_sorted: true,
+            ..Default::default()
+        },
+        // A walk budget and sample size of a few rows: the walk still
+        // finds dense terms exactly.
+        Tuning {
+            threshold: Some(1500),
+            ..Default::default()
+        },
+    ];
+    for q in &queries {
+        // Expected, by the documented rules.
+        let terms: Vec<String> = {
+            let mut t: Vec<String> = Vec::new();
+            for w in q.q.split_whitespace() {
+                let f = fold(w);
+                if !t.contains(&f) {
+                    t.push(f);
+                }
+            }
+            t
+        };
+        let full = q.q.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut want: Vec<(u8, i64, usize, MatchKind)> = Vec::new();
+        for (pos, r) in by_pos.iter().enumerate() {
+            let cat = FileCategory::from_name(&r.name, r.kind);
+            let node = format!("node-{}", r.node);
+            if !q.node.is_empty() && !q.node.contains(&node) {
+                continue;
+            }
+            if !q.kind.is_empty() && !q.kind.contains(&cat) {
+                continue;
+            }
+            if q.min_size.is_some_and(|m| (r.size as u64) < m)
+                || q.max_size.is_some_and(|m| (r.size as u64) > m)
+            {
+                continue;
+            }
+            if q.modified_after
+                .is_some_and(|m| r.mtime.is_none_or(|t| t < m))
+                || q.modified_before
+                    .is_some_and(|m| r.mtime.is_none_or(|t| t > m))
+            {
+                continue;
+            }
+            let class = if terms.is_empty() {
+                Some(MatchKind::Filter)
+            } else {
+                model_class(&terms, &full, r)
+            };
+            if let Some(c) = class {
+                // Newest first; no time sorts last; then row order.
+                want.push((c as u8, -r.mtime.unwrap_or(i64::MIN / 2), pos, c));
+            }
+        }
+        want.sort();
+        let limit = q.limit.unwrap_or(SEARCH_DEFAULT_LIMIT) as usize;
+        let want_truncated = want.len() > limit;
+        let want_hits: Vec<(String, MatchKind)> = want
+            .iter()
+            .take(limit)
+            .map(|(_, _, pos, c)| {
+                let r = by_pos[*pos];
+                let path = if r.parent == "/" {
+                    format!("/{}", r.name)
+                } else {
+                    format!("{}/{}", r.parent, r.name)
+                };
+                (format!("node-{}:{path}", r.node), *c)
+            })
+            .collect();
+
+        for tuning in &tunings {
+            let got = search_with(&index, &nodes, q, tuning.clone())
+                .await
+                .unwrap();
+            let got_hits: Vec<(String, MatchKind)> = got
+                .hits
+                .iter()
+                .map(|h| (format!("{}:{}", h.node, h.entry.path), h.matched))
+                .collect();
+            assert_eq!(
+                got_hits, want_hits,
+                "query {q:?} with scan={} sorted={}",
+                tuning.force_scan, tuning.force_sorted
+            );
+            assert_eq!(got.truncated, want_truncated, "truncated for {q:?}");
+        }
+    }
+
+    // And the public entry point agrees with the default tuning.
+    let q = &queries[0];
+    let a = search(&index, &nodes, q).await.unwrap();
+    let b = search_with(&index, &nodes, q, Tuning::default())
+        .await
+        .unwrap();
+    assert_eq!(a.hits, b.hits);
+}
+
+#[tokio::test]
+async fn a_sample_is_valid_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = IndexStore::open(&dir.path().join("index.db")).unwrap();
+    let nodes = vec![SearchNode {
+        id: "n".into(),
+        name: "node-a".into(),
+        online: true,
+    }];
+    // The matching rows are the oldest ones (the last 1000 rows are "hay"),
+    // so a newest-first walk can't find them within its budget and the
+    // search samples instead.
+    index
+        .write(|c| {
+            let tx = c.transaction()?;
+            for i in 0..3000i64 {
+                let name = if i < 2000 { "needle" } else { "hay" };
+                insert_row(
+                    &tx,
+                    "n",
+                    &format!("/d{}/{name}-{i}.txt", i % 10),
+                    EntryKind::File,
+                    1,
+                    Some(i),
+                )?;
+            }
+            tx.commit()
+        })
+        .await
+        .unwrap();
+    let q = SearchQuery {
+        q: "needle".into(),
+        limit: Some(10),
+        ..Default::default()
+    };
+    let tuning = Tuning {
+        threshold: Some(300),
+        ..Default::default()
+    };
+    // Matches (2000) are far above the threshold; the newest 1000 rows are
+    // "hay", more than the walk may visit.
+    let r = search_with(&index, &nodes, &q, tuning).await.unwrap();
+    assert_eq!(r.hits.len(), 10);
+    assert!(r.truncated);
+    assert!(r.hits.iter().all(|h| h.entry.name.starts_with("needle-")));
+    assert!(r.note.as_deref().unwrap().contains("newest may be missing"));
+    // The sample is sorted newest first.
+    let times: Vec<_> = r.hits.iter().map(|h| h.entry.mtime_ms.unwrap()).collect();
+    assert!(times.windows(2).all(|w| w[0] >= w[1]));
+    // Unconstrained, the same search is exact and has no note.
+    let r = search(&index, &nodes, &q).await.unwrap();
+    assert!(r.note.is_none());
+    assert_eq!(r.hits[0].entry.name, "needle-1999.txt");
+}
+
+#[tokio::test]
+async fn a_common_term_walks_newest_first_and_stays_correct() {
+    // Enough rows that the default tuning walks for the common term.
+    let dir = tempfile::tempdir().unwrap();
+    let index = IndexStore::open(&dir.path().join("index.db")).unwrap();
+    let nodes = vec![SearchNode {
+        id: "n".into(),
+        name: "node-a".into(),
+        online: true,
+    }];
+    index
+        .write(|c| {
+            let tx = c.transaction()?;
+            for i in 0..6000i64 {
+                let name = if i % 50 == 0 { "rare" } else { "common" };
+                insert_row(
+                    &tx,
+                    "n",
+                    &format!("/dir{}/{name}-{i}.txt", i % 40),
+                    EntryKind::File,
+                    i,
+                    Some(i),
+                )?;
+            }
+            tx.commit()
+        })
+        .await
+        .unwrap();
+    let q = SearchQuery {
+        q: "common".into(),
+        limit: Some(5),
+        ..Default::default()
+    };
+    let r = search(&index, &nodes, &q).await.unwrap();
+    let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "common-5999.txt",
+            "common-5998.txt",
+            "common-5997.txt",
+            "common-5996.txt",
+            "common-5995.txt"
+        ]
+    );
+    assert!(r.truncated);
+    // A filter that leaves few candidates (sorted plan) and one that leaves
+    // many (falls back to the walk) give the same newest hits.
+    for min_size in [5990, 3000] {
+        let q = SearchQuery {
+            q: "common".into(),
+            min_size: Some(min_size),
+            limit: Some(5),
+            ..Default::default()
+        };
+        let r = search(&index, &nodes, &q).await.unwrap();
+        let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "common-5999.txt",
+                "common-5998.txt",
+                "common-5997.txt",
+                "common-5996.txt",
+                "common-5995.txt"
+            ],
+            "min_size {min_size}"
+        );
+        assert!(r.truncated);
+    }
+    let q = SearchQuery {
+        q: "rare".into(),
+        limit: Some(3),
+        ..Default::default()
+    };
+    let r = search(&index, &nodes, &q).await.unwrap();
+    let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
+    assert_eq!(names, ["rare-5950.txt", "rare-5900.txt", "rare-5850.txt"]);
+    // Path-only: every file is under a "dir7" folder.
+    let q = SearchQuery {
+        q: "dir7 txt".into(),
+        limit: Some(2),
+        ..Default::default()
+    };
+    let r = search(&index, &nodes, &q).await.unwrap();
+    let names: Vec<_> = r.hits.iter().map(|h| h.entry.name.as_str()).collect();
+    assert_eq!(names, ["common-5967.txt", "common-5927.txt"]);
+    assert!(r.truncated);
+}
