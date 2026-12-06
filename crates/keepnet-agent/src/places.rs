@@ -13,6 +13,14 @@
 //! opens or canonicalizes a folder: whether a place exists comes from one
 //! `stat` of the folder's own path ([`std::fs::metadata`]), which never
 //! prompts. The same check runs on every OS.
+//!
+//! On top of that, while macOS hasn't granted Full Disk Access the places
+//! [`crate::tcc`] protects (Desktop, Documents, Downloads, anything under
+//! `/Volumes`, ...) are left out without even that `stat`: the agent refuses
+//! to open them until the grant is there, so a shortcut would only lead to an
+//! error. A `start_path` inside one is dropped too (the UI then opens the home
+//! folder). The report is built once per connection, so a grant given later
+//! shows the places from the next connection on.
 
 use crate::config::AgentConfig;
 use crate::paths::{Flavor, native_to_wire};
@@ -98,14 +106,36 @@ impl UserFolders {
 
 /// What this machine reports in its hello, given its config.
 pub fn report(config: &AgentConfig) -> PlacesReport {
-    build(Flavor::CURRENT, &UserFolders::detect(), config, is_dir)
+    let policy = crate::tcc::Policy::current();
+    build_with(
+        Flavor::CURRENT,
+        &UserFolders::detect(),
+        config,
+        is_dir,
+        |wire| policy.blocked(wire).is_some(),
+    )
 }
 
 /// The report without touching the disk: only the configured `start_path`
 /// and `[[places]]`. For when the folder checks take too long (a home on a
 /// network share that doesn't answer).
+///
+/// It doesn't probe for Full Disk Access either (the probe touches the disk):
+/// on macOS it assumes there is none, which judges paths by spelling alone.
 pub fn report_from_config(config: &AgentConfig) -> PlacesReport {
-    build(Flavor::CURRENT, &UserFolders::default(), config, |_| false)
+    let policy = crate::tcc::Policy {
+        macos: cfg!(target_os = "macos"),
+        home: None,
+        home_resolved: None,
+        granted: false,
+    };
+    build_with(
+        Flavor::CURRENT,
+        &UserFolders::default(),
+        config,
+        |_| false,
+        |wire| policy.blocked(wire).is_some(),
+    )
 }
 
 /// Whether two wire paths name the same folder: case-insensitively where the
@@ -124,12 +154,25 @@ fn is_dir(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-/// [`report`] with the OS facts and the existence check supplied.
+/// [`build_with`] where nothing is protected.
+#[cfg(test)]
 fn build(
     flavor: Flavor,
     folders: &UserFolders,
     config: &AgentConfig,
     is_dir: impl Fn(&Path) -> bool,
+) -> PlacesReport {
+    build_with(flavor, folders, config, is_dir, |_| false)
+}
+
+/// [`report`] with the OS facts, the existence check and the privacy rule
+/// (`blocked`: a wire path the agent must keep away from) supplied.
+fn build_with(
+    flavor: Flavor,
+    folders: &UserFolders,
+    config: &AgentConfig,
+    is_dir: impl Fn(&Path) -> bool,
+    blocked: impl Fn(&str) -> bool,
 ) -> PlacesReport {
     let wire_of = |p: &Path| p.to_str().and_then(|t| native_to_wire(flavor, t));
 
@@ -174,12 +217,13 @@ fn build(
             let Some(folder) = folder.as_deref() else {
                 continue;
             };
-            if !is_dir(folder) {
-                continue;
-            }
             let Some(wire) = wire_of(folder) else {
                 continue;
             };
+            // Judged by its path before anything touches it.
+            if blocked(&wire) || !is_dir(folder) {
+                continue;
+            }
             // An XDG folder set to the home folder itself is not a place.
             if out.home_path.as_deref() == Some(wire.as_str()) {
                 continue;
@@ -193,7 +237,9 @@ fn build(
     // drive that is unplugged). The hello is built once per connection, and a
     // check now would go stale.
     for place in &config.places {
-        if let Some(wire) = native_to_wire(flavor, &place.path) {
+        if let Some(wire) = native_to_wire(flavor, &place.path)
+            && !blocked(&wire)
+        {
             push(&mut out.places, place.name.trim(), wire, PlaceKind::Custom);
         }
     }
@@ -201,7 +247,8 @@ fn build(
     out.start_path = config
         .start_path
         .as_deref()
-        .and_then(|p| native_to_wire(flavor, p));
+        .and_then(|p| native_to_wire(flavor, p))
+        .filter(|w| !blocked(w));
     out
 }
 
@@ -441,6 +488,51 @@ mod tests {
             seen.iter().all(|p| p.starts_with(&f.home)),
             "stat only inside home: {seen:?}"
         );
+    }
+
+    #[test]
+    fn protected_places_are_left_out_without_a_stat() {
+        let f = fixture();
+        let mut c = config();
+        let docs = f.home.join("Documents");
+        c.places.push(crate::config::PlaceConfig {
+            name: "Inbox".into(),
+            path: docs.join("inbox").to_string_lossy().into_owned(),
+        });
+        c.start_path = Some(docs.to_string_lossy().into_owned());
+        let protected = wire(&docs);
+        let seen = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        let r = build_with(
+            Flavor::CURRENT,
+            &f.folders,
+            &c,
+            |p| {
+                seen.borrow_mut().push(p.to_path_buf());
+                is_dir(p)
+            },
+            |w| w == protected || w.starts_with(&format!("{protected}/")),
+        );
+        assert!(!names(&r).contains(&"Documents"), "{:?}", names(&r));
+        assert!(!names(&r).contains(&"Inbox"), "{:?}", names(&r));
+        assert!(names(&r).contains(&"Home"));
+        assert_eq!(r.start_path, None);
+        assert!(
+            !seen.into_inner().contains(&docs),
+            "a protected folder is never stat'ed"
+        );
+    }
+
+    #[test]
+    fn the_real_policy_lets_everything_through_off_macos() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let f = fixture();
+        let policy = crate::tcc::Policy::current();
+        let r = build_with(Flavor::CURRENT, &f.folders, &config(), is_dir, |w| {
+            policy.blocked(w).is_some()
+        });
+        assert!(names(&r).contains(&"Documents"));
     }
 
     #[test]

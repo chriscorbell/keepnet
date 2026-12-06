@@ -368,9 +368,15 @@ Mounted volumes and network shares are not places here: the UI lists them
 itself from the volumes the agent reports.
 
 On macOS the agent never reads the contents of Desktop, Documents, Downloads or
-any other protected folder to build places. It only checks that the folder exists
-with a single `stat` on its path, which doesn't make macOS ask for permission, so
-connecting never triggers a privacy prompt.
+any other protected folder to build places. Until the agent has Full Disk Access
+it leaves those folders out of its places altogether (it won't open them yet, so
+a shortcut would only lead to an error), along with any `[[places]]` entry or
+`start_path` inside one or under `/Volumes`, without even checking that they
+exist. With the grant, the other folders are checked with a single `stat` on
+their path, which doesn't make macOS ask for permission, so connecting never
+triggers a privacy prompt. Places are reported when the agent connects, so after
+you grant Full Disk Access the protected folders appear the next time it
+reconnects (restart the agent to see them at once).
 
 `start_path` and `path` must be absolute, without `.` or `..` parts; the agent
 refuses to start on a config that breaks this, and names the key. Put these keys
