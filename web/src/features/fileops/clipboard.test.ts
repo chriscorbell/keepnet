@@ -2,7 +2,7 @@ import { act, renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { TransferJob } from '../../proto/generated'
 import { entry, folder } from '../browser/testData'
-import { hubJob } from '../transfers/testData'
+import { hubItem, hubJob } from '../transfers/testData'
 import { testNode } from './testNodes'
 import {
   clearClipboard,
@@ -220,6 +220,25 @@ describe('a cut that the hub moves to another node', () => {
     expect(getClipboard()?.moving).toBeUndefined()
     expect(pasteDecision(getClipboard(), { node: 'node-b', dir: '/srv/dest' }, nodes)).toEqual({ ok: true, op: 'move' })
     expect(hub.listeners.size).toBe(0)
+  })
+
+  it('keeps only what the failed move did not copy', () => {
+    setJobs(move('running'))
+    cutToClipboard('node-a', '/srv/data', [a, docs])
+    followMove(holdForMove(getClipboard()!)!, 'm1')
+    setJobs({
+      ...move('failed'),
+      items: [hubItem({ source: a.path, status: 'done' }), hubItem({ source: docs.path, name: 'docs', kind: 'dir', status: 'failed' })],
+    })
+    expect(getClipboard()).toMatchObject({ mode: 'cut', items: [docs] })
+    expect(getClipboard()?.moving).toBeUndefined()
+  })
+
+  it('is spent when a cancelled move had already copied everything', () => {
+    setJobs(move('running'))
+    cutAndHand()
+    setJobs({ ...move('cancelled'), items: [hubItem({ source: a.path, status: 'done' })] })
+    expect(getClipboard()).toBeNull()
   })
 
   it('stays when the job disappears from the list unseen (and waits while the list is not loaded)', () => {

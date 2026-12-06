@@ -138,7 +138,15 @@ export function followMove(held: ClipboardState, jobId: string): void {
     // Still going (or the list isn't loaded yet, so it can't say).
     if (job ? job.state !== 'done' && job.state !== 'failed' && job.state !== 'cancelled' : !serverJobsLoaded()) return
     stop?.()
-    set(job?.state === 'done' ? null : withoutMove(following))
+    if (job?.state === 'done') {
+      set(null)
+      return
+    }
+    // Items the job already copied are spent even when the job as a whole failed or was
+    // cancelled: pasting them again would copy them twice. The rest go back to the user.
+    const spent = new Set(job?.items.filter((i) => i.status === 'done').map((i) => i.source) ?? [])
+    const left = following.items.filter((e) => !spent.has(e.path))
+    set(left.length === 0 ? null : { ...withoutMove(following), items: left })
   }
   stop = subscribeServerJobs(check)
   check()

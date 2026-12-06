@@ -1156,9 +1156,7 @@ impl Run {
             .await?;
         match listed {
             Ok(WriteResponse::TrashItems { items, .. })
-                if items
-                    .iter()
-                    .any(|t| t.original_path == item.source && t.deleted_at_ms >= since) =>
+                if items.iter().any(|t| trashed_from(t, item, since)) =>
             {
                 Ok(None)
             }
@@ -1345,4 +1343,18 @@ pub(super) async fn resync_counters(state: &AppState, rt: &JobRt) {
             }
         });
     }
+}
+
+/// How far the source node's clock may run ahead of the hub's when matching
+/// a trash entry to a move that began at a hub time.
+const TRASH_CLOCK_SLACK_MS: i64 = 60_000;
+
+/// Whether trash entry `t` is plausibly the source of `item`, trashed since
+/// the job began (`since`, hub clock; the entry's time is the node's clock):
+/// same path, same kind, and for a file the same size as was copied.
+fn trashed_from(t: &keepnet_proto::api::TrashItem, item: &ItemData, since: i64) -> bool {
+    t.original_path == item.source
+        && t.kind == item.kind
+        && (item.kind != EntryKind::File || t.size == item.size)
+        && t.deleted_at_ms >= since - TRASH_CLOCK_SLACK_MS
 }

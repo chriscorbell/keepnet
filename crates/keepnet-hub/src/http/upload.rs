@@ -552,6 +552,11 @@ pub fn spawn_cleanup(state: Shared) {
                 _ = state.shutdown.cancelled() => return,
                 _ = tokio::time::sleep(wait) => {}
             }
+            // Tracked, so a shutdown lets a pass in progress finish; none
+            // starts after.
+            let Some(_working) = state.work.enter() else {
+                return;
+            };
             let n = cleanup_stale(&state, now_ms() - STALE_AFTER_MS).await;
             if n > 0 {
                 tracing::info!("removed {n} abandoned upload sessions");

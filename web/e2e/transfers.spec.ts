@@ -17,6 +17,10 @@ import { CSRF, FILES, browseUrl, pinFolder, sha256, signedIn, unpin } from "./he
 
 const NODE_B_DIR = path.join(FILES, "node-b");
 
+/** Whether the e2e hub paces copies (KEEPNET_E2E_TRANSFER_BPS=0 turns that off). */
+const PACED = (process.env.KEEPNET_E2E_TRANSFER_BPS ?? "1048576") !== "0";
+const needsPacing = "needs paced copies (KEEPNET_E2E_TRANSFER_BPS=0 turned them off)";
+
 const scratchDirs: string[] = [];
 const pins: number[] = [];
 
@@ -270,6 +274,7 @@ test("the hub refuses a transfer within one node", async ({ page }) => {
 });
 
 test("the transfer panel shows a copy that is half done, then finishes it verified", async ({ page }) => {
+  test.skip(!PACED, needsPacing);
   const fx = await newFixture(page.request, { bigBytes: 6 * 1024 * 1024 });
   await openFolder(page, "node-a", fx.srcDir);
   await expect(rowFor(page, fx.topPath)).toBeVisible();
@@ -312,6 +317,7 @@ test("the transfer panel shows a copy that is half done, then finishes it verifi
 });
 
 test("a cut stays on the clipboard until the move to another node is done", async ({ page }) => {
+  test.skip(!PACED, needsPacing);
   const fx = await newFixture(page.request, { bigBytes: 6 * 1024 * 1024 });
   await openFolder(page, "node-a", fx.srcDir);
   const row = rowFor(page, fx.topPath);
@@ -343,6 +349,7 @@ test("a cut stays on the clipboard until the move to another node is done", asyn
 });
 
 test("a cut whose move is cancelled stays on the clipboard and can be pasted again", async ({ page }) => {
+  test.skip(!PACED, needsPacing);
   const fx = await newFixture(page.request, { bigBytes: 6 * 1024 * 1024 });
   await openFolder(page, "node-a", fx.srcDir);
   await rowFor(page, fx.topPath).locator(".cell-size").click();

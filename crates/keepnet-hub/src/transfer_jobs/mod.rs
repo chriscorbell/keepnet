@@ -127,7 +127,14 @@ impl JobRt {
         self.edit(|d| {
             let i = &mut d.items[idx];
             i.dirty = true;
-            f(i)
+            let was_ended = ended(i.status);
+            let r = f(i);
+            // An item that ends owes its audit row from this very edit, so
+            // no save can commit the end without it (see `store::save`).
+            if !was_ended && ended(i.status) {
+                i.audit_due = true;
+            }
+            r
         })
     }
 
@@ -643,7 +650,7 @@ impl Engine {
                 if let Some(item) = d.items.get_mut(i) {
                     item.dirty = true;
                     // Nothing was committed, so the audit row is still owed.
-                    item.audit_due = audited.contains(&i);
+                    item.audit_due |= audited.contains(&i);
                 }
             }
         }
@@ -965,4 +972,16 @@ impl Engine {
             }
         }
     }
+}
+
+/// An item status that ends the item's run (each end gets one audit row; a
+/// conflict waits for an answer and isn't one).
+fn ended(status: TransferItemStatus) -> bool {
+    matches!(
+        status,
+        TransferItemStatus::Done
+            | TransferItemStatus::Skipped
+            | TransferItemStatus::Failed
+            | TransferItemStatus::Cancelled
+    )
 }

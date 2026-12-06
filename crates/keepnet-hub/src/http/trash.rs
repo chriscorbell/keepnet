@@ -254,6 +254,11 @@ pub fn spawn_auto_purge(state: Shared) {
                 _ = state.shutdown.cancelled() => return,
                 _ = tokio::time::sleep(wait) => {}
             }
+            // Tracked like a request's change, so a shutdown lets a pass in
+            // progress finish (and write its audit rows); none starts after.
+            let Some(_working) = state.work.enter() else {
+                return;
+            };
             purge_expired_now(&state).await;
             wait = PURGE_INTERVAL;
         }

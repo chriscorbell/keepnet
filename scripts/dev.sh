@@ -112,10 +112,13 @@ ui_dir = "$root/web/dist"
 dev_mode = true
 TOML
 
-if [ "$mode" = e2e ] && [ -z "$hub_image" ]; then
-  # Pace node-to-node copies (about 1 MiB/s) so the e2e tests can look at one
-  # that is half done; KEEPNET_E2E_TRANSFER_BPS changes the pace (0: unlimited).
-  printf '\n[transfers]\nmax_bytes_per_sec = %s\n' "${KEEPNET_E2E_TRANSFER_BPS:-1048576}" >> "$state/hub.toml"
+# In e2e mode, pace node-to-node copies (about 1 MiB/s) so the tests can look at
+# one that is half done; KEEPNET_E2E_TRANSFER_BPS changes the pace (0: unlimited,
+# and the tests that need a slow copy skip themselves).
+transfer_bps=
+[ "$mode" != e2e ] || transfer_bps=${KEEPNET_E2E_TRANSFER_BPS:-1048576}
+if [ -n "$transfer_bps" ] && [ -z "$hub_image" ]; then
+  printf '\n[transfers]\nmax_bytes_per_sec = %s\n' "$transfer_bps" >> "$state/hub.toml"
 fi
 
 if [ -n "$hub_image" ]; then
@@ -125,6 +128,7 @@ if [ -n "$hub_image" ]; then
   mkdir -p "$state/hub-data"
   hub_docker=(docker run --rm --user "$(id -u):$(id -g)" -v "$state/hub-data:/data"
     -e KEEPNET_LISTEN="127.0.0.1:$port" -e KEEPNET_PUBLIC_URL="$hub_url" -e KEEPNET_DEV_MODE=true)
+  [ -z "$transfer_bps" ] || hub_docker+=(-e KEEPNET_TRANSFERS_MAX_BYTES_PER_SEC="$transfer_bps")
   shopt -s nullglob
   render_nodes=(/dev/dri/renderD*)
   shopt -u nullglob
