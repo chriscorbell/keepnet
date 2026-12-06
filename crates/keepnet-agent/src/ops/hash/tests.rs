@@ -86,6 +86,10 @@ async fn post_handler(
     st.posts.fetch_add(1, Ordering::SeqCst);
     let mode = st.modes.lock().unwrap().get(&id).cloned();
     if let Some(Post::Gone) = mode {
+        // Drain the body first: Windows resets a connection closed with unread
+        // data, which drops the 410 before the agent can read it.
+        let mut stream = body.into_data_stream();
+        while stream.next().await.is_some() {}
         return status(StatusCode::GONE);
     }
     let hook = st.hooks.lock().unwrap().get(&id).cloned();
