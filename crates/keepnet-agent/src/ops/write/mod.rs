@@ -32,9 +32,10 @@ pub mod upload;
 
 use crate::config::AgentConfig;
 use crate::dispatch::{Ctx, Out, respond};
+use crate::ops::gate;
 use keepnet_proto::agent::AgentResponse;
 use keepnet_proto::agent::write::{TransferOp, WriteRequest, WriteResponse};
-use keepnet_proto::{ErrorBody, ErrorCode, path};
+use keepnet_proto::{ErrorBody, path};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -96,16 +97,51 @@ impl WriteCtx {
     }
 }
 
-/// Runs blocking filesystem work on the blocking pool.
+/// Runs blocking filesystem work on the blocking pool, on the slots of the
+/// request's [`gate::Scope`] (set by [`handle`]): when the mounts it touches
+/// have none free, it fails at once with `Timeout`.
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, ErrorBody> + Send + 'static,
 ) -> Result<T, ErrorBody> {
-    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| {
-        Err(ErrorBody::new(
-            ErrorCode::Internal,
-            format!("the write task failed: {e}"),
-        ))
-    })
+    gate::blocking("write", f).await?
+}
+
+/// The slots a write request uses: which pool of each mount it touches and
+/// which mounts. Opening, probing and renaming are quick; anything that moves
+/// bytes or walks a tree holds a thread for as long as it takes, so it has
+/// the long pool (see [`gate`]).
+fn scope_of(req: &WriteRequest) -> gate::Scope {
+    use WriteRequest as R;
+    use gate::{Class, Scope};
+    match req {
+        R::UploadOpen { path, .. }
+        | R::UploadStatus { path, .. }
+        | R::UploadAbort { path, .. }
+        | R::Mkdir { path }
+        | R::Rename { path, .. }
+        | R::ReceiveOpen { path, .. }
+        | R::ReceiveMkdir { path, .. }
+        | R::ReceiveStatus { path, .. }
+        | R::ReceiveMeta { path, .. }
+        | R::ReceiveDiscard { path, .. }
+        | R::ReceiveAbort { path, .. } => Scope::paths(Class::Quick, &[path]),
+        R::UploadChunk { path, .. }
+        | R::UploadFinish { path, .. }
+        | R::WriteFile { path, .. }
+        | R::Trash { path }
+        | R::Delete { path }
+        | R::ReceiveChunk { path, .. }
+        | R::ReceiveFinish { path, .. } => Scope::paths(Class::Long, &[path]),
+        R::Transfer {
+            source, dest_dir, ..
+        } => Scope::paths(Class::Long, &[source, dest_dir]),
+        // The trash spans every volume: its own key.
+        R::TrashList
+        | R::Restore { .. }
+        | R::Purge { .. }
+        | R::PurgeExpired { .. }
+        | R::EmptyTrash => Scope::named(Class::Long, "the trash"),
+    }
 }
 
 /// Progress and cancellation shared between [`handle`] and blocking work.
@@ -208,7 +244,8 @@ async fn handle_every(ctx: &Ctx, out: &Out, id: u64, req: WriteRequest, every: D
     let work = Work::new();
     let _cancel = CancelOnDrop(work.clone());
     let write = ctx.write.clone();
-    let run = run(ctx, &write, &work, req);
+    let scope = scope_of(&req);
+    let run = scope.run(run(ctx, &write, &work, req));
     tokio::pin!(run);
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -410,6 +447,7 @@ mod tests {
     use super::*;
     use crate::config::IndexConfig;
     use crate::index::Indexer;
+    use keepnet_proto::ErrorCode;
     use keepnet_proto::agent::{AgentMessage, ResponseFrame, ResponseResult};
     use keepnet_proto::api::ConflictMode;
     use tokio::sync::mpsc;
@@ -531,6 +569,62 @@ mod tests {
             format!("/C:{p}")
         } else {
             p.to_string()
+        }
+    }
+
+    #[test]
+    fn requests_are_classed_by_what_they_do_and_keyed_by_where() {
+        use gate::Class;
+        let key = |p: &str| gate::Gate::system().key(p);
+        let quick = scope_of(&WriteRequest::Mkdir {
+            path: "/data/new".into(),
+        });
+        assert_eq!(quick.class(), Class::Quick);
+        assert_eq!(quick.keys(), [key("/data/new")]);
+        let long = scope_of(&WriteRequest::Delete {
+            path: "/data/tree".into(),
+        });
+        assert_eq!(long.class(), Class::Long);
+        // A copy holds a slot on the mount it reads and the one it writes.
+        let copy = scope_of(&WriteRequest::Transfer {
+            transfer_op: TransferOp::Copy,
+            source: "/data/a".into(),
+            dest_dir: "/data/b".into(),
+            conflict: ConflictMode::Ask,
+        });
+        assert_eq!(copy.class(), Class::Long);
+        assert_eq!(copy.keys(), [key("/data/a")]);
+        // The trash spans volumes and has a key of its own.
+        let trash = scope_of(&WriteRequest::EmptyTrash);
+        assert_eq!(trash.class(), Class::Long);
+        assert_eq!(trash.keys(), [gate::MountKey::named("the trash")]);
+    }
+
+    #[tokio::test]
+    async fn write_work_on_a_key_with_every_slot_stuck_fails_fast_and_other_keys_run() {
+        use super::super::gate::hang::Hang;
+        use gate::{Class, Gate, Scope};
+        // A key of this test's own, so nothing else running is affected.
+        let stuck_scope = Scope::named(Class::Quick, "write test: stuck mount");
+        let hang = Hang::new();
+        let stuck: Vec<_> = (0..gate::QUICK_SLOTS)
+            .map(|_| Gate::system().spawn(&stuck_scope, hang.work()).unwrap())
+            .collect();
+        hang.started(gate::QUICK_SLOTS).await;
+        let refused = stuck_scope
+            .clone()
+            .run(async { blocking(|| Ok(1)).await })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Timeout);
+        let other = Scope::named(Class::Quick, "write test: other mount");
+        assert_eq!(
+            other.run(async { blocking(|| Ok(2)).await }).await.unwrap(),
+            2
+        );
+        hang.release_all().await;
+        for h in stuck {
+            h.await.unwrap();
         }
     }
 

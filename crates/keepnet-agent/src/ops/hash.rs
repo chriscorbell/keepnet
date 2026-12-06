@@ -12,6 +12,7 @@
 //! * [`tree`] walks a folder (or a file) without ever following links.
 
 use super::fs::mtime_ms;
+use super::gate::{Class, Gate, Scope};
 use super::io_error;
 use super::read::CHUNK_BYTES;
 use super::write::{CancelOnDrop, Work, blocking};
@@ -95,7 +96,11 @@ async fn handle_every(ctx: &Ctx, out: &Out, id: u64, req: HashRequest, every: Du
     let work = Work::new();
     // The hub's `Cancel` aborts this task; the blocking work notices.
     let _cancel = CancelOnDrop(work.clone());
-    let run = async {
+    // Hashing and reading hold a thread for as long as the file takes: the
+    // long slots of the file's mount (see [`super::gate`]).
+    let (HashRequest::File { path, .. } | HashRequest::Read { path, .. }) = &req;
+    let scope = Scope::paths(Class::Long, &[path]);
+    let run = scope.run(async {
         match req {
             HashRequest::File {
                 path,
@@ -109,7 +114,7 @@ async fn handle_every(ctx: &Ctx, out: &Out, id: u64, req: HashRequest, every: Du
                 expect,
             } => read(ctx, out, id, &work, &transfer_id, &path, offset, expect).await,
         }
-    };
+    });
     tokio::pin!(run);
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -489,8 +494,11 @@ pub async fn tree(_ctx: &Ctx, out: &Out, id: u64, path: String) {
 
 async fn tree_every(out: &Out, id: u64, path: String, keepalive: Duration) {
     let (tx, rx) = mpsc::channel(2);
-    // Detached: the walk stops by itself when the forwarder is dropped.
-    drop(tokio::task::spawn_blocking(move || {
+    // Detached: the walk stops by itself when the forwarder is dropped. It
+    // holds a long slot of the folder's mount until it returns.
+    let scope = Scope::paths(Class::Long, &[&path]);
+    let refused = tx.clone();
+    match Gate::system().spawn(&scope, move || {
         let end = match walk_tree(&path, &mut |chunk| {
             tx.blocking_send(Ok(Walk::Chunk(chunk))).is_ok()
         }) {
@@ -499,7 +507,13 @@ async fn tree_every(out: &Out, id: u64, path: String, keepalive: Duration) {
             Err(e) => Err(e),
         };
         let _ = tx.blocking_send(end);
-    }));
+    }) {
+        Ok(walk) => drop(walk),
+        Err(e) => {
+            let _ = refused.try_send(Err(e));
+        }
+    }
+    drop(refused);
     forward_tree(out, id, rx, keepalive).await;
 }
 

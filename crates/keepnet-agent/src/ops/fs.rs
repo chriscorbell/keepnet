@@ -1,5 +1,6 @@
 //! `ListDir` and `Stat`.
 
+use super::gate::{Class, Gate, Scope};
 use super::io_error;
 use crate::paths::{self, Target};
 use keepnet_proto::agent::DIR_CHUNK_ENTRIES;
@@ -168,11 +169,18 @@ fn entry_from_metadata(
 
 /// `Stat`: one entry, following symlinks.
 pub async fn stat(wire: String) -> Result<FileEntry, ErrorBody> {
+    stat_in(Gate::system(), wire).await
+}
+
+async fn stat_in(gate: &Gate, wire: String) -> Result<FileEntry, ErrorBody> {
     // The protected-place check looks at links on disk, which can hang on a
-    // dead network mount: it runs on the blocking pool with the rest.
-    tokio::task::spawn_blocking(move || stat_blocking(&paths::resolve_checked(&wire)?))
-        .await
-        .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("stat task failed: {e}")))?
+    // dead network mount: it runs on the blocking pool with the rest, on a
+    // slot of the mount the path is on (see [`super::gate`]).
+    let scope = Scope::paths_on(gate, Class::Quick, &[&wire]);
+    gate.run(&scope, "stat", move || {
+        stat_blocking(&paths::resolve_checked(&wire)?)
+    })
+    .await?
 }
 
 fn stat_blocking(target: &Target) -> Result<FileEntry, ErrorBody> {
@@ -189,16 +197,33 @@ fn stat_blocking(target: &Target) -> Result<FileEntry, ErrorBody> {
 /// `tx`. An empty folder yields one empty chunk. Dropping the receiver stops
 /// the walk.
 pub async fn list_dir(wire: String, tx: mpsc::Sender<Result<Vec<FileEntry>, ErrorBody>>) {
+    list_dir_in(Gate::system(), wire, tx).await;
+}
+
+async fn list_dir_in(
+    gate: &Gate,
+    wire: String,
+    tx: mpsc::Sender<Result<Vec<FileEntry>, ErrorBody>>,
+) {
     let tx2 = tx.clone();
     // The protected-place check looks at links on disk, which can hang on a
-    // dead network mount: it runs on the blocking pool with the listing.
-    let joined = tokio::task::spawn_blocking(move || match paths::resolve_checked(&wire) {
+    // dead network mount: it runs on the blocking pool with the listing, on a
+    // quick slot of the mount the folder is on. A listing that streams a big
+    // folder holds its slot all the while; that is browsing, and the slots
+    // are meant for it (transfers have their own).
+    let scope = Scope::paths_on(gate, Class::Quick, &[&wire]);
+    let joined = match gate.spawn(&scope, move || match paths::resolve_checked(&wire) {
         Ok(target) => list_blocking(&target, &tx2),
         Err(e) => {
             let _ = tx2.blocking_send(Err(e));
         }
-    })
-    .await;
+    }) {
+        Ok(handle) => handle.await,
+        Err(refused) => {
+            let _ = tx.send(Err(refused)).await;
+            return;
+        }
+    };
     if let Err(e) = joined {
         let _ = tx
             .send(Err(ErrorBody::new(
@@ -499,6 +524,95 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         if !readable {
             assert_eq!(res.unwrap_err().code, ErrorCode::PermissionDenied);
+        }
+    }
+
+    fn stuck_gate(mounts: &[&str]) -> std::sync::Arc<Gate> {
+        use super::super::gate::{Limits, Mounts};
+        std::sync::Arc::new(Gate::new(
+            Mounts::fixed(crate::paths::Flavor::Unix, mounts),
+            Limits {
+                quick: 2,
+                long: 1,
+                global: 100,
+            },
+        ))
+    }
+
+    /// Two mounts (folders of one temp dir, standing in for volumes) with a
+    /// file each; every quick slot of the first is held by a stuck thread.
+    async fn one_mount_stuck() -> (
+        tempfile::TempDir,
+        std::sync::Arc<Gate>,
+        super::super::gate::hang::Hang,
+        [String; 2],
+        Vec<tokio::task::JoinHandle<()>>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mounts = Vec::new();
+        for name in ["mount-a", "mount-b"] {
+            let m = dir.path().join(name);
+            std::fs::create_dir(&m).unwrap();
+            std::fs::write(m.join("f"), b"x").unwrap();
+            mounts.push(m.to_str().unwrap().to_string());
+        }
+        let gate = stuck_gate(&["/", &mounts[0], &mounts[1]]);
+        let hang = super::super::gate::hang::Hang::new();
+        let scope = Scope::paths_on(&gate, Class::Quick, &[&mounts[0]]);
+        let stuck = (0..2)
+            .map(|_| gate.spawn(&scope, hang.work()).unwrap())
+            .collect();
+        hang.started(2).await;
+        let [a, b] = [mounts[0].clone(), mounts[1].clone()];
+        (dir, gate, hang, [a, b], stuck)
+    }
+
+    #[tokio::test]
+    async fn stat_on_a_mount_with_every_slot_stuck_fails_fast_and_other_mounts_answer() {
+        let (_dir, gate, hang, [a, b], stuck) = one_mount_stuck().await;
+        for _ in 0..3 {
+            let err = stat_in(&gate, format!("{a}/f")).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::Timeout);
+            assert!(err.message.contains(&a), "{}", err.message);
+        }
+        assert_eq!(stat_in(&gate, format!("{b}/f")).await.unwrap().size, 1);
+        hang.release_all().await;
+        for h in stuck {
+            h.await.unwrap();
+        }
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stat_in(&gate, format!("{a}/f")).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(answered.is_ok(), "the slots never came back");
+    }
+
+    #[tokio::test]
+    async fn a_listing_on_a_mount_with_every_slot_stuck_ends_with_a_timeout_error() {
+        let (_dir, gate, hang, [a, b], stuck) = one_mount_stuck().await;
+        let list = |wire: String| {
+            let gate = std::sync::Arc::clone(&gate);
+            async move {
+                let (tx, mut rx) = mpsc::channel(4);
+                tokio::spawn(async move { list_dir_in(&gate, wire, tx).await });
+                let mut chunks = Vec::new();
+                while let Some(c) = rx.recv().await {
+                    chunks.push(c);
+                }
+                chunks
+            }
+        };
+        let refused = list(a.clone()).await;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].as_ref().unwrap_err().code, ErrorCode::Timeout);
+        let listed = list(b).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].as_ref().unwrap()[0].name, "f");
+        hang.release_all().await;
+        for h in stuck {
+            h.await.unwrap();
         }
     }
 }

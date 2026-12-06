@@ -1,10 +1,11 @@
 //! `Details`: a `Stat` plus what the Details pane shows (creation time, owner,
 //! permissions, a folder's item count).
 
+use super::gate::{Class, Gate, Scope};
 use super::io_error;
 use crate::paths::{self, Target};
 use keepnet_proto::fs::EntryDetails;
-use keepnet_proto::{EntryKind, ErrorBody, ErrorCode, FileEntry, path};
+use keepnet_proto::{EntryKind, ErrorBody, ErrorCode, FileCategory, FileEntry, path};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,11 +22,15 @@ pub const COUNT_BUDGET: Duration = Duration::from_secs(2);
 /// numeric ids are shown.
 pub const NAME_BUDGET: Duration = Duration::from_secs(1);
 
+/// How long reading an image's size from its header may take. Past that the
+/// size is left out (a slow network mount).
+pub const IMAGE_BUDGET: Duration = Duration::from_secs(1);
+
 /// How many entries are read between looks at the clock.
 const COUNT_CHECK_EVERY: u64 = 256;
 
-/// How many threads of the blocking pool each kind of Details work may hold
-/// at once.
+/// How many threads of the blocking pool each kind of optional Details work
+/// may hold at once.
 ///
 /// A read that hangs in the kernel (a dead network mount, a name service that
 /// doesn't answer) can't be interrupted: the request times out and is
@@ -33,26 +38,31 @@ const COUNT_CHECK_EVERY: u64 = 256;
 /// re-selection of the same folder would add another, and the pool is shared
 /// with every other request of the agent. So each kind of work has a fixed
 /// number of slots, and a slot is only given back when its thread actually
-/// returns. When none is free, the work is skipped (the count and the names
-/// are optional) instead of queueing.
-const STAT_SLOTS: usize = 16;
+/// returns. When none is free, the work is skipped (the count, the names and
+/// the image size are optional) instead of queueing. The stat that every
+/// answer needs has its slots per mount, in the shared [`Gate`].
 const NAME_SLOTS: usize = 4;
 const COUNT_SLOTS: usize = 4;
+const IMAGE_SLOTS: usize = 4;
 
-/// The slots of each kind of blocking work (see [`STAT_SLOTS`]).
+/// The slots of each kind of optional blocking work (see [`NAME_SLOTS`]).
 #[derive(Clone)]
 struct Gates {
-    stat: Arc<Semaphore>,
     names: Arc<Semaphore>,
     count: Arc<Semaphore>,
+    image: Arc<Semaphore>,
 }
 
 impl Gates {
-    fn new(stat: usize, names: usize, count: usize) -> Gates {
+    fn new(names: usize, count: usize) -> Gates {
+        Gates::with_images(names, count, IMAGE_SLOTS)
+    }
+
+    fn with_images(names: usize, count: usize, image: usize) -> Gates {
         Gates {
-            stat: Arc::new(Semaphore::new(stat)),
             names: Arc::new(Semaphore::new(names)),
             count: Arc::new(Semaphore::new(count)),
+            image: Arc::new(Semaphore::new(image)),
         }
     }
 }
@@ -73,6 +83,7 @@ fn spawn_gated<T: Send + 'static>(
 
 type CountFn = dyn Fn(&Path, Duration, &AtomicBool) -> Option<u64> + Send + Sync;
 type NamesFn = dyn Fn(u32, u32) -> (Option<String>, Option<String>) + Send + Sync;
+type ImageFn = dyn Fn(&Path) -> Option<(u32, u32)> + Send + Sync;
 
 /// Everything Details does that can block on the OS, apart from the stat.
 /// Swapped for stand-ins that hang in the tests.
@@ -80,6 +91,7 @@ type NamesFn = dyn Fn(u32, u32) -> (Option<String>, Option<String>) + Send + Syn
 struct Probe {
     count: Arc<CountFn>,
     names: Arc<NamesFn>,
+    image: Arc<ImageFn>,
 }
 
 impl Probe {
@@ -87,6 +99,7 @@ impl Probe {
         Probe {
             count: Arc::new(count_blocking),
             names: Arc::new(names_blocking),
+            image: Arc::new(super::image::dimensions),
         }
     }
 }
@@ -94,17 +107,22 @@ impl Probe {
 /// What a Details request uses: slots, budgets and the OS lookups.
 #[derive(Clone)]
 struct Env {
+    /// The slots of the stat, per mount.
+    gate: Arc<Gate>,
     gates: Gates,
     probe: Probe,
     count_budget: Duration,
     name_budget: Duration,
+    image_budget: Duration,
 }
 
 static SYSTEM: LazyLock<Env> = LazyLock::new(|| Env {
-    gates: Gates::new(STAT_SLOTS, NAME_SLOTS, COUNT_SLOTS),
+    gate: Gate::system_shared(),
+    gates: Gates::new(NAME_SLOTS, COUNT_SLOTS),
     probe: Probe::system(),
     count_budget: COUNT_BUDGET,
     name_budget: NAME_BUDGET,
+    image_budget: IMAGE_BUDGET,
 });
 
 /// `Details`: the entry exactly as `Stat` reports it, and its details.
@@ -114,21 +132,19 @@ pub async fn details(wire: String) -> Result<(FileEntry, EntryDetails), ErrorBod
 
 async fn details_in(env: &Env, wire: String) -> Result<(FileEntry, EntryDetails), ErrorBody> {
     // The protected-place check looks at links on disk, which can hang on a
-    // dead network mount: it runs on the blocking pool with the metadata.
-    let stat = spawn_gated(&env.gates.stat, move || {
+    // dead network mount: it runs on the blocking pool with the metadata, on a
+    // slot of the mount the path is on. With every slot of that mount stuck
+    // the request fails at once.
+    let scope = Scope::paths_on(&env.gate, Class::Quick, &[&wire]);
+    let stat = env.gate.spawn(&scope, move || {
         metadata_blocking(&paths::resolve_checked(&wire)?)
-    })
-    .ok_or_else(|| {
-        ErrorBody::new(
-            ErrorCode::Timeout,
-            "too many lookups are stuck on unresponsive storage (an unresponsive network drive?)",
-        )
     })?;
     let Gathered {
         entry,
         mut details,
         ids,
         count,
+        image,
     } = stat
         .await
         .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("details task failed: {e}")))??;
@@ -142,17 +158,25 @@ async fn details_in(env: &Env, wire: String) -> Result<(FileEntry, EntryDetails)
     if let Some(native) = count {
         details.item_count = count_entries(env, native).await;
     }
+    if let Some(native) = image
+        && let Some((width, height)) = image_size(env, native).await
+    {
+        details.width = Some(width);
+        details.height = Some(height);
+    }
     Ok((entry, details))
 }
 
 /// What the stat gathered: the entry, the details that come from its
 /// metadata, the (uid, gid) whose names are still to be looked up, and the
-/// native path of a folder whose entries should be counted.
+/// native path of a folder whose entries should be counted, or of an image
+/// whose size should be read.
 struct Gathered {
     entry: FileEntry,
     details: EntryDetails,
     ids: Option<(u32, u32)>,
     count: Option<PathBuf>,
+    image: Option<PathBuf>,
 }
 
 fn metadata_blocking(target: &Target) -> Result<Gathered, ErrorBody> {
@@ -163,6 +187,7 @@ fn metadata_blocking(target: &Target) -> Result<Gathered, ErrorBody> {
                 details: EntryDetails::default(),
                 ids: None,
                 count: None,
+                image: None,
             });
         }
         Target::Path { wire, native } => (wire.as_str(), native.as_path()),
@@ -181,11 +206,20 @@ fn metadata_blocking(target: &Target) -> Result<Gathered, ErrorBody> {
         && !entry.unreadable
         && crate::tcc::blocked_native(native).is_none())
     .then(|| native.to_path_buf());
+    // Only images named like one are opened, and never inside a protected
+    // place (macOS would ask about it).
+    let image = (entry.kind == EntryKind::File
+        && !entry.unreadable
+        && entry.category == FileCategory::Image
+        && super::image::has_size_in_header(&entry.name)
+        && crate::tcc::blocked_native(native).is_none())
+    .then(|| native.to_path_buf());
     Ok(Gathered {
         entry,
         details,
         ids,
         count,
+        image,
     })
 }
 
@@ -265,6 +299,19 @@ async fn count_entries(env: &Env, native: PathBuf) -> Option<u64> {
     }
 }
 
+/// The width and height of the image at `native`, read from its header.
+/// `None` when the format isn't recognized, the header doesn't hold a size,
+/// the read doesn't finish within the image budget, or every slot for image
+/// reads is held by one that is still stuck.
+async fn image_size(env: &Env, native: PathBuf) -> Option<(u32, u32)> {
+    let probe = Arc::clone(&env.probe.image);
+    let work = spawn_gated(&env.gates.image, move || probe(&native))?;
+    match tokio::time::timeout(env.image_budget, work).await {
+        Ok(Ok(size)) => size,
+        _ => None,
+    }
+}
+
 fn count_blocking(native: &Path, budget: Duration, cancel: &AtomicBool) -> Option<u64> {
     let deadline = Instant::now() + budget;
     let reader = std::fs::read_dir(native).ok()?;
@@ -294,10 +341,12 @@ mod tests {
 
     fn env_with(count_budget: Duration) -> Env {
         Env {
-            gates: Gates::new(STAT_SLOTS, NAME_SLOTS, COUNT_SLOTS),
+            gate: Gate::system_shared(),
+            gates: Gates::new(NAME_SLOTS, COUNT_SLOTS),
             probe: Probe::system(),
             count_budget,
             name_budget: NAME_BUDGET,
+            image_budget: IMAGE_BUDGET,
         }
     }
 
@@ -519,16 +568,19 @@ mod tests {
     fn hung_counts(hang: &Hang, slots: usize) -> Env {
         let block = hang.block();
         Env {
-            gates: Gates::new(STAT_SLOTS, NAME_SLOTS, slots),
+            gate: Gate::system_shared(),
+            gates: Gates::new(NAME_SLOTS, slots),
             probe: Probe {
                 count: Arc::new(move |_: &Path, _, _: &AtomicBool| {
                     block();
                     Some(7)
                 }),
                 names: Arc::new(names_blocking),
+                image: Arc::new(crate::ops::image::dimensions),
             },
             count_budget: Duration::from_millis(20),
             name_budget: NAME_BUDGET,
+            image_budget: IMAGE_BUDGET,
         }
     }
 
@@ -592,16 +644,19 @@ mod tests {
         let hang = Hang::new();
         let block = hang.block();
         let env = Env {
-            gates: Gates::new(STAT_SLOTS, 1, COUNT_SLOTS),
+            gate: Gate::system_shared(),
+            gates: Gates::new(1, COUNT_SLOTS),
             probe: Probe {
                 count: Arc::new(count_blocking),
                 names: Arc::new(move |_, _| {
                     block();
                     (Some("alice".into()), Some("staff".into()))
                 }),
+                image: Arc::new(crate::ops::image::dimensions),
             },
             count_budget: COUNT_BUDGET,
             name_budget: Duration::from_millis(20),
+            image_budget: IMAGE_BUDGET,
         };
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(&wire).unwrap();
@@ -622,6 +677,7 @@ mod tests {
             probe: Probe {
                 count: Arc::new(count_blocking),
                 names: Arc::new(|_, _| (Some("alice".into()), None)),
+                image: Arc::new(crate::ops::image::dimensions),
             },
             ..env_with(COUNT_BUDGET)
         };
@@ -631,14 +687,211 @@ mod tests {
         assert!(d.group.as_deref().is_some_and(|g| g.parse::<u32>().is_ok()));
     }
 
+    fn gate_for(mounts: &[&str], quick: usize) -> Arc<Gate> {
+        use super::super::gate::{Limits, Mounts};
+        Arc::new(Gate::new(
+            Mounts::fixed(crate::paths::Flavor::Unix, mounts),
+            Limits {
+                quick,
+                long: 1,
+                global: 100,
+            },
+        ))
+    }
+
     #[tokio::test]
     async fn stat_with_every_slot_stuck_is_a_timeout_error_not_a_wait() {
         let (_dir, wire) = folder().await;
         let env = Env {
-            gates: Gates::new(0, NAME_SLOTS, COUNT_SLOTS),
+            gate: gate_for(&["/"], 0),
             ..env_with(COUNT_BUDGET)
         };
         let err = details_in(&env, wire).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Timeout);
+    }
+
+    #[tokio::test]
+    async fn stuck_stats_on_one_mount_leave_the_other_mounts_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("mount-a"), dir.path().join("mount-b"));
+        for m in [&a, &b] {
+            std::fs::create_dir(m).unwrap();
+            std::fs::write(m.join("f"), b"x").unwrap();
+        }
+        let (a, b) = (w(&a), w(&b));
+        let gate = gate_for(&["/", &a, &b], 2);
+        let env = Env {
+            gate: Arc::clone(&gate),
+            ..env_with(COUNT_BUDGET)
+        };
+        // Two lookups on the first mount are stuck inside the kernel.
+        let hang = Hang::new();
+        let on_a = super::super::gate::Scope::paths_on(&gate, Class::Quick, &[&a]);
+        let stuck: Vec<_> = (0..2)
+            .map(|_| {
+                let block = hang.block();
+                gate.spawn(&on_a, block).unwrap()
+            })
+            .collect();
+        while hang.started() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The next lookups there fail at once; the other mount answers.
+        for _ in 0..3 {
+            let err = details_in(&env, format!("{a}/f")).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::Timeout);
+            assert!(err.message.contains(&a), "{}", err.message);
+        }
+        let (entry, _) = details_in(&env, format!("{b}/f")).await.unwrap();
+        assert_eq!(entry.size, 1);
+        // When the stuck lookups return, the first mount answers again.
+        hang.until_gone().await;
+        for h in stuck {
+            h.await.unwrap();
+        }
+        let answered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if details_in(&env, format!("{a}/f")).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(answered.is_ok(), "the slots never came back");
+    }
+
+    fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        b.extend_from_slice(&13u32.to_be_bytes());
+        b.extend_from_slice(b"IHDR");
+        b.extend_from_slice(&w.to_be_bytes());
+        b.extend_from_slice(&h.to_be_bytes());
+        b.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    #[tokio::test]
+    async fn an_image_reports_its_pixel_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("Photo.PNG");
+        std::fs::write(&photo, tiny_png(640, 480)).unwrap();
+        let (_, d) = details(w(&photo)).await.unwrap();
+        assert_eq!((d.width, d.height), (Some(640), Some(480)));
+        // A link to it describes the picture too.
+        let link = dir.path().join("link.png");
+        symlink(&photo, &link).unwrap();
+        let (_, d) = details(w(&link)).await.unwrap();
+        assert_eq!((d.width, d.height), (Some(640), Some(480)));
+    }
+
+    #[tokio::test]
+    async fn files_that_are_not_images_have_no_size_and_cost_no_read() {
+        let dir = tempfile::tempdir().unwrap();
+        // A PNG's bytes under another extension: never opened for a size.
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&text, tiny_png(10, 10)).unwrap();
+        let (_, d) = details(w(&text)).await.unwrap();
+        assert_eq!((d.width, d.height), (None, None));
+        // A folder named like an image has none either.
+        let folder = dir.path().join("pictures.png");
+        std::fs::create_dir(&folder).unwrap();
+        let (_, d) = details(w(&folder)).await.unwrap();
+        assert_eq!((d.width, d.height), (None, None));
+        // The probe is never even asked about either of them.
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let env = Env {
+            probe: Probe {
+                count: Arc::new(count_blocking),
+                names: Arc::new(names_blocking),
+                image: Arc::new(move |_| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Some((1, 1))
+                }),
+            },
+            ..env_with(COUNT_BUDGET)
+        };
+        for p in [&text, &folder] {
+            details_in(&env, w(p)).await.unwrap();
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_or_empty_image_has_no_size_and_no_error() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            ("empty.jpg", Vec::new()),
+            ("junk.png", b"not really a picture".to_vec()),
+            ("cut.gif", b"GIF89a\x01".to_vec()),
+            ("cut.png", tiny_png(5, 5)[..14].to_vec()),
+        ] {
+            let f = dir.path().join(name);
+            std::fs::write(&f, bytes).unwrap();
+            let (entry, d) = details(w(&f)).await.unwrap();
+            assert_eq!(entry.name, name);
+            assert_eq!((d.width, d.height), (None, None), "{name}");
+            assert!(d.mode.is_some(), "the rest of the answer is intact");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_image_read_is_left_out_and_never_holds_more_than_its_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("a.png");
+        std::fs::write(&photo, tiny_png(3, 4)).unwrap();
+        let hang = Hang::new();
+        let block = hang.block();
+        let env = Env {
+            gates: Gates::with_images(NAME_SLOTS, COUNT_SLOTS, 2),
+            probe: Probe {
+                count: Arc::new(count_blocking),
+                names: Arc::new(names_blocking),
+                image: Arc::new(move |_| {
+                    block();
+                    Some((3, 4))
+                }),
+            },
+            image_budget: Duration::from_millis(20),
+            ..env_with(COUNT_BUDGET)
+        };
+        for _ in 0..5 {
+            let (entry, d) = details_in(&env, w(&photo)).await.unwrap();
+            assert_eq!(entry.kind, EntryKind::File);
+            assert_eq!((d.width, d.height), (None, None));
+            assert!(d.mode.is_some());
+        }
+        assert_eq!(hang.started(), 2);
+        assert_eq!(env.gates.image.available_permits(), 0);
+        hang.until_gone().await;
+        let freed = env.gates.image.clone();
+        while freed.available_permits() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let env = Env {
+            image_budget: Duration::from_secs(5),
+            ..env
+        };
+        let (_, d) = details_in(&env, w(&photo)).await.unwrap();
+        assert_eq!((d.width, d.height), (Some(3), Some(4)));
+    }
+
+    #[tokio::test]
+    async fn an_image_in_a_protected_place_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let docs = home.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        let photo = docs.join("secret.png");
+        std::fs::write(&photo, tiny_png(9, 9)).unwrap();
+        let guard = crate::tcc::force_policy_for_tests(&home, false);
+        // Details itself refuses the path, so there is nothing to read.
+        let err = details(w(&photo)).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        // With access granted the size is read like anywhere else.
+        guard.set_granted(true);
+        let (_, d) = details(w(&photo)).await.unwrap();
+        assert_eq!((d.width, d.height), (Some(9), Some(9)));
     }
 }

@@ -1255,7 +1255,11 @@ pub async fn handle(ctx: &Ctx, out: &Out, id: u64, req: PartialsRequest) {
         live_uploads,
         live_receives,
     } = req;
-    let run = sweep(&ctx.write, live_uploads, live_receives, now_ms());
+    // The sweep visits the partial files of every mount the agent has written
+    // to: its own key, in the long pool (see [`crate::ops::gate`]).
+    let scope =
+        crate::ops::gate::Scope::named(crate::ops::gate::Class::Long, "the partial-file sweep");
+    let run = scope.run(sweep(&ctx.write, live_uploads, live_receives, now_ms()));
     tokio::pin!(run);
     let every = PROGRESS_EVERY;
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);

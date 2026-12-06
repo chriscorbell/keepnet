@@ -4,7 +4,9 @@
 
 pub mod details;
 pub mod fs;
+pub mod gate;
 pub mod hash;
+pub mod image;
 pub mod read;
 pub mod volumes;
 pub mod write;

@@ -1,12 +1,13 @@
 //! `ReadRange`: open a file, answer `ReadStarted`, then upload the bytes to
 //! the hub's transfer URL.
 
+use super::gate::{Class, Gate, Scope};
 use super::io_error;
 use crate::paths::{self, Target};
 use keepnet_proto::{ErrorBody, ErrorCode};
-use std::io::SeekFrom;
+use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
 /// Upload chunk size.
@@ -31,13 +32,46 @@ pub async fn open_range(
     offset: u64,
     length: Option<u64>,
 ) -> Result<OpenRange, ErrorBody> {
-    // The protected-place check looks at links on disk, which can hang on a
-    // dead network mount: it runs on the blocking pool, not a worker.
+    open_range_in(Gate::system(), wire, offset, length).await
+}
+
+async fn open_range_in(
+    gate: &Gate,
+    wire: &str,
+    offset: u64,
+    length: Option<u64>,
+) -> Result<OpenRange, ErrorBody> {
+    // Everything that touches the disk (the protected-place check, which looks
+    // at links, the looks at the file, the open and the seek) can hang on a
+    // dead network mount, so it all runs in one call on the blocking pool,
+    // on a quick slot of the mount the file is on. The bytes are read later,
+    // a chunk at a time, by the upload.
     let requested = wire.to_string();
-    let target = tokio::task::spawn_blocking(move || paths::resolve_checked(&requested))
-        .await
-        .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("open task failed: {e}")))??;
-    let (wire, native): (String, PathBuf) = match target {
+    let scope = Scope::paths_on(gate, Class::Quick, &[wire]);
+    let opened = gate
+        .run(&scope, "open", move || {
+            open_blocking(&requested, offset, length)
+        })
+        .await??;
+    Ok(OpenRange {
+        file: tokio::fs::File::from_std(opened.file),
+        size: opened.size,
+        length: opened.length,
+        mtime_ms: opened.mtime_ms,
+        wire: opened.wire,
+    })
+}
+
+struct Opened {
+    file: std::fs::File,
+    size: u64,
+    length: u64,
+    mtime_ms: Option<i64>,
+    wire: String,
+}
+
+fn open_blocking(requested: &str, offset: u64, length: Option<u64>) -> Result<Opened, ErrorBody> {
+    let (wire, native): (String, PathBuf) = match paths::resolve_checked(requested)? {
         Target::VirtualRoot => {
             return Err(ErrorBody::new(ErrorCode::IsADirectory, "is a folder: /"));
         }
@@ -45,9 +79,7 @@ pub async fn open_range(
     };
     // Look before opening: opening a FIFO or device could block forever, and
     // opening a folder fails differently per OS.
-    let meta = tokio::fs::metadata(&native)
-        .await
-        .map_err(|e| io_error(&e, &wire))?;
+    let meta = std::fs::metadata(&native).map_err(|e| io_error(&e, &wire))?;
     if meta.is_dir() {
         return Err(ErrorBody::new(
             ErrorCode::IsADirectory,
@@ -60,10 +92,8 @@ pub async fn open_range(
             format!("not a regular file: {wire}"),
         ));
     }
-    let mut file = tokio::fs::File::open(&native)
-        .await
-        .map_err(|e| io_error(&e, &wire))?;
-    let meta = file.metadata().await.map_err(|e| io_error(&e, &wire))?;
+    let mut file = std::fs::File::open(&native).map_err(|e| io_error(&e, &wire))?;
+    let meta = file.metadata().map_err(|e| io_error(&e, &wire))?;
     // Known limitation: special files that report a size of 0 but produce
     // data when read (procfs, sysfs, some FUSE files) are served as empty,
     // because the range is clamped to this reported size. That is deliberate:
@@ -78,7 +108,6 @@ pub async fn open_range(
     let length = length.unwrap_or(u64::MAX).min(size - offset);
     if offset > 0 {
         file.seek(SeekFrom::Start(offset))
-            .await
             .map_err(|e| io_error(&e, &wire))?;
     }
     let mtime_ms = meta
@@ -86,7 +115,7 @@ pub async fn open_range(
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_millis()).ok());
-    Ok(OpenRange {
+    Ok(Opened {
         file,
         size,
         length,
@@ -196,5 +225,41 @@ mod tests {
         assert_eq!(e.code, ErrorCode::InvalidRequest);
         let e = open_range("/dev/null", 0, None).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidRequest);
+    }
+
+    #[tokio::test]
+    async fn opening_on_a_mount_with_every_slot_stuck_fails_fast_and_other_mounts_open() {
+        use super::super::gate::{Limits, Mounts, hang::Hang};
+        let dir = tempfile::tempdir().unwrap();
+        let mut mounts = Vec::new();
+        for name in ["mount-a", "mount-b"] {
+            let m = dir.path().join(name);
+            std::fs::create_dir(&m).unwrap();
+            std::fs::write(m.join("f"), b"hello").unwrap();
+            mounts.push(m.to_str().unwrap().to_string());
+        }
+        let gate = Gate::new(
+            Mounts::fixed(crate::paths::Flavor::Unix, &["/", &mounts[0], &mounts[1]]),
+            Limits {
+                quick: 1,
+                long: 1,
+                global: 100,
+            },
+        );
+        let hang = Hang::new();
+        let scope = Scope::paths_on(&gate, Class::Quick, &[&mounts[0]]);
+        let stuck = gate.spawn(&scope, hang.work()).unwrap();
+        hang.started(1).await;
+        let err = open_range_in(&gate, &format!("{}/f", mounts[0]), 0, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        let r = open_range_in(&gate, &format!("{}/f", mounts[1]), 1, Some(3))
+            .await
+            .unwrap();
+        assert_eq!((r.size, r.length), (5, 3));
+        assert_eq!(read_all(r).await, b"ell");
+        hang.release_all().await;
+        stuck.await.unwrap();
     }
 }
