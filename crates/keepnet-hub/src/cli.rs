@@ -7,6 +7,7 @@ use crate::db::Db;
 use crate::nodes::{self, JOIN_TOKEN_TTL_MS, NewJoinToken, NodeRow};
 use crate::util::now_ms;
 use anyhow::{Context, Result, anyhow, bail};
+use keepnet_proto::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 /// Audit actor for everything done from the command line.
@@ -73,7 +74,15 @@ pub async fn create_join_token(
         CLI_ACTOR,
     )
     .await
-    .map_err(|e| anyhow!("{}", e.0.message))
+    .map_err(|e| match e.0.code {
+        // The cause (for example `database is locked`) was logged to stderr
+        // when the error was made; the message itself is only "internal error".
+        ErrorCode::Internal => anyhow!(
+            "couldn't write the join token to {}: the database is busy or unavailable (see the log line above)",
+            config.db_path().display()
+        ),
+        _ => anyhow!("{}", e.0.message),
+    })
 }
 
 /// One node as `node list` shows it (and `--json` prints it).

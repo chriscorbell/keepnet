@@ -374,7 +374,7 @@ for, besides the general ones: `400 invalid_request` for a bad parameter or body
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/v1/session` | Works signed out: `{setup_required, user, version, dev_mode}`. |
+| `GET /api/v1/session` | Works signed out: `{setup_required, user, version, dev_mode, source_url?}`. `source_url` is where to get the hub's source code (the `source_url` setting, else the URL built in); it is left out when neither is set. |
 | `POST /api/v1/setup` | First run only: `{username, password}` (at least 10 characters) creates the owner and signs in. `409 already_set_up` afterwards. |
 | `POST /api/v1/login` | `{username, password}`. `428 setup_required` before setup, `401 unauthorized` for a wrong pair, `429 rate_limited` with `retry_after_ms` after repeated failures. |
 | `POST /api/v1/logout`, `/logout-all` | End this session, or every session of the owner. `204`. |
