@@ -8,6 +8,7 @@ use super::super::upload::UploadLocks;
 use super::super::upload::tests::{FakeHub, Offer};
 use super::*;
 use crate::endpoint::HubEndpoints;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::Duration;
 
@@ -275,6 +276,8 @@ fn ack(r: Result<WriteResponse, ErrorBody>) {
 
 // --- A file item ------------------------------------------------------------
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_file_arrives_in_chunks_with_a_digest_over_the_whole_file() {
     let env = Env::new().await;
@@ -579,6 +582,8 @@ async fn finish_checks_the_size_and_that_the_stage_exists() {
 
 // --- A folder item ----------------------------------------------------------
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_folder_is_built_in_the_stage_and_renamed_into_place() {
     let env = Env::new().await;
@@ -801,6 +806,8 @@ async fn abort_removes_the_whole_stage_even_with_locked_folders() {
 
 // --- Meta -------------------------------------------------------------------
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn meta_masks_setuid_and_setgid_and_needs_the_entry() {
     let env = Env::new().await;
@@ -831,6 +838,8 @@ async fn meta_masks_setuid_and_setgid_and_needs_the_entry() {
 
 // --- What the hub may not do -------------------------------------------------
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn paths_inside_the_stage_are_checked_segment_by_segment() {
     let env = Env::new().await;
@@ -1087,6 +1096,8 @@ async fn a_chunk_counts_rehashed_and_received_bytes_as_progress() {
 
 // --- Read-only modes ----------------------------------------------------------
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_file_with_a_read_only_mode_finishes() {
     let env = Env::new().await;
@@ -1114,6 +1125,8 @@ async fn a_file_with_a_read_only_mode_finishes() {
     }
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_read_only_stage_survives_a_conflict_and_resumes() {
     let env = Env::new().await;
@@ -1156,6 +1169,8 @@ async fn a_read_only_stage_survives_a_conflict_and_resumes() {
     assert_eq!(std::fs::read(env.root.join("a.txt")).unwrap(), b"new");
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn read_only_files_in_a_folder_item_can_be_hashed_and_resumed_after_meta() {
     let env = Env::new().await;
@@ -1190,6 +1205,8 @@ async fn read_only_files_in_a_folder_item_can_be_hashed_and_resumed_after_meta()
     std::fs::set_permissions(env.root.join("dir"), std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_new_file_can_be_created_in_a_folder_stamped_read_only() {
     let env = Env::new().await;
@@ -1213,6 +1230,8 @@ async fn a_new_file_can_be_created_in_a_folder_stamped_read_only() {
     .unwrap();
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_read_only_destination_folder_stays_read_only_and_refuses_the_copy() {
     let env = Env::new().await;
@@ -1451,6 +1470,8 @@ async fn a_replayed_finish_for_another_target_is_not_found() {
     );
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_replayed_finish_is_not_found_once_the_copy_was_replaced() {
     let env = Env::new().await;

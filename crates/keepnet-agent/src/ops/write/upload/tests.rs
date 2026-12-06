@@ -14,6 +14,7 @@ use bytes::Bytes;
 use futures_util::stream;
 use keepnet_proto::EntryKind;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -772,6 +773,8 @@ async fn finish_without_a_trash_keeps_everything_when_replacing() {
     assert!(env.partial("a.txt").exists());
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn read_only_paths_are_enforced_for_every_upload_request() {
     let env = Env::with_read_only(|root| vec![root.join("ro")]).await;
@@ -879,6 +882,8 @@ async fn reserved_names_and_bad_ids_are_refused() {
     assert_eq!(err.code, ErrorCode::NotFound);
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_planted_symlink_at_the_partial_name_is_not_followed() {
     let env = Env::new().await;
@@ -896,6 +901,8 @@ fn mtime_of(p: &Path) -> i64 {
     crate::ops::fs::mtime_ms(&std::fs::metadata(p).unwrap()).unwrap()
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_quick_edit_replaces_the_file_atomically_and_keeps_its_permissions() {
     let env = Env::new().await;
@@ -1059,6 +1066,8 @@ async fn a_quick_edit_is_stale_when_the_file_changed_since_it_was_opened() {
     assert_eq!(std::fs::read(&f).unwrap(), b"third");
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_quick_edit_goes_through_a_symlink_to_a_file_and_keeps_the_link() {
     let env = Env::new().await;
@@ -1087,6 +1096,8 @@ async fn a_quick_edit_goes_through_a_symlink_to_a_file_and_keeps_the_link() {
     );
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_quick_edit_through_a_link_into_a_read_only_folder_is_refused() {
     let env = Env::with_read_only(|root| vec![root.join("ro")]).await;

@@ -91,7 +91,7 @@ fn keep_both(
     ))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::super::guard::WriteGuard;
     use super::super::trash::TrashConfig;
@@ -160,6 +160,8 @@ mod tests {
         assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"abc");
     }
 
+    // Unix-only: needs symlinks, a privilege on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_dangling_symlink_counts_as_taken() {
         let (_d, root) = base();

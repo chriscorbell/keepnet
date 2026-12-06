@@ -297,6 +297,7 @@ pub fn mtime_of(meta: &Metadata) -> Option<i64> {
 pub fn same_entry(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
             (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
@@ -323,9 +324,10 @@ pub fn partial_name() -> String {
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, symlink};
 
     fn tmp() -> tempfile::TempDir {
@@ -348,6 +350,8 @@ mod tests {
         assert_eq!(std::fs::read(y.join("f")).unwrap(), b"f");
     }
 
+    // Unix-only: needs symlinks, a privilege on Windows.
+    #[cfg(unix)]
     #[test]
     fn rename_noreplace_never_overwrites() {
         let d = tmp();
@@ -402,6 +406,8 @@ mod tests {
         assert_eq!(std::fs::read(&c).unwrap(), b"new");
     }
 
+    // Unix-only: needs inodes.
+    #[cfg(unix)]
     #[test]
     fn crossing_filesystems_has_its_own_error_kind() {
         let here = tmp();
@@ -466,6 +472,8 @@ mod tests {
         );
     }
 
+    // Unix-only: needs symlinks, a privilege on Windows.
+    #[cfg(unix)]
     #[test]
     fn remove_tree_never_follows_symlinks() {
         let d = tmp();
@@ -501,6 +509,8 @@ mod tests {
         assert!(t.join("f").exists());
     }
 
+    // Unix-only: needs symlinks, a privilege on Windows.
+    #[cfg(unix)]
     #[test]
     fn entries_describe_files_folders_and_links() {
         let d = tmp();
@@ -521,6 +531,8 @@ mod tests {
         assert_eq!(err.code, keepnet_proto::ErrorCode::NotFound);
     }
 
+    // Unix-only: needs inodes.
+    #[cfg(unix)]
     #[test]
     fn same_entry_compares_identity() {
         let d = tmp();

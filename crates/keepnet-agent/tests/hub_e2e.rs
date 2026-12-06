@@ -303,6 +303,16 @@ async fn listing_stat_and_errors() {
     let data = sb.data();
     std::fs::write(data.join("a.txt"), b"hello").unwrap();
     std::fs::write(data.join(".dot"), b"").unwrap();
+    // On Windows a file is hidden by its attribute, not by a leading dot.
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("attrib")
+            .arg("+h")
+            .arg(data.join(".dot"))
+            .status()
+            .unwrap()
+            .success()
+    );
     std::fs::create_dir(data.join("sub")).unwrap();
     std::fs::write(data.join("sub").join("deep.mp4"), b"x").unwrap();
     #[cfg(unix)]

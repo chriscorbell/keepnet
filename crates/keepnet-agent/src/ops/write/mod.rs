@@ -404,7 +404,7 @@ async fn run(ctx: &Ctx, write: &Arc<WriteCtx>, work: &Work, req: WriteRequest) -
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::upload::tests::{FakeHub, Offer};
     use super::*;
@@ -592,6 +592,8 @@ mod tests {
         assert!(!rig.root.join("renamed").exists());
     }
 
+    // Unix-only: needs symlinks, a privilege on Windows.
+    #[cfg(unix)]
     #[tokio::test]
     async fn read_only_refusals_come_back_as_errors_and_change_nothing() {
         let rig = rig(|root| vec![root.join("ro")]).await;

@@ -99,13 +99,14 @@ pub fn delete(ctx: &WriteCtx, wire: &str, work: &Work) -> Result<WriteResponse, 
     Ok(WriteResponse::Ack)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::super::guard::WriteGuard;
     use super::super::trash::TrashConfig;
     use super::super::upload::UploadLocks;
     use super::*;
     use keepnet_proto::EntryKind;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
@@ -156,6 +157,8 @@ mod tests {
         assert!(!root.join("a").exists());
     }
 
+    // Unix-only: needs symlinks, a privilege on Windows.
+    #[cfg(unix)]
     #[test]
     fn mkdir_refuses_read_only_and_reserved_places() {
         let (_d, root) = base();
@@ -272,6 +275,8 @@ mod tests {
         assert!(ro.join("a").exists());
     }
 
+    // Unix-only: needs symlinks, a privilege on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_symlink_is_renamed_as_itself() {
         let (_d, root) = base();
@@ -284,6 +289,8 @@ mod tests {
         assert!(std::fs::symlink_metadata(root.join("l2")).is_ok());
     }
 
+    // Unix-only: needs symlinks, a privilege on Windows.
+    #[cfg(unix)]
     #[test]
     fn delete_removes_files_folders_and_links_but_not_what_links_point_to() {
         let (_d, root) = base();
@@ -308,6 +315,8 @@ mod tests {
         assert_eq!(e.code, ErrorCode::NotFound);
     }
 
+    // Unix-only: needs symlinks, a privilege on Windows.
+    #[cfg(unix)]
     #[test]
     fn delete_respects_read_only_paths_and_the_root() {
         let (_d, root) = base();

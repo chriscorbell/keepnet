@@ -347,7 +347,11 @@ fn real_home() -> &'static (Option<String>, Option<String>) {
 /// when that differs from how it is written. Only the home folder itself and
 /// its parents are looked at, never anything protected inside it.
 fn resolved_spelling(home: &str) -> Option<String> {
-    let real = std::fs::canonicalize(home).ok()?;
+    let crate::paths::Target::Path { native, .. } = crate::paths::resolve_current(home).ok()?
+    else {
+        return None;
+    };
+    let real = std::fs::canonicalize(native).ok()?;
     let real = crate::paths::native_to_wire(crate::paths::Flavor::CURRENT, real.to_str()?)?;
     (real != home).then_some(real)
 }

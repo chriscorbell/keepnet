@@ -1291,9 +1291,9 @@ pub async fn handle(ctx: &Ctx, out: &Out, id: u64, req: PartialsRequest) {
     .await;
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod held_tests;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod journal_tests;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

@@ -12,6 +12,7 @@ use super::*;
 use keepnet_proto::agent::write::{WriteRequest, WriteResponse};
 use keepnet_proto::api::ConflictMode;
 use keepnet_proto::{EntryKind, ErrorBody};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 const CRED: &str = "kac_test.secret";
@@ -81,6 +82,7 @@ impl Env {
             .with_file_name(format!(".keepnet-partial-{UP}"))
     }
 
+    #[cfg(unix)]
     fn stage(&self, name: &str) -> PathBuf {
         self.root
             .join(name)
@@ -186,6 +188,8 @@ async fn an_upload_is_journaled_before_it_exists_and_forgotten_when_finished() {
     assert!(env.ctx.partials.is_empty());
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn an_aborted_upload_and_an_open_that_fails_leave_no_entry() {
     let env = Env::new().await;
@@ -292,6 +296,8 @@ async fn only_journaled_partials_are_ever_removed() {
     assert!(old.exists() && other.exists());
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_swapped_in_symlink_or_folder_is_left_alone() {
     let env = Env::new().await;
@@ -336,6 +342,8 @@ async fn a_read_only_path_keeps_its_partial() {
     assert!(env.ctx.partials.contains(&partial));
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn receive_stages_of_both_kinds_are_swept_unless_live() {
     let mut env = Env::new().await;
@@ -346,6 +354,7 @@ async fn receive_stages_of_both_kinds_are_swept_unless_live() {
     std::fs::create_dir(stage.join("ro")).unwrap();
     std::fs::write(stage.join("ro").join("f"), b"f").unwrap();
     {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(stage.join("ro"), std::fs::Permissions::from_mode(0o500)).unwrap();
     }
@@ -459,6 +468,8 @@ async fn local_partials_under_a_read_only_path_stay_journaled() {
     assert!(env.ctx.partials.contains(&partial));
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[test]
 fn the_journal_survives_a_torn_line_and_stays_small() {
     let dir = tempfile::tempdir().unwrap();
@@ -490,8 +501,11 @@ fn the_journal_survives_a_torn_line_and_stays_small() {
     assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[test]
 fn the_journal_is_owner_only() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(JOURNAL_FILE);
@@ -520,6 +534,8 @@ fn an_unwritable_journal_doesnt_stop_the_work() {
     assert!(journal.is_empty());
 }
 
+// Unix-only: needs Unix-only APIs.
+#[cfg(unix)]
 #[test]
 fn try_acquire_never_waits_and_cleans_up() {
     let locks = UploadLocks::default();

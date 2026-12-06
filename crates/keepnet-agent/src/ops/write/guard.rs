@@ -266,7 +266,13 @@ pub(super) fn missing_parents(target: &Checked) -> Vec<String> {
     let mut wire = path::parent(&target.wire);
     while let (Some(n), Some(w)) = (native, wire) {
         match std::fs::symlink_metadata(n) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A name the OS can't hold (Windows) can't exist either.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename
+                ) =>
+            {
                 out.push(w.to_string());
                 native = n.parent();
                 wire = path::parent(w);

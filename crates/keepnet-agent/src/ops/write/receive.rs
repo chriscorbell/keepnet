@@ -927,5 +927,5 @@ fn make_writable(root: &Path, work: &Work) {
 #[cfg(not(unix))]
 fn make_writable(_root: &Path, _work: &Work) {}
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

@@ -6,8 +6,12 @@ use super::super::guard::WriteGuard;
 use super::super::trash::TrashConfig;
 use super::super::upload::UploadLocks;
 use super::*;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 const STAGED: &str = ".keepnet-partial-00000000000000aa";
@@ -223,6 +227,8 @@ fn a_staged_item_under_a_read_only_path_waits_for_the_next_start() {
     assert_eq!(fs::read(a.a.join("doc.txt")).unwrap(), b"mine");
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[test]
 fn an_item_of_another_shape_than_journaled_is_still_given_back() {
     // The staged name is random, so whatever is there is the user's item,
@@ -275,6 +281,8 @@ fn an_entry_without_origin_or_destination_is_kept() {
     }
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[test]
 fn a_staged_link_is_given_back_as_a_link() {
     let a = area();
@@ -393,6 +401,8 @@ fn journal_lines_from_a_newer_agent_are_kept_and_never_acted_on() {
     assert!(text.lines().any(|l| l == future_op));
 }
 
+// Unix-only: needs POSIX calls.
+#[cfg(unix)]
 #[test]
 fn a_held_entry_survives_other_journal_traffic() {
     // Uploads and scratch copies come and go; compaction keeps the held entry.
@@ -416,6 +426,8 @@ fn a_held_entry_survives_other_journal_traffic() {
     assert_eq!(fs::read(a.a.join("doc.txt")).unwrap(), b"mine");
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[test]
 fn a_journal_that_cannot_be_written_refuses_to_hold_anything() {
     if unsafe { libc::geteuid() } == 0 {
@@ -506,6 +518,8 @@ fn a_held_line_after_a_torn_fragment_is_not_lost() {
     assert!(journal.contains(&first));
 }
 
+// Unix-only: needs POSIX calls.
+#[cfg(unix)]
 #[test]
 fn a_failed_write_does_not_glue_the_next_line_on() {
     let a = area();
@@ -540,6 +554,8 @@ fn a_failed_write_does_not_glue_the_next_line_on() {
     assert_eq!(counts.to_origin, 1);
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[test]
 fn a_refused_held_entry_leaves_nothing_in_memory() {
     if unsafe { libc::geteuid() } == 0 {

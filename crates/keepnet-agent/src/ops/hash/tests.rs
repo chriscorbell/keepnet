@@ -6,19 +6,24 @@ use super::*;
 use crate::config::{AgentConfig, IndexConfig};
 use crate::endpoint::HubEndpoints;
 use crate::index::Indexer;
+use crate::ops::write::WriteCtx;
 use crate::ops::write::fsutil::set_mtime;
-use crate::ops::write::{WriteCtx, handle as write_handle};
+#[cfg(unix)]
+use crate::ops::write::handle as write_handle;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxPath, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post};
+#[cfg(unix)]
 use keepnet_proto::agent::write::{WriteRequest, WriteResponse};
 use keepnet_proto::agent::{AgentMessage, ResponseFrame, ResponseResult};
+#[cfg(unix)]
 use keepnet_proto::api::ConflictMode;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::atomic::AtomicUsize;
 use tokio_tungstenite::tungstenite::Message;
@@ -148,6 +153,7 @@ impl Hub {
             .insert(id.into(), Arc::new(f));
     }
 
+    #[cfg(unix)]
     fn body(&self, id: &str) -> Option<Vec<u8>> {
         self.state.bodies.lock().unwrap().get(id).cloned()
     }
@@ -317,6 +323,8 @@ fn baseline(p: &Path) -> FileBaseline {
 
 // --- File -------------------------------------------------------------------
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_file_hashes_whole_or_by_prefix() {
     let rig = rig().await;
@@ -470,6 +478,8 @@ async fn a_long_hash_reports_progress_and_aborting_it_stops_the_work() {
 
 // --- Read -------------------------------------------------------------------
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_hashed_read_posts_the_rest_and_digests_the_whole_file() {
     let rig = rig().await;
@@ -548,6 +558,8 @@ async fn nothing_is_posted_when_there_is_nothing_left_to_send() {
     assert_eq!(rig.hub.posts(), 0);
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_read_refuses_links_folders_and_offsets_past_the_end() {
     let rig = rig().await;
@@ -649,6 +661,7 @@ async fn a_hub_that_no_longer_wants_the_bytes_cancels_the_read() {
 
 // --- Tree -------------------------------------------------------------------
 
+#[cfg(unix)]
 fn walk(root: &Path) -> Result<Vec<TreeEntry>, ErrorBody> {
     let mut all = Vec::new();
     let completed = walk_tree(&wire(root), &mut |chunk| {
@@ -660,10 +673,13 @@ fn walk(root: &Path) -> Result<Vec<TreeEntry>, ErrorBody> {
     Ok(all)
 }
 
+#[cfg(unix)]
 fn summary(entries: &[TreeEntry]) -> Vec<(String, EntryKind)> {
     entries.iter().map(|e| (e.rel.clone(), e.kind)).collect()
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[test]
 fn a_tree_walk_is_pre_order_and_never_follows_links() {
     let dir = tempfile::tempdir().unwrap();
@@ -742,6 +758,8 @@ fn a_tree_walk_is_pre_order_and_never_follows_links() {
     assert!(by("a/one.txt").mtime_ms.is_some());
 }
 
+// Unix-only: needs symlinks, a privilege on Windows.
+#[cfg(unix)]
 #[test]
 fn walking_a_file_or_a_link_reports_just_that() {
     let dir = tempfile::tempdir().unwrap();
@@ -771,6 +789,8 @@ fn walking_a_file_or_a_link_reports_just_that() {
     );
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[test]
 fn a_folder_that_cant_be_listed_is_reported_with_its_error() {
     // Root ignores permission bits.
@@ -912,6 +932,7 @@ async fn a_silent_walk_sends_keepalive_frames() {
 
 // --- A copy, end to end -----------------------------------------------------
 
+#[cfg(unix)]
 async fn write_call(rig: &Rig, req: WriteRequest) -> Result<WriteResponse, ErrorBody> {
     let (out, mut rx) = mpsc::channel(256);
     write_handle(&rig.ctx, &out, 6, req).await;
@@ -927,6 +948,8 @@ async fn write_call(rig: &Rig, req: WriteRequest) -> Result<WriteResponse, Error
     }
 }
 
+// Unix-only: needs Unix permission modes.
+#[cfg(unix)]
 #[tokio::test]
 async fn both_sides_agree_on_the_digest_across_a_resume() {
     let rig = rig().await;

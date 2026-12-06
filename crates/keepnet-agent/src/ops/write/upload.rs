@@ -92,7 +92,7 @@ impl UploadLocks {
     }
 
     /// How many uploads have a lock entry (tests).
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.map
             .lock()
@@ -817,5 +817,5 @@ fn edit_target(guard: &super::guard::WriteGuard, shown: &Checked) -> Result<Chec
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod tests;

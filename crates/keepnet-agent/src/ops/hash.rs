@@ -722,5 +722,5 @@ fn join_rel(parent: &str, name: &str) -> String {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

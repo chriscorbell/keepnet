@@ -191,7 +191,7 @@ impl Receipts {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

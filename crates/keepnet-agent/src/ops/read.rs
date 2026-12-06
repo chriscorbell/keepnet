@@ -135,7 +135,7 @@ pub async fn upload(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

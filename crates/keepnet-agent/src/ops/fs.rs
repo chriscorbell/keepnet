@@ -284,9 +284,10 @@ fn list_blocking(target: &Target, tx: &mpsc::Sender<Result<Vec<FileEntry>, Error
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     async fn list_all(wire: &str) -> Result<Vec<Vec<FileEntry>>, ErrorBody> {
@@ -316,6 +317,8 @@ mod tests {
         assert_eq!(names, [".keepnet-trash2", "a.txt"]);
     }
 
+    // Unix-only: needs symlinks, a privilege on Windows.
+    #[cfg(unix)]
     #[tokio::test]
     async fn lists_files_dirs_links_and_hidden() {
         let dir = tempfile::tempdir().unwrap();
@@ -392,6 +395,8 @@ mod tests {
         assert_eq!(chunks.len(), 1);
     }
 
+    // Unix-only: needs Unix-only APIs.
+    #[cfg(unix)]
     #[test]
     fn vanished_entries_are_skipped_and_failed_ones_flagged() {
         let p = Path::new("/x/gone");
@@ -418,6 +423,8 @@ mod tests {
         assert!(io_err.unreadable);
     }
 
+    // Unix-only: needs Unix-only APIs.
+    #[cfg(unix)]
     #[tokio::test]
     async fn skips_non_utf8_names() {
         use std::os::unix::ffi::OsStrExt;
@@ -452,6 +459,8 @@ mod tests {
         assert_eq!(e.code, ErrorCode::InvalidRequest);
     }
 
+    // Unix-only: needs Unix permission modes.
+    #[cfg(unix)]
     #[tokio::test]
     async fn stat_follows_links_and_reports_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -477,8 +486,11 @@ mod tests {
         assert_eq!((r.name.as_str(), r.path.as_str()), ("", "/"));
     }
 
+    // Unix-only: needs Unix permission modes.
+    #[cfg(unix)]
     #[tokio::test]
     async fn permission_denied_is_reported() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let locked = dir.path().join("locked");
