@@ -125,7 +125,7 @@ async fn summary_for(state: &Shared, id: &str) -> ApiResult<NodeSummary> {
         })
         .await?
         .ok_or_else(|| ApiErr::new(ErrorCode::NodeNotFound, "no such node"))?;
-    Ok(row.summary(state.agents.is_online(&id), now_ms()))
+    Ok(crate::http::nodes::live_summary(state, &row, now_ms()))
 }
 
 async fn rename_node(

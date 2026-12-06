@@ -21,7 +21,7 @@ pub struct Config {
     pub ui_dir: Option<PathBuf>,
     /// Preview cache size limit.
     pub preview_cache_mb: u64,
-    /// Days to keep trashed items (unused until trash exists).
+    /// Days to keep trashed items; older ones are purged hourly (0 keeps them).
     pub trash_days: u32,
     /// Enables `/api/v1/dev/*`.
     pub dev_mode: bool,

@@ -40,15 +40,29 @@ pub fn normalize_query_path(raw: Option<&str>) -> ApiResult<String> {
     path::normalize(raw.unwrap_or("/")).map_err(|e| ApiErr::invalid(e.to_string()))
 }
 
+/// The node's summary with what only the live connection knows: whether
+/// its agent supports file changes and which paths it keeps read-only.
+pub fn live_summary(state: &Shared, row: &NodeRow, now: i64) -> keepnet_proto::api::NodeSummary {
+    let agent = state.agents.get(&row.id);
+    let mut summary = row.summary(agent.is_some(), now);
+    if let Some(agent) = agent {
+        summary.writable = agent
+            .hello
+            .capabilities
+            .iter()
+            .any(|c| c == keepnet_proto::agent::CAP_FS_WRITE);
+        if summary.writable {
+            summary.read_only_paths = agent.hello.read_only_paths.clone();
+        }
+    }
+    summary
+}
+
 async fn list_nodes(State(state): State<Shared>) -> ApiResult<Json<NodeList>> {
     let rows = state.db.call(|c| nodes::all(c)).await?;
-    let online = state.agents.online_ids();
     let now = now_ms();
     Ok(Json(NodeList {
-        nodes: rows
-            .iter()
-            .map(|r| r.summary(online.contains(&r.id), now))
-            .collect(),
+        nodes: rows.iter().map(|r| live_summary(&state, r, now)).collect(),
     }))
 }
 
