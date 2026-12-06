@@ -37,9 +37,15 @@ export default function SearchPalette({ onClose }: { onClose: () => void }) {
   const results = useSearchResults(text, filters)
   const { response } = results
   const hits = response?.hits ?? []
+  const showError = results.error !== null
+  // While a newer search runs (or after it failed) the old rows may stay on screen, dimmed, but the
+  // keyboard never acts on them: an Enter pressed meanwhile waits for the new answer.
+  const settled = !results.loading && !showError
+  const actionable = settled ? hits : []
 
   const [cursor, setCursor] = useState<Cursor>({ of: null, index: 0 })
-  const active = hits.length === 0 ? -1 : cursor.of === response ? Math.min(cursor.index, hits.length - 1) : 0
+  const active =
+    actionable.length === 0 ? -1 : cursor.of === response ? Math.min(cursor.index, actionable.length - 1) : 0
   const moveTo = (index: number) => setCursor({ of: response, index })
 
   const uid = useId()
@@ -48,6 +54,7 @@ export default function SearchPalette({ onClose }: { onClose: () => void }) {
   const root = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLInputElement>(null)
   const restoreFocus = useRef(true)
+  const pendingEnter = useRef<{ download: boolean } | null>(null)
 
   // Focus the box on open and give focus back when the palette closes (unless a result moved the user).
   useEffect(() => {
@@ -87,18 +94,37 @@ export default function SearchPalette({ onClose }: { onClose: () => void }) {
     onClose()
   }
 
+  // An Enter pressed while a search was running applies to the top result of its answer.
+  useEffect(() => {
+    const pending = pendingEnter.current
+    if (!pending || results.loading) return
+    pendingEnter.current = null
+    const hit = showError ? undefined : response?.hits[0]
+    if (!hit) return
+    if (pending.download) download(hit)
+    else open(hit)
+    // open/download are recreated each render; only a settled answer should trigger this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [results.loading, response, showError])
+
   const onInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing) return
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      if (hits.length === 0) return
+      if (actionable.length === 0) return
       e.preventDefault()
       const step = e.key === 'ArrowDown' ? 1 : -1
-      moveTo((active + step + hits.length) % hits.length)
+      moveTo((active + step + actionable.length) % actionable.length)
     } else if (e.key === 'Enter') {
-      const hit = hits[active]
+      const withModifier = e.metaKey || e.ctrlKey || e.shiftKey
+      if (results.loading && !showError) {
+        e.preventDefault()
+        pendingEnter.current = { download: withModifier }
+        return
+      }
+      const hit = actionable[active]
       if (!hit) return
       e.preventDefault()
-      if (e.metaKey || e.ctrlKey || e.shiftKey) download(hit)
+      if (withModifier) download(hit)
       else open(hit)
     }
   }
@@ -124,14 +150,13 @@ export default function SearchPalette({ onClose }: { onClose: () => void }) {
   }
 
   const terms = queryTerms(response?.q ?? '')
-  const showError = results.error !== null
   const noResults = !showError && !results.idle && !results.loading && response !== null && hits.length === 0
   const firstLoad = !results.idle && response === null && !showError
-  const activeHit = hits[active]
+  const activeHit = actionable[active]
 
   return createPortal(
     <div className="search-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={root} className="search-dialog" role="dialog" aria-modal="true" aria-label="Search" onKeyDown={onKeyDown} data-testid="search-dialog">
+      <div ref={root} className="search-dialog" role="dialog" aria-modal="true" aria-label="Search" tabIndex={-1} onKeyDown={onKeyDown} data-testid="search-dialog">
         <div className="search-box">
           <Search size={18} aria-hidden="true" className="search-box-icon" />
           <input
@@ -139,7 +164,7 @@ export default function SearchPalette({ onClose }: { onClose: () => void }) {
             type="text"
             role="combobox"
             aria-label="Search files and folders"
-            aria-expanded={hits.length > 0}
+            aria-expanded={hits.length > 0 && !showError}
             aria-controls={listId}
             aria-autocomplete="list"
             aria-activedescendant={active >= 0 ? optionId(active) : undefined}
@@ -151,7 +176,10 @@ export default function SearchPalette({ onClose }: { onClose: () => void }) {
             placeholder="Search every node…"
             value={text}
             maxLength={256}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              pendingEnter.current = null
+              setText(e.target.value)
+            }}
             onKeyDown={onInputKeyDown}
             data-testid="search-input"
           />

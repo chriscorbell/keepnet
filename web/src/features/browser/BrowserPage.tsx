@@ -46,7 +46,7 @@ function FolderContents({ node, path, summary }: { node: string; path: string; s
   }
   if (listing.status === 'error') {
     const { error } = listing
-    if (error.code === 'node_offline') {
+    if (error.code === 'node_offline' && !summary.online) {
       return <NotInIndex node={node} path={path} lastSeen={lastSeen} revoked={summary.revoked} onRetry={listing.reload} />
     }
     if (error.code === 'not_a_directory') {

@@ -56,7 +56,8 @@ export function ResultRow({ id, hit, terms, active, now, onOpen, onDownload, onH
       data-path={entry.path}
       data-online={online ? 'true' : 'false'}
       onClick={onOpen}
-      onMouseMove={onHover}
+      // Scrolling under a still pointer fires mousemove with no movement; only a real move selects.
+      onMouseMove={(e) => (e.movementX !== 0 || e.movementY !== 0) && onHover()}
     >
       <CategoryIcon category={entry.category} size={18} />
       <div className="search-main">

@@ -130,8 +130,8 @@ export function NodeIndexCard({ status: n, settings, now, onSettings, onRefresh 
         <div className="index-errors" role="alert" data-testid="index-errors">
           <TriangleAlert size={16} aria-hidden="true" />
           <ul>
-            {agent.errors.map((e) => (
-              <li key={e}>{e}</li>
+            {agent.errors.map((e, i) => (
+              <li key={`${i}:${e}`}>{e}</li>
             ))}
           </ul>
         </div>

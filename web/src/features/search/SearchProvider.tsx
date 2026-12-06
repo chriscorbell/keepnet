@@ -1,4 +1,5 @@
 import { Search } from 'lucide-react'
+import { useLocationKey } from '../../app/location'
 import { createContext, lazy, Suspense, use, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 
 // The palette (and its CSS) loads on first use, so it stays out of the first-load bundle.
@@ -33,9 +34,12 @@ const isShortcut = (e: KeyboardEvent) =>
 
 /** Owns the Cmd/Ctrl+K shortcut and whether the palette is open. */
 export function SearchProvider({ children }: { children: ReactNode }) {
-  const [isOpen, setIsOpen] = useState(false)
-  const open = useCallback(() => setIsOpen(true), [])
-  const close = useCallback(() => setIsOpen(false), [])
+  // Open "at" a location: Back/Forward (or any navigation) closes the palette by itself.
+  const locationKey = useLocationKey()
+  const [openAt, setOpenAt] = useState<string | null>(null)
+  const isOpen = openAt === locationKey
+  const open = useCallback(() => setOpenAt(locationKey), [locationKey])
+  const close = useCallback(() => setOpenAt(null), [])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -43,11 +47,11 @@ export function SearchProvider({ children }: { children: ReactNode }) {
       // Capture phase and preventDefault: it works from inside text fields too, and the
       // browser's own Ctrl+K (focus the address bar's search) doesn't fire.
       e.preventDefault()
-      setIsOpen(true)
+      open()
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [])
+  }, [open])
 
   const value = useMemo(() => ({ open }), [open])
   return (
