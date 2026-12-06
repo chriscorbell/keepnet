@@ -38,7 +38,7 @@ same machine only.
 | `scripts/bench-web.sh` | cold load, first rows of big folders, JS on the wire (Playwright) | a minute |
 | `scripts/bench-search.sh 5000000` | search over a synthetic 5M-entry index | 3-4 minutes, 2.2 GB in `target/bench/` |
 | `scripts/bench-agent.sh` | agent idle memory and CPU, walk throughput, indexing throttle | 3 minutes |
-| `scripts/check-previews.sh -- --release --test perf_thumbs -- --nocapture` | thumbnail latency, in the tool container | 5 minutes the first time |
+| `scripts/check-previews.sh -- --release --test perf_thumbs -- --ignored --nocapture` | thumbnail latency, in the tool container | 5 minutes the first time |
 
 `scripts/check.sh` runs only cheap guards with generous bounds (a failure there means a
 regression of an order of magnitude, never machine noise):
@@ -97,7 +97,7 @@ signed in, with the HTTP cache disabled (`Network.setCacheDisabled`) and a LAN-l
 (`Network.emulateNetworkConditions`: 2 ms latency, 100 Mbit/s each way). "Ready" is the moment
 the first file rows are in the DOM, recorded in the page with a `MutationObserver` that starts
 before any page script runs, so it is measured in the page's own clock from navigation start.
-20 runs each.
+20 runs each (`KEEPNET_PERF_RUNS=20 scripts/bench-web.sh`; the default is 10).
 
 | | small folder | 10,000-entry folder |
 | --- | --- | --- |

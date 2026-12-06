@@ -11,7 +11,7 @@
 //! script, which has them all:
 //!
 //! ```text
-//! scripts/check-previews.sh -- --release --test perf_thumbs -- --nocapture
+//! scripts/check-previews.sh -- --release --test perf_thumbs -- --ignored --nocapture
 //! ```
 //!
 //! Method: for each kind there are `SAMPLES` different files (copies under
@@ -198,6 +198,7 @@ fn summary(mut v: Vec<f64>) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "benchmark: scripts/check-previews.sh -- --release --test perf_thumbs -- --ignored --nocapture"]
 async fn thumbnail_latency_uncached_and_cached() {
     let hub = Hub::start_with(|c| {
         c.previews.worker_exe = Some(env!("CARGO_BIN_EXE_keepnet-hub").into());

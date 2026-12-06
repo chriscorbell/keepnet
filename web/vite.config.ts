@@ -1,7 +1,7 @@
 import react from '@vitejs/plugin-react'
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import type { Plugin } from 'vite'
 import { defineConfig } from 'vitest/config'
@@ -54,9 +54,11 @@ function precompress(): Plugin {
     name: 'keepnet-precompress',
     apply: 'build',
     configResolved(config) {
-      outDir = join(config.root, config.build.outDir)
+      outDir = resolve(config.root, config.build.outDir)
     },
-    closeBundle() {
+    closeBundle(error) {
+      // A failed build has its own error to report (and may have written nothing).
+      if (error || !existsSync(outDir)) return
       for (const file of walk(outDir)) {
         if (!/\.(js|mjs|css|html|svg|json|txt|webmanifest)$/.test(file)) continue
         const data = readFileSync(file)

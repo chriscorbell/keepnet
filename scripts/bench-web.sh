@@ -42,6 +42,9 @@ cleanup() {
   trap - EXIT INT TERM
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
+  # The 10,000-entry folder the specs make in node-a's fixtures; the e2e suite
+  # shares those fixtures and doesn't expect it.
+  rm -rf "$files/node-a/perf-10k"
 }
 trap cleanup EXIT
 trap 'exit 130' INT

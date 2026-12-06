@@ -644,7 +644,7 @@ impl Run {
                     i.existing = Some(existing);
                     i.stage_open = false;
                 });
-                self.end_item(idx).await;
+                self.end_item().await;
                 return Ok(false);
             }
             Err(e) => {
@@ -901,7 +901,7 @@ impl Run {
                     i.stage_open = false;
                     i.finishing = false;
                 });
-                self.end_item(idx).await;
+                self.end_item().await;
                 return Ok(());
             }
             Err(e) if e.code == ErrorCode::NotFound => {
@@ -949,7 +949,7 @@ impl Run {
             i.bytes_done = i.bytes_total;
             i.finishing = false;
         });
-        self.end_item(idx).await;
+        self.end_item().await;
         Ok(())
     }
 
@@ -1077,15 +1077,15 @@ impl Run {
             i.partial = 0;
         });
         self.rt.live.store(0, Ordering::Relaxed);
-        self.end_item(idx).await;
+        self.end_item().await;
         Ok(())
     }
 
     /// Saves an item that reached its end. Its audit row is written by the
     /// same database transaction (see `store::save`), so a crash can't leave
     /// the item ended without the row, nor make a replay write it twice.
-    async fn end_item(&self, idx: usize) {
-        self.rt.edit_item(idx, |i| i.audit_due = true);
+    /// (`edit_item` marks the row as owed in the edit that ends the item.)
+    async fn end_item(&self) {
         self.persist().await;
     }
 
