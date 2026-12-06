@@ -295,6 +295,17 @@ longer remembers (it answers `not_found`, for instance after an agent restart): 
 hub never assumes a copy it cannot confirm, and the item fails with a retry hint
 rather than trashing a move's source.
 
+An item's audit row is written in the same database write that saves the item as
+ended, so a finish replayed after a crash never logs it twice. If the hub went
+down while a move was trashing its source and finds the source gone when it comes
+back, it looks in the source node's trash (`trash_list`) for an entry from that path
+deleted since the job began: found, the move counts as done ("source moved to the
+trash"); not found, the source is reported as kept with `not_found` ("no longer on
+node-a, nothing to move to the trash"), never as changed. When the hub shuts down it
+starts no new item or file, lets an item that is finishing (the destination's
+finish, trashing the source, the audit row) complete within `shutdown_grace_secs`,
+and resumes the rest when it starts again.
+
 ## Compatibility
 
 - New fields are optional, and unknown fields are ignored.

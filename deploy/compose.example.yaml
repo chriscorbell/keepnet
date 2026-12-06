@@ -31,6 +31,9 @@ services:
       target: standard
     image: keepnet-hub:latest
     restart: unless-stopped
+    # The hub waits up to 30 s (shutdown_grace_secs) for running file changes
+    # when it stops; Docker's default of 10 s would cut that short.
+    stop_grace_period: 40s
 
     environment:
       # The URL your browser and your agents use to reach the hub. Agents get it

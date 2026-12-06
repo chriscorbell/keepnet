@@ -97,6 +97,7 @@ services:
   keepnet-hub:
     image: ghcr.io/<owner>/<repo>/hub:<version>   # or an image you built; see deploy/README.md
     restart: unless-stopped
+    stop_grace_period: 40s   # see Stopping the hub
     environment:
       KEEPNET_PUBLIC_URL: https://hub.example.lan
       # KEEPNET_TRUST_FORWARDED_FOR: "true"   # only behind a reverse proxy (see HTTPS)
@@ -894,6 +895,19 @@ while the hub runs.)
 Each agent's config file (`agent.toml`) holds its credential. You don't need to
 back it up (an agent that lost its config enrolls again from a new join command),
 but if you copy configs around, keep them private.
+
+### Stopping the hub
+
+On `SIGTERM` or Ctrl+C the hub stops taking requests, lets the file changes that are
+already running finish (trash, restore, delete forever, uploads, and the last steps
+of a copy or move between nodes), then closes the node connections. It waits at most
+`shutdown_grace_secs` (30 s by default) for that, so a stop can take about 35 s.
+Copies and moves between nodes that are only part way through stop at a file
+boundary and resume when the hub is back.
+
+systemd waits 90 s by default, which is enough. Docker waits only 10 s before it
+kills the container, so set `stop_grace_period: 40s` in Compose (as in the example
+above) or `docker stop --time 40`.
 
 ### Upgrading
 

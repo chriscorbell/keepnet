@@ -86,7 +86,10 @@ up). `docker ps` shows `(healthy)`.
 render node. See [docs/previews.md](../docs/previews.md#hardware-video).
 
 **Stopping.** The hub shuts down gracefully on `SIGTERM` (what `docker stop` sends);
-`tini` passes it on.
+`tini` passes it on. It stops taking requests, then waits up to `shutdown_grace_secs`
+(30 s by default) for file changes already running, so a stop can take about 35 s.
+Docker's default stop timeout is 10 s: use `--stop-timeout 40` (Compose:
+`stop_grace_period: 40s`, as in `compose.example.yaml`).
 
 Build arguments: `ALPINE_VERSION`, `HW_PACKAGES` (VAAPI drivers; set it to an empty
 string for none, or to the Intel drivers alone to save about 200 MB), `VERSION`
