@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod fake_agent;
+pub mod transfers;
 
 use keepnet_hub::{Config, RunningHub, start};
 use keepnet_proto::api::{CreateJoinTokenRequest, JoinRequest, JoinResponse, JoinTokenResponse};
