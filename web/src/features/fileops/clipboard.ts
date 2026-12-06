@@ -111,7 +111,9 @@ export function releaseMove(held: ClipboardState): void {
   if (current === held) set(withoutMove(held))
 }
 
-function withoutMove({ moving: _moving, ...rest }: ClipboardState): ClipboardState {
+function withoutMove(clip: ClipboardState): ClipboardState {
+  const rest = { ...clip }
+  delete rest.moving
   return rest
 }
 
