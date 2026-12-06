@@ -158,6 +158,8 @@ test("a move with cut and paste can be undone too", async ({ page }) => {
   // Open the folder (the clipboard lives in this page, so go in through the UI) and paste there.
   await rowFor(page, dest).locator(".cell-size").dblclick();
   await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("Target");
+  // The folder view takes the shortcut once its listing is on screen.
+  await expect(page.getByRole("heading", { name: "This folder is empty" })).toBeVisible();
   await page.keyboard.press("Control+v");
   await expect.poll(() => existsSync(path.join(dest, name))).toBe(true);
 
