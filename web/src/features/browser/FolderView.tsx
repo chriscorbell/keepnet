@@ -373,7 +373,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       if (!inScope) return
       e.preventDefault()
       dispatch({ type: 'selectAll' })
-    } else if (e.key === 'Backspace' && plain) {
+    } else if (e.key === 'Backspace' && plain && !e.repeat) {
       if (path === '/' || (target && target !== document.body && !inScope)) return
       e.preventDefault()
       navigate(browseHref(node, parentPath(path)))

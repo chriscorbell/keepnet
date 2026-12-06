@@ -155,13 +155,17 @@ export function startUpload(opts: StartUploadOptions): UploadHandle {
         // A run that was cancelled may still be winding down: its late `finish('cancelled')` must not
         // land on the job after this retry set it running, so the new run gets a new generation.
         const mine = ++generation
-        idle = idle.then(() => run(mine))
+        idle = idle.then(() => guardedRun(mine))
       },
     },
   )
 
+  // The newest run a cancel applies to: a retry queued behind a winding-down run, then cancelled
+  // again before it started, must not start at all.
+  let cancelledGeneration = -1
   const requestCancel = () => {
     cancelled = true
+    cancelledGeneration = generation
     controller.abort()
   }
 
@@ -209,8 +213,12 @@ export function startUpload(opts: StartUploadOptions): UploadHandle {
   }
 
   // Remembers an "apply to all" answer, so later files skip the extra round trip and the dialog.
+  // The run's signal goes along, so cancelling the job withdraws its dialog; an answer that arrives
+  // after that is ignored (and never remembered for a later retry).
   const spy: ConflictResolver = async (info) => {
-    const choice = await resolveConflict(info)
+    const signal = controller.signal
+    const choice = await resolveConflict(info, signal)
+    if (signal.aborted) return { mode: 'cancel' }
     if (choice.mode !== 'cancel' && choice.applyToAll) remembered = choice.mode
     return choice
   }
@@ -426,6 +434,7 @@ export function startUpload(opts: StartUploadOptions): UploadHandle {
   }
 
   async function run(token: number) {
+    if (token <= cancelledGeneration) return
     controller = new AbortController()
     cancelled = false
     remembered = null
@@ -483,6 +492,12 @@ export function startUpload(opts: StartUploadOptions): UploadHandle {
     }
   }
 
-  let idle: Promise<void> = run(0)
+  // A run that throws (a bug, not an upload error) must still end the job, or it would stay
+  // "running" forever and keep the leave-page warning on.
+  const guardedRun = (token: number) =>
+    run(token).catch((e: unknown) => {
+      if (token === generation) store.finish(jobId, 'failed', describeError(e))
+    })
+  let idle: Promise<void> = guardedRun(0)
   return { jobId, whenIdle: () => idle }
 }

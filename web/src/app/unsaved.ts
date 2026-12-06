@@ -47,11 +47,19 @@ export function setDiscardAsker(fn: (edit: UnsavedEdit) => Promise<boolean>): ()
   }
 }
 
-/** Resolves true when nothing is unsaved or the user agreed to throw it away. */
+let asking: Promise<boolean> | null = null
+
+/**
+ * Resolves true when nothing is unsaved or the user agreed to throw it away. Callers that ask
+ * while the question is already open share that one dialog.
+ */
 export async function confirmDiscardEdits(): Promise<boolean> {
   const edit = currentUnsavedEdit()
   if (!edit || !asker) return true
-  return asker(edit)
+  asking ??= asker(edit).finally(() => {
+    asking = null
+  })
+  return asking
 }
 
 const blockers = new Set<() => boolean>()

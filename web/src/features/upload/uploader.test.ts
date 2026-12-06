@@ -483,4 +483,46 @@ describe('startUpload', () => {
     await h.whenIdle()
     expect(job()).toMatchObject({ status: 'done', itemsDone: 1, bytesDone: 8 })
   })
+
+  it('withdraws its conflict dialog when the job is cancelled, and ignores a late answer', async () => {
+    const hub = new FakeHub()
+    hub.taken.add(`${DIR}/a.txt`)
+    hub.taken.add(`${DIR}/b.txt`)
+    const { store, run, job } = setup(hub)
+    const signals: (AbortSignal | undefined)[] = []
+    const answers: ((c: ConflictChoice) => void)[] = []
+    const h = run([item('a.txt', 3)], {
+      resolveConflict: (_info, signal) => {
+        signals.push(signal)
+        return new Promise((resolve) => answers.push(resolve))
+      },
+    })
+    await vi.waitFor(() => expect(store.getSnapshot()[0]?.status).toBe('waiting'))
+    store.cancel(job().id)
+    expect(signals[0]?.aborted).toBe(true)
+    // The stale dialog answered "replace for all" after the cancel: the retry must still ask.
+    answers[0]!({ mode: 'replace', applyToAll: true })
+    await h.whenIdle()
+    store.retry(job().id)
+    await vi.waitFor(() => expect(signals).toHaveLength(2))
+    expect(signals[1]?.aborted).toBe(false)
+    answers[1]!({ mode: 'skip', applyToAll: false })
+    await h.whenIdle()
+    expect(job()).toMatchObject({ status: 'done', itemsSkipped: 1 })
+  })
+
+  it('a cancel during the wind-down cancels the retry queued behind it', async () => {
+    const hub = new FakeHub()
+    hub.hold = () => undefined
+    const { run, store, job } = setup(hub)
+    const h = run([item('a.bin', 8)])
+    await vi.waitFor(() => expect(hub.puts).toHaveLength(1))
+    store.cancel(job().id)
+    store.retry(job().id)
+    store.cancel(job().id) // Before the queued retry started.
+    hub.hold = null
+    await h.whenIdle()
+    expect(job().status).toBe('cancelled')
+    expect(hub.puts).toHaveLength(1)
+  })
 })
