@@ -157,16 +157,20 @@ mod tests {
         assert!(!root.join("a").exists());
     }
 
-    // Unix-only: needs symlinks, a privilege on Windows.
-    #[cfg(unix)]
     #[test]
     fn mkdir_refuses_read_only_and_reserved_places() {
         let (_d, root) = base();
         let ro = root.join("ro");
         std::fs::create_dir(&ro).unwrap();
+        // Symlinks need a privilege on Windows.
+        #[cfg(unix)]
         symlink(&ro, root.join("link")).unwrap();
         let c = ctx(&[&ro]);
-        for p in ["ro/new", "link/new"] {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut places = vec!["ro/new"];
+        #[cfg(unix)]
+        places.push("link/new");
+        for p in places {
             let e = mkdir(&c, &w(&root.join(p)), &Work::new()).unwrap_err();
             assert_eq!(e.code, ErrorCode::ReadOnlyPath, "{p}");
         }
@@ -315,17 +319,24 @@ mod tests {
         assert_eq!(e.code, ErrorCode::NotFound);
     }
 
-    // Unix-only: needs symlinks, a privilege on Windows.
-    #[cfg(unix)]
     #[test]
     fn delete_respects_read_only_paths_and_the_root() {
         let (_d, root) = base();
         let ro = root.join("data/ro");
         std::fs::create_dir_all(&ro).unwrap();
         std::fs::write(ro.join("f"), b"x").unwrap();
+        // Symlinks need a privilege on Windows.
+        #[cfg(unix)]
         symlink(&ro, root.join("link")).unwrap();
         let c = ctx(&[&ro]);
-        for p in ["data/ro", "data/ro/f", "link/f", "data", ""] {
+        for p in [
+            "data/ro",
+            "data/ro/f",
+            #[cfg(unix)]
+            "link/f",
+            "data",
+            "",
+        ] {
             let target = if p.is_empty() {
                 "/".to_string()
             } else {
@@ -335,8 +346,11 @@ mod tests {
         }
         assert!(ro.join("f").exists());
         // Deleting the link itself leaves the folder alone.
-        delete(&c, &w(&root.join("link")), &Work::new()).unwrap();
-        assert!(ro.join("f").exists());
+        #[cfg(unix)]
+        {
+            delete(&c, &w(&root.join("link")), &Work::new()).unwrap();
+            assert!(ro.join("f").exists());
+        }
     }
 
     #[test]

@@ -53,7 +53,7 @@ fn a_last_line_torn_inside_a_character_keeps_the_earlier_entries() {
     }
 }
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: needs a file made unreadable with Unix permission modes.
 #[cfg(unix)]
 #[test]
 fn a_journal_that_cannot_be_read_is_never_rewritten() {
@@ -81,7 +81,7 @@ fn a_journal_that_cannot_be_read_is_never_rewritten() {
     assert!(PartialJournal::open(&file, GRACE).contains(&kept));
 }
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: needs a folder made unwritable with Unix permission modes.
 #[cfg(unix)]
 #[test]
 fn a_failed_rewrite_backs_off() {

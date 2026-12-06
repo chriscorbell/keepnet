@@ -798,7 +798,15 @@ fn has_other_links(meta: &std::fs::Metadata) -> bool {
 /// file is created; anything else that isn't a regular file is refused.
 fn edit_target(guard: &super::guard::WriteGuard, shown: &Checked) -> Result<Checked, ErrorBody> {
     match std::fs::symlink_metadata(&shown.native) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(shown.clone()),
+        // A name Windows can't hold doesn't exist; the name check refuses it.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename
+            ) =>
+        {
+            Ok(shown.clone())
+        }
         Err(e) => Err(io_error(&e, &shown.wire)),
         Ok(m) if m.file_type().is_symlink() => {
             let real = std::fs::canonicalize(&shown.native).map_err(|e| {

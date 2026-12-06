@@ -395,8 +395,6 @@ mod tests {
         assert_eq!(chunks.len(), 1);
     }
 
-    // Unix-only: needs Unix-only APIs.
-    #[cfg(unix)]
     #[test]
     fn vanished_entries_are_skipped_and_failed_ones_flagged() {
         let p = Path::new("/x/gone");
@@ -423,7 +421,7 @@ mod tests {
         assert!(io_err.unreadable);
     }
 
-    // Unix-only: needs Unix-only APIs.
+    // Unix-only: file names on Windows are never invalid UTF-8.
     #[cfg(unix)]
     #[tokio::test]
     async fn skips_non_utf8_names() {
@@ -459,13 +457,13 @@ mod tests {
         assert_eq!(e.code, ErrorCode::InvalidRequest);
     }
 
-    // Unix-only: needs Unix permission modes.
-    #[cfg(unix)]
     #[tokio::test]
     async fn stat_follows_links_and_reports_them() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("a.bin"), vec![0u8; 1234]).unwrap();
+        // Symlinks need a privilege on Windows.
+        #[cfg(unix)]
         symlink(root.join("a.bin"), root.join("l")).unwrap();
         let w = |n: &str| crate::paths::wire(&root.join(n));
 
@@ -474,11 +472,14 @@ mod tests {
             (e.name.as_str(), e.size, e.kind),
             ("a.bin", 1234, EntryKind::File)
         );
-        let l = stat(w("l")).await.unwrap();
-        assert_eq!(
-            (l.size, l.kind, l.is_symlink),
-            (1234, EntryKind::File, true)
-        );
+        #[cfg(unix)]
+        {
+            let l = stat(w("l")).await.unwrap();
+            assert_eq!(
+                (l.size, l.kind, l.is_symlink),
+                (1234, EntryKind::File, true)
+            );
+        }
         let d = stat(crate::paths::wire(root)).await.unwrap();
         assert_eq!(d.kind, EntryKind::Dir);
         assert_eq!(stat(w("nope")).await.unwrap_err().code, ErrorCode::NotFound);
@@ -486,7 +487,7 @@ mod tests {
         assert_eq!((r.name.as_str(), r.path.as_str()), ("", "/"));
     }
 
-    // Unix-only: needs Unix permission modes.
+    // Unix-only: needs a folder made unreadable with Unix permission modes.
     #[cfg(unix)]
     #[tokio::test]
     async fn permission_denied_is_reported() {

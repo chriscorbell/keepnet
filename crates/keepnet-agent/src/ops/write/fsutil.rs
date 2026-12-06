@@ -350,8 +350,6 @@ mod tests {
         assert_eq!(std::fs::read(y.join("f")).unwrap(), b"f");
     }
 
-    // Unix-only: needs symlinks, a privilege on Windows.
-    #[cfg(unix)]
     #[test]
     fn rename_noreplace_never_overwrites() {
         let d = tmp();
@@ -374,12 +372,16 @@ mod tests {
             rename_noreplace(&a, &dir).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        let link = d.path().join("link");
-        symlink(d.path().join("nowhere"), &link).unwrap();
-        assert_eq!(
-            rename_noreplace(&a, &link).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
+        // Symlinks need a privilege on Windows.
+        #[cfg(unix)]
+        {
+            let link = d.path().join("link");
+            symlink(d.path().join("nowhere"), &link).unwrap();
+            assert_eq!(
+                rename_noreplace(&a, &link).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        }
         assert!(std::fs::read(dir.join("keep")).is_ok());
         assert_eq!(std::fs::read(&a).unwrap(), b"new");
     }
@@ -406,7 +408,7 @@ mod tests {
         assert_eq!(std::fs::read(&c).unwrap(), b"new");
     }
 
-    // Unix-only: needs inodes.
+    // Unix-only: needs a second filesystem (device numbers).
     #[cfg(unix)]
     #[test]
     fn crossing_filesystems_has_its_own_error_kind() {
@@ -534,7 +536,7 @@ mod tests {
         assert_eq!(err.code, keepnet_proto::ErrorCode::NotFound);
     }
 
-    // Unix-only: needs inodes.
+    // Unix-only: needs inodes and symlinks.
     #[cfg(unix)]
     #[test]
     fn same_entry_compares_identity() {

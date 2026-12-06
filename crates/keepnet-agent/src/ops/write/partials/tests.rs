@@ -342,7 +342,7 @@ async fn a_read_only_path_keeps_its_partial() {
     assert!(env.ctx.partials.contains(&partial));
 }
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: needs a read-only folder made with Unix permission modes.
 #[cfg(unix)]
 #[tokio::test]
 async fn receive_stages_of_both_kinds_are_swept_unless_live() {
@@ -468,8 +468,6 @@ async fn local_partials_under_a_read_only_path_stay_journaled() {
     assert!(env.ctx.partials.contains(&partial));
 }
 
-// Unix-only: needs Unix permission modes.
-#[cfg(unix)]
 #[test]
 fn the_journal_survives_a_torn_line_and_stays_small() {
     let dir = tempfile::tempdir().unwrap();
@@ -501,7 +499,7 @@ fn the_journal_survives_a_torn_line_and_stays_small() {
     assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
 }
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: checks Unix permission modes (Windows uses an ACL, covered in private.rs).
 #[cfg(unix)]
 #[test]
 fn the_journal_is_owner_only() {
@@ -534,8 +532,6 @@ fn an_unwritable_journal_doesnt_stop_the_work() {
     assert!(journal.is_empty());
 }
 
-// Unix-only: needs Unix-only APIs.
-#[cfg(unix)]
 #[test]
 fn try_acquire_never_waits_and_cleans_up() {
     let locks = UploadLocks::default();

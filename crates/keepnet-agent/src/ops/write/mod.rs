@@ -614,23 +614,25 @@ mod tests {
         assert!(!rig.root.join("renamed").exists());
     }
 
-    // Unix-only: needs symlinks, a privilege on Windows.
-    #[cfg(unix)]
     #[tokio::test]
     async fn read_only_refusals_come_back_as_errors_and_change_nothing() {
         let rig = rig(|root| vec![root.join("ro")]).await;
         let ro = rig.root.join("ro");
         std::fs::create_dir(&ro).unwrap();
         std::fs::write(ro.join("f.txt"), b"x").unwrap();
+        // Symlinks need a privilege on Windows.
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&ro, rig.root.join("alias")).unwrap();
         for req in [
             WriteRequest::Mkdir {
                 path: wire(&ro.join("x")),
             },
+            #[cfg(unix)]
             WriteRequest::Mkdir {
                 path: wire(&rig.root.join("alias/x")),
             },
             WriteRequest::Delete { path: wire(&ro) },
+            #[cfg(unix)]
             WriteRequest::Delete {
                 path: wire(&rig.root.join("alias/f.txt")),
             },

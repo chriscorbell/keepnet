@@ -323,8 +323,6 @@ fn baseline(p: &Path) -> FileBaseline {
 
 // --- File -------------------------------------------------------------------
 
-// Unix-only: needs symlinks, a privilege on Windows.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_file_hashes_whole_or_by_prefix() {
     let rig = rig().await;
@@ -351,11 +349,15 @@ async fn a_file_hashes_whole_or_by_prefix() {
         final_hash(&frames).unwrap_err().code,
         ErrorCode::RangeNotSatisfiable
     );
-    // A final symlink is followed, like `stat`.
-    let link = rig.root.join("link.bin");
-    symlink(&p, &link).unwrap();
-    let frames = call(&rig, file_request(&link, None, None)).await;
-    assert_eq!(digest(final_hash(&frames)).0, digest_of(&data));
+    // A final symlink is followed, like `stat` (symlinks need a privilege on
+    // Windows).
+    #[cfg(unix)]
+    {
+        let link = rig.root.join("link.bin");
+        symlink(&p, &link).unwrap();
+        let frames = call(&rig, file_request(&link, None, None)).await;
+        assert_eq!(digest(final_hash(&frames)).0, digest_of(&data));
+    }
 }
 
 #[tokio::test]
@@ -482,7 +484,7 @@ async fn a_long_hash_reports_progress_and_aborting_it_stops_the_work() {
 
 // --- Read -------------------------------------------------------------------
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: checks Unix permission modes.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_hashed_read_posts_the_rest_and_digests_the_whole_file() {
@@ -682,7 +684,7 @@ fn summary(entries: &[TreeEntry]) -> Vec<(String, EntryKind)> {
     entries.iter().map(|e| (e.rel.clone(), e.kind)).collect()
 }
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: needs symlinks, a privilege on Windows.
 #[cfg(unix)]
 #[test]
 fn a_tree_walk_is_pre_order_and_never_follows_links() {
@@ -762,7 +764,7 @@ fn a_tree_walk_is_pre_order_and_never_follows_links() {
     assert!(by("a/one.txt").mtime_ms.is_some());
 }
 
-// Unix-only: needs symlinks, a privilege on Windows.
+// Unix-only: needs a symlink, a privilege on Windows.
 #[cfg(unix)]
 #[test]
 fn walking_a_file_or_a_link_reports_just_that() {
@@ -793,7 +795,7 @@ fn walking_a_file_or_a_link_reports_just_that() {
     );
 }
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: needs a folder made unreadable with Unix permission modes.
 #[cfg(unix)]
 #[test]
 fn a_folder_that_cant_be_listed_is_reported_with_its_error() {
@@ -952,7 +954,7 @@ async fn write_call(rig: &Rig, req: WriteRequest) -> Result<WriteResponse, Error
     }
 }
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: checks Unix permission modes.
 #[cfg(unix)]
 #[tokio::test]
 async fn both_sides_agree_on_the_digest_across_a_resume() {

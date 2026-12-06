@@ -773,18 +773,20 @@ async fn finish_without_a_trash_keeps_everything_when_replacing() {
     assert!(env.partial("a.txt").exists());
 }
 
-// Unix-only: needs symlinks, a privilege on Windows.
-#[cfg(unix)]
 #[tokio::test]
 async fn read_only_paths_are_enforced_for_every_upload_request() {
     let env = Env::with_read_only(|root| vec![root.join("ro")]).await;
     std::fs::create_dir(env.root.join("ro")).unwrap();
+    // Symlinks need a privilege on Windows.
+    #[cfg(unix)]
     symlink(env.root.join("ro"), env.root.join("alias")).unwrap();
     env.hub.offer("t", Offer::Bytes(vec![0; 3]));
     for target in [
         "ro/a.txt",
         "ro/new/dir/a.txt",
+        #[cfg(unix)]
         "alias/a.txt",
+        #[cfg(unix)]
         "alias/new/a.txt",
     ] {
         assert_eq!(
@@ -901,13 +903,13 @@ fn mtime_of(p: &Path) -> i64 {
     crate::ops::fs::mtime_ms(&std::fs::metadata(p).unwrap()).unwrap()
 }
 
-// Unix-only: needs Unix permission modes.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_quick_edit_replaces_the_file_atomically_and_keeps_its_permissions() {
     let env = Env::new().await;
     let f = env.root.join("notes.txt");
     std::fs::write(&f, b"first draft").unwrap();
+    // Permission modes exist on Unix only.
+    #[cfg(unix)]
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
     env.hub
         .offer("e", Offer::Bytes(b"second draft, longer".to_vec()));
@@ -928,6 +930,7 @@ async fn a_quick_edit_replaces_the_file_atomically_and_keeps_its_permissions() {
     let entry = done(r);
     assert_eq!((entry.name.as_str(), entry.size), ("notes.txt", 20));
     assert_eq!(std::fs::read(&f).unwrap(), b"second draft, longer");
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
         0o640

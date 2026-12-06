@@ -401,8 +401,6 @@ fn journal_lines_from_a_newer_agent_are_kept_and_never_acted_on() {
     assert!(text.lines().any(|l| l == future_op));
 }
 
-// Unix-only: needs POSIX calls.
-#[cfg(unix)]
 #[test]
 fn a_held_entry_survives_other_journal_traffic() {
     // Uploads and scratch copies come and go; compaction keeps the held entry.
@@ -426,7 +424,7 @@ fn a_held_entry_survives_other_journal_traffic() {
     assert_eq!(fs::read(a.a.join("doc.txt")).unwrap(), b"mine");
 }
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: needs a file made unwritable with Unix permission modes.
 #[cfg(unix)]
 #[test]
 fn a_journal_that_cannot_be_written_refuses_to_hold_anything() {
@@ -518,8 +516,6 @@ fn a_held_line_after_a_torn_fragment_is_not_lost() {
     assert!(journal.contains(&first));
 }
 
-// Unix-only: needs POSIX calls.
-#[cfg(unix)]
 #[test]
 fn a_failed_write_does_not_glue_the_next_line_on() {
     let a = area();
@@ -554,7 +550,7 @@ fn a_failed_write_does_not_glue_the_next_line_on() {
     assert_eq!(counts.to_origin, 1);
 }
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: needs a file made unwritable with Unix permission modes.
 #[cfg(unix)]
 #[test]
 fn a_refused_held_entry_leaves_nothing_in_memory() {

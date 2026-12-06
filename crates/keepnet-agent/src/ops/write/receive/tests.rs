@@ -276,8 +276,6 @@ fn ack(r: Result<WriteResponse, ErrorBody>) {
 
 // --- A file item ------------------------------------------------------------
 
-// Unix-only: needs Unix permission modes.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_file_arrives_in_chunks_with_a_digest_over_the_whole_file() {
     let env = Env::new().await;
@@ -326,6 +324,8 @@ async fn a_file_arrives_in_chunks_with_a_digest_over_the_whole_file() {
     assert_eq!(changed, [env.wire("deep/er/big.bin")]);
     let target = env.root.join("deep/er/big.bin");
     assert_eq!(std::fs::read(&target).unwrap(), data);
+    // Windows has no permission modes; the agent leaves the mode alone there.
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
         0o640
@@ -582,8 +582,6 @@ async fn finish_checks_the_size_and_that_the_stage_exists() {
 
 // --- A folder item ----------------------------------------------------------
 
-// Unix-only: needs Unix permission modes.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_folder_is_built_in_the_stage_and_renamed_into_place() {
     let env = Env::new().await;
@@ -663,8 +661,12 @@ async fn a_folder_is_built_in_the_stage_and_renamed_into_place() {
     assert_eq!(ms("top.txt"), Some(1_100_000_000_000));
     assert_eq!(ms("2024/trip"), Some(1_200_000_000_000));
     assert_eq!(ms("2024"), Some(1_300_000_000_000));
-    assert_eq!(stat("2024/trip/a.bin").permissions().mode() & 0o7777, 0o600);
-    assert_eq!(stat("2024/trip").permissions().mode() & 0o7777, 0o750);
+    // Windows has no permission modes; the agent leaves the mode alone there.
+    #[cfg(unix)]
+    {
+        assert_eq!(stat("2024/trip/a.bin").permissions().mode() & 0o7777, 0o600);
+        assert_eq!(stat("2024/trip").permissions().mode() & 0o7777, 0o750);
+    }
     assert!(env.stages_in(&env.root).is_empty());
 }
 
@@ -806,7 +808,7 @@ async fn abort_removes_the_whole_stage_even_with_locked_folders() {
 
 // --- Meta -------------------------------------------------------------------
 
-// Unix-only: needs Unix permission modes.
+// Unix-only: setuid and setgid bits exist on Unix only.
 #[cfg(unix)]
 #[tokio::test]
 async fn meta_masks_setuid_and_setgid_and_needs_the_entry() {
@@ -1469,7 +1471,7 @@ async fn a_replayed_finish_for_another_target_is_not_found() {
     );
 }
 
-// Unix-only: needs symlinks, a privilege on Windows.
+// Unix-only: needs a symlink, and Windows file tunneling keeps the times of a same-named replacement.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_replayed_finish_is_not_found_once_the_copy_was_replaced() {
