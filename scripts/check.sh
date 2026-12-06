@@ -117,10 +117,21 @@ e2e() {
     pnpm -C web e2e
 }
 
+# The timing runs are in scripts/bench-*.sh (docs/performance.md). Here only
+# cheap guards with generous bounds: the 10,000-entry listing test under
+# `cargo test` (2 s in a debug build), the initial JS budget below, and the
+# syntax of the bench scripts.
+bench_scripts() {
+  local f
+  for f in scripts/bench-*.sh scripts/measure-agent-walk.sh; do bash -n "$f" || return 1; done
+}
+
 run "privacy scan" 300 privacy_scan
+run "bench script syntax" 60 bench_scripts
 run "cargo fmt" 300 cargo fmt --all --check
 run "cargo clippy" 1800 cargo clippy -q --workspace --all-targets -- -D warnings
-# Includes the proto TypeScript freshness test (crates/keepnet-proto/tests/ts_bindings.rs)
+# Includes the 10,000-entry listing guard (crates/keepnet-hub/tests/perf_list.rs),
+# the proto TypeScript freshness test (crates/keepnet-proto/tests/ts_bindings.rs)
 # and the Rust end-to-end Range relay / zip tests with the real agent.
 run "cargo test" 2700 cargo test -q --workspace
 # Builds the tool image (ffmpeg, libvips, ImageMagick, pdfium, LibreOffice) and
@@ -132,6 +143,7 @@ run "cargo test" 2700 cargo test -q --workspace
 [ "$fast" = 1 ] || run "agent cross builds (windows, macos)" 1800 cross_build
 run "web install" 900 pnpm -C web install --frozen-lockfile
 run "web typecheck" 600 pnpm -C web typecheck
+run "web bench typecheck" 600 pnpm -C web typecheck:bench
 run "web lint" 600 pnpm -C web lint
 run "web unit tests" 900 pnpm -C web test
 run "web build" 900 pnpm -C web build
