@@ -102,8 +102,9 @@ node and shows it in the admin page.
 Where the state lives: the **hub** owns the change cursor (in `index.db`, updated
 atomically with the data) and each folder's last-listed mtime. The **agent** owns
 its epoch, the batches it hasn't seen acknowledged, and a small state file
-(`index-state.json` next to its config) with the settings its index was built with
-and the time of its last full scan. Neither side keeps a second copy of the tree.
+(`index-state.json` next to its config) with the settings its index was built with,
+the roots it last indexed (so a root dropped from the config is removed on the next
+full walk) and the time of its last full scan. Neither side keeps a second copy of the tree.
 
 After the welcome, the hub sends
 `{"op":"index","index_op":"start","settings":{...},"cursor":{"epoch":"...","seq":42}}`
@@ -112,7 +113,7 @@ After the welcome, the hub sends
 
 | Mode | When | What happens |
 | --- | --- | --- |
-| `journal` | Same epoch, and the agent still holds every batch after the cursor (a reconnect without an agent restart) | The agent resends those batches, then continues live. |
+| `journal` | Same epoch, and the agent still holds every batch after the cursor (a reconnect without an agent restart, including one in the middle of a full walk) | The agent resends those batches, then continues where it was. |
 | `full` | The hub has no index for the node, the ignore list or network-mount choices changed, or the daily full scan is due | The agent walks everything; listings replace what the hub has. |
 | `reconcile` | The cursor is from another epoch (the agent restarted) or older than what the agent kept (its buffer overflowed while disconnected) | Per-folder mtime comparison, below. |
 | `disabled` | Indexing is turned off in the agent config | Nothing; the node is browsable only while online. |
@@ -124,7 +125,8 @@ last applied that folder's listing; folders that differ, or that it has never
 listed, are requested with `rescan` (up to 500 per request), and their fresh
 listings arrive through the change stream like everything else. A deleted folder
 disappears when its parent (whose mtime changed) is listed again. The same walk
-re-establishes the agent's change watches. Changes to file contents don't change a
+re-establishes the agent's change watches. If the connection drops before the hub
+has received every stamp, the next start asks for reconciliation again. Changes to file contents don't change a
 folder's mtime, so reconciliation can miss them; the daily full rescan catches
 those.
 
@@ -132,15 +134,22 @@ those.
 
 - The walk runs on one background thread at low priority (nice 19 and the idle I/O
   class on Linux, background QoS on macOS, background mode on Windows), streams
-  each folder in chunks, and never follows symlinks.
+  each folder in chunks, and never follows symlinks (only a configured root may be
+  one). While a walk or rescan is running, watcher changes don't go straight into
+  the stream, where they could race the walk's listings; the affected folders are
+  queued for a rescan behind it.
 - Scope: every local filesystem the agent's user can read, minus pseudo and
   temporary filesystems, container overlay layers and network mounts (unless the
   owner opts a mount in), minus the ignore list. `[index] roots` in the agent config
-  overrides the starting points.
+  overrides the starting points. The mount table is re-read before every walk and
+  scheduled rescan and every five minutes: a filesystem mounted inside an indexed
+  folder is cleared from it, and one unmounted from it is listed again.
 - Changes are watched with the `notify` crate. On Linux each folder gets its own
   inotify watch up to a cap (`max_watches`, and below the kernel's
   `max_user_watches`); folders past it, and opted-in network mounts, are rescanned
-  on a schedule instead. A full rescan runs daily.
+  on a schedule instead. When the kernel drops events, the agent rescans the
+  closest common folder of what it lost (or every root, if it can't tell), one
+  overflow rescan at a time. A full rescan runs daily.
 
 ### Settings
 

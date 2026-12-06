@@ -110,6 +110,10 @@ places to look, including a 100,000-file folder at `.dev/files/node-b/big-folder
 Use `--no-vite` to have the hub serve the built UI instead, and `--reset` to start
 from an empty database. Ctrl+C stops everything.
 
+The dev agents index only their own sample folders (`[index] roots` in their
+generated configs), so the search palette (Cmd/Ctrl+K) finds the fixtures rather
+than your home folder.
+
 Run every check (format, lints, Rust and web tests, the preview tool tests in a
 container, agent cross builds, the TypeScript type freshness check, the 300 KB
 initial-JS budget, and the Playwright end-to-end proofs):
@@ -118,6 +122,16 @@ initial-JS budget, and the Playwright end-to-end proofs):
 scripts/check.sh          # everything
 scripts/check.sh --fast   # skip the container tests, cross builds and Playwright
 ```
+
+Two measurements are kept out of the checks because they take minutes and gigabytes:
+
+```sh
+scripts/bench-search.sh 5000000    # search timings on a synthetic 5M-entry index
+scripts/measure-agent-walk.sh      # agent walk throughput and memory on 100k files
+```
+
+The benchmark databases go to `target/bench/` (about 0.5 GB per million entries);
+delete them when you're done.
 
 The UI's API types are generated from `crates/keepnet-proto`. After changing a type
 there, regenerate them:
