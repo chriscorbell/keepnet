@@ -1,0 +1,4 @@
+# Local, private notes and planning docs (never commit)
+AGENTS.local.md
+*.local.md
+SPEC.md
