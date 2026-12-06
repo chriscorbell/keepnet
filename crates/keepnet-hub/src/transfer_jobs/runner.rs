@@ -773,7 +773,15 @@ impl Run {
             .await;
         let last = match last {
             Ok(Some(last)) => last,
-            Ok(None) => return Ok(Ok(())),
+            Ok(None) => {
+                // Nothing verified to check the stage by: a folder stage that
+                // vanished comes back empty from `ReceiveOpen`, so make its
+                // folders again (`ReceiveMkdir` takes existing ones in stride).
+                if item.kind == EntryKind::Dir && item.dirs_made {
+                    self.rt.edit_item(idx, |i| i.dirs_made = false);
+                }
+                return Ok(Ok(()));
+            }
             Err(e) => return Ok(Err(ErrorBody::new(ErrorCode::Internal, e.to_string()))),
         };
         let holds = if fresh {
