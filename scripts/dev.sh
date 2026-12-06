@@ -6,6 +6,8 @@
 #   scripts/dev.sh --no-vite  hub serves the built UI (web/dist) on :47340
 #   scripts/dev.sh --e2e      fresh state under .dev/e2e, hub on :47440 serving
 #                             web/dist, no Vite (used by the Playwright tests)
+#   scripts/dev.sh --port <n> put the hub on another port (Playwright passes
+#                             KEEPNET_E2E_PORT this way)
 #   scripts/dev.sh --reset    wipe .dev/run (hub database, agent configs) first
 #   scripts/dev.sh --hub-image <tag>
 #                             run the hub from a container image (for example
@@ -33,14 +35,16 @@ cd "$root"
 
 mode=dev
 reset=0
+port_arg=
 hub_image=
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-vite) mode=no-vite ;;
     --e2e) mode=e2e ;;
     --reset) reset=1 ;;
+    --port) port_arg=${2:?--port needs a number}; shift ;;
     --hub-image) hub_image=${2:?--hub-image needs an image tag}; shift ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -60,6 +64,7 @@ else
   state="$root/.dev/run"
   [ "$reset" = 1 ] && rm -rf "$state"
 fi
+[ -z "$port_arg" ] || port=$port_arg
 web_port=47173
 hub_url="http://127.0.0.1:$port"
 files="$root/.dev/files"

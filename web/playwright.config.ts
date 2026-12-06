@@ -6,7 +6,10 @@ import { fileURLToPath } from "node:url";
 // (scripts/check.sh does).
 const webDir = fileURLToPath(new URL(".", import.meta.url));
 
-export const E2E_HUB_URL = "http://127.0.0.1:47440";
+// KEEPNET_E2E_PORT moves the e2e hub off its default port, so two checkouts
+// can run their suites at the same time.
+export const E2E_PORT = Number(process.env.KEEPNET_E2E_PORT || 47440);
+export const E2E_HUB_URL = `http://127.0.0.1:${E2E_PORT}`;
 
 export default defineConfig({
   testDir: "./e2e",
@@ -20,7 +23,7 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   webServer: {
-    command: "bash ../scripts/dev.sh --e2e",
+    command: `bash ../scripts/dev.sh --e2e --port ${E2E_PORT}`,
     cwd: webDir,
     url: `${E2E_HUB_URL}/api/v1/session`,
     timeout: 240_000,

@@ -123,6 +123,9 @@ scripts/check.sh          # everything
 scripts/check.sh --fast   # skip the container tests, cross builds and Playwright
 ```
 
+The Playwright run starts its own hub on port 47440; set `KEEPNET_E2E_PORT` to use
+another one, for example when two checkouts run their checks at the same time.
+
 Two measurements are kept out of the checks because they take minutes and gigabytes:
 
 ```sh

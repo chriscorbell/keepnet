@@ -1,6 +1,7 @@
 // M1 flows in a real browser: sign-in screen, sidebar, deep links, keyboard,
 // real download links, the zip link, and the drag-out payload.
 import { expect, test } from "@playwright/test";
+import { E2E_HUB_URL } from "../playwright.config";
 import { NODE_A_DIR, PASSWORD, USER, browseUrl, rawUrl, waitForNodes } from "./helpers";
 
 test("sign in, browse, navigate and download", async ({ page }) => {
@@ -66,7 +67,8 @@ test("sign in, browse, navigate and download", async ({ page }) => {
     return dt.getData("DownloadURL");
   }, `[data-testid="file-row"][data-path="${NODE_A_DIR}/docs/about.txt"]`);
   // Multi-selection drag => one zip.
-  expect(payload).toMatch(/^application\/zip:[^:]+\.zip:http:\/\/127\.0\.0\.1:47440\/api\/v1\/nodes\/node-a\/zip\?/);
+  expect(payload.startsWith("application/zip:")).toBe(true);
+  expect(payload).toContain(`.zip:${E2E_HUB_URL}/api/v1/nodes/node-a/zip?`);
 
   await page.keyboard.press("Escape");
   await page.locator(`[data-testid="file-row"][data-path="${NODE_A_DIR}/docs/item-1.txt"]`).click();
@@ -76,7 +78,7 @@ test("sign in, browse, navigate and download", async ({ page }) => {
     row.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt }));
     return dt.getData("DownloadURL");
   }, `[data-testid="file-row"][data-path="${NODE_A_DIR}/docs/item-1.txt"]`);
-  const singleUrl = `http://127.0.0.1:47440${rawUrl("node-a", `${NODE_A_DIR}/docs/item-1.txt`, true)}`;
+  const singleUrl = `${E2E_HUB_URL}${rawUrl("node-a", `${NODE_A_DIR}/docs/item-1.txt`, true)}`;
   expect(single.startsWith("text/plain:item-1.txt:") || single.startsWith("application/octet-stream:item-1.txt:")).toBe(true);
   expect(single.endsWith(`:${singleUrl}`)).toBe(true);
 });
