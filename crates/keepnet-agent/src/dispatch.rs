@@ -434,13 +434,17 @@ mod tests {
 
     #[test]
     fn rescan_folders_from_the_hub_are_validated() {
-        let ok = validate_dirs(&["/srv//data/".into(), "/a".into()]).unwrap();
-        assert_eq!(ok, ["/srv/data", "/a"]);
+        // On Windows a wire path starts with a drive.
+        let drive = if cfg!(windows) { "/C:" } else { "" };
+        let ok = validate_dirs(&[format!("{drive}/srv//data/"), format!("{drive}/a")]).unwrap();
+        assert_eq!(ok, [format!("{drive}/srv/data"), format!("{drive}/a")]);
         for bad in ["relative", "/a/../b", "/a\0b"] {
             let e = validate_dirs(&[bad.into()]).unwrap_err();
             assert_eq!(e.code, ErrorCode::InvalidRequest, "{bad:?}");
         }
-        let many: Vec<String> = (0..=RESCAN_MAX_DIRS).map(|i| format!("/d{i}")).collect();
+        let many: Vec<String> = (0..=RESCAN_MAX_DIRS)
+            .map(|i| format!("{drive}/d{i}"))
+            .collect();
         assert_eq!(
             validate_dirs(&many).unwrap_err().code,
             ErrorCode::InvalidRequest

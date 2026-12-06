@@ -73,8 +73,8 @@ async fn setup(tweak: impl FnOnce(&Path, &mut AgentConfig)) -> Env {
     let trash = sb.data().join("trash");
     std::fs::create_dir_all(&trash).unwrap();
     let mut cfg = AgentConfig::load(&sb.config_path()).unwrap();
-    cfg.index.roots = vec![s(&root)];
-    cfg.trash_roots = vec![s(&trash)];
+    cfg.index.roots = vec![native(&root)];
+    cfg.trash_roots = vec![native(&trash)];
     cfg.trash_roots_only = true;
     tweak(&root, &mut cfg);
     cfg.save(&sb.config_path()).unwrap();
@@ -94,8 +94,14 @@ async fn setup(tweak: impl FnOnce(&Path, &mut AgentConfig)) -> Env {
     }
 }
 
-fn s(p: &Path) -> String {
+/// A native path as the agent config spells it.
+fn native(p: &Path) -> String {
     p.to_str().unwrap().to_string()
+}
+
+/// The wire path of a native one (`/C:/Users/...` on Windows).
+fn s(p: &Path) -> String {
+    keepnet_agent::paths::native_to_wire(keepnet_agent::paths::Flavor::CURRENT, &native(p)).unwrap()
 }
 
 async fn write(conn: &mut AgentConn, req: WriteRequest) -> Result<WriteResponse, ErrorBody> {
@@ -164,10 +170,7 @@ async fn hello_advertises_fs_write_and_the_read_only_paths_as_wire_paths() {
     );
     assert_eq!(
         env.conn.hello.read_only_paths,
-        [
-            format!("{}/ro", env.root.display()),
-            "/srv/archive".to_string()
-        ]
+        [format!("{}/ro", s(&env.root)), "/srv/archive".to_string()]
     );
     env.agent.unwrap().stop().await;
 }
@@ -218,7 +221,7 @@ async fn folder_operations_run_over_the_socket() {
     for path in [
         s(&env.root.join(".keepnet-trash")),
         "/".to_string(),
-        s(&env.root.join("x/../y")),
+        format!("{}/x/../y", s(&env.root)),
     ] {
         let err = write(&mut env.conn, WriteRequest::Mkdir { path: path.clone() })
             .await
@@ -228,12 +231,13 @@ async fn folder_operations_run_over_the_socket() {
     env.agent.unwrap().stop().await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn read_only_paths_refuse_changes_from_the_hub() {
     let mut env = setup(|root, cfg| {
         std::fs::create_dir_all(root.join("ro")).unwrap();
         std::fs::write(root.join("ro/keep.txt"), b"keep").unwrap();
+        // Symlinks need a privilege on Windows.
+        #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("ro"), root.join("alias")).unwrap();
         cfg.read_only_paths = vec![s(&root.join("ro"))];
     })
@@ -243,12 +247,14 @@ async fn read_only_paths_refuse_changes_from_the_hub() {
         WriteRequest::Mkdir {
             path: s(&root.join("ro/new")),
         },
+        #[cfg(unix)]
         WriteRequest::Mkdir {
             path: s(&root.join("alias/new")),
         },
         WriteRequest::Delete {
             path: s(&root.join("ro/keep.txt")),
         },
+        #[cfg(unix)]
         WriteRequest::Delete {
             path: s(&root.join("alias/keep.txt")),
         },
@@ -266,6 +272,7 @@ async fn read_only_paths_refuse_changes_from_the_hub() {
     assert_eq!(std::fs::read(root.join("ro/keep.txt")).unwrap(), b"keep");
     assert_eq!(std::fs::read_dir(root.join("ro")).unwrap().count(), 1);
     // The link itself isn't read-only content: it can be removed.
+    #[cfg(unix)]
     write(
         &mut env.conn,
         WriteRequest::Delete {

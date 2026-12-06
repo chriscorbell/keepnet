@@ -856,6 +856,14 @@ mod tests {
         wire_of(p).unwrap()
     }
 
+    /// The native path of a wire path such as an item id.
+    fn native(wire: &str) -> PathBuf {
+        match paths::resolve_current(wire).unwrap() {
+            paths::Target::Path { native, .. } => native,
+            other => panic!("not a path: {other:?}"),
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_trash_root_in_a_protected_place_is_compared_as_written() {
@@ -1254,7 +1262,7 @@ mod tests {
         let locked = ctx_with(&ro, &[&ro]);
         assert_eq!(empty(&locked, &work()).unwrap(), 0);
         assert_eq!(purge_expired(&locked, i64::MAX, &work()).unwrap(), 0);
-        assert!(Path::new(&format!("{}/keep.txt", item.id)).exists());
+        assert!(native(&item.id).join("keep.txt").exists());
         // Without the config it would have gone.
         assert_eq!(empty(&open, &work()).unwrap(), 1);
     }
@@ -1297,7 +1305,7 @@ mod tests {
             items.push(trash(&ctx, &w(&f), &work()).unwrap());
             std::thread::sleep(std::time::Duration::from_millis(3));
         }
-        let stuck = PathBuf::from(&items[0].id);
+        let stuck = native(&items[0].id);
         fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
         // One goes, one stays: the count is what was deleted.
         assert_eq!(empty(&ctx, &work()).unwrap(), 1);
@@ -1332,7 +1340,7 @@ mod tests {
         let f = a.data.join("x.txt");
         fs::write(&f, b"x").unwrap();
         let item = trash(&ctx, &w(&f), &work()).unwrap();
-        let meta_path = PathBuf::from(&item.id).join(TRASH_META_FILE);
+        let meta_path = native(&item.id).join(TRASH_META_FILE);
         let mut meta: TrashMeta = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
         meta.original_path = w(&a.data.join("bad\u{1}dir/x.txt"));
         fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();

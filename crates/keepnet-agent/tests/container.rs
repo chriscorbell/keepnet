@@ -255,9 +255,15 @@ async fn environment_overrides_are_not_written_into_the_file() {
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(!text.contains(JOIN_TOKEN), "the join token is not stored");
     // The overlay applies on load but never lands in the file.
-    let overlay = env(&[("KEEPNET_READ_ONLY_PATHS", "/srv/data/backup")]);
+    let backup = if cfg!(windows) {
+        r"C:\srv\data\backup"
+    } else {
+        "/srv/data/backup"
+    };
+    let pairs = [("KEEPNET_READ_ONLY_PATHS", backup)];
+    let overlay = env(&pairs);
     let cfg = AgentConfig::load_with(&config, overlay).unwrap();
-    assert_eq!(cfg.read_only_paths, ["/srv/data/backup"]);
+    assert_eq!(cfg.read_only_paths, [backup]);
     assert!(
         AgentConfig::load_file(&config)
             .unwrap()

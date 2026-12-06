@@ -102,8 +102,10 @@ async fn setup() -> Env {
     }
 }
 
+/// The wire path of a native one (`/C:/Users/...` on Windows).
 fn w(p: &std::path::Path) -> String {
-    p.to_str().unwrap().to_string()
+    keepnet_agent::paths::native_to_wire(keepnet_agent::paths::Flavor::CURRENT, p.to_str().unwrap())
+        .unwrap()
 }
 
 fn assert_refused(err: ErrorBody, what: &str) {
@@ -130,7 +132,8 @@ fn assert_refused(err: ErrorBody, what: &str) {
 async fn protected_locations_answer_permission_denied_until_the_grant_appears() {
     // The policy needs the home folder, which exists once the agent is set up.
     let mut env = setup().await;
-    let guard = force_policy_for_tests(&env.home, false);
+    // The policy names the home folder as a wire path.
+    let guard = force_policy_for_tests(std::path::Path::new(&w(&env.home)), false);
     let home = env.home.clone();
     let docs = home.join("Documents");
 

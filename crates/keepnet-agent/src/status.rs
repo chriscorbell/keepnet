@@ -685,8 +685,15 @@ mod tests {
         let folder = dir.path().join("Safari");
         assert_eq!(probe_readable(&folder), None, "missing is unknown");
         std::fs::create_dir(&folder).unwrap();
-        // Folders open for reading too, which is how the probe opens them.
-        assert_eq!(probe_readable(&folder), Some(true));
+        // Folders open for reading too, which is how the probe opens them
+        // (on a Mac; Windows doesn't open a folder as a file, and the probe
+        // is only about Full Disk Access).
+        if cfg!(unix) {
+            assert_eq!(probe_readable(&folder), Some(true));
+        }
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(probe_readable(&file), Some(true));
     }
 
     /// What the test probe answers, so a test can move the grant.

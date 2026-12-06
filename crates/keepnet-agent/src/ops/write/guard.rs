@@ -98,8 +98,8 @@ impl WriteGuard {
         })
     }
 
-    /// Replaces the identity lookup (tests).
-    #[cfg(test)]
+    /// Replaces the identity lookup (tests; Windows has no file identities).
+    #[cfg(all(test, unix))]
     fn with_id_fn(mut self, id_of: IdFn) -> Self {
         self.id_of = id_of;
         self
@@ -473,9 +473,10 @@ impl Identities {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     /// A temp folder with its symlinks resolved (so expectations match).
@@ -485,8 +486,19 @@ mod tests {
         (dir, root)
     }
 
+    /// The wire path of a native one (`/C:/Users/...` on Windows).
     fn wire(p: &Path) -> String {
-        p.to_str().unwrap().to_string()
+        paths::native_to_wire(Flavor::CURRENT, p.to_str().unwrap()).unwrap()
+    }
+
+    /// The same place, however the OS spells the path (`\\?\C:\...` or not).
+    fn same(a: &Path, b: &Path) {
+        assert_eq!(wire(a), wire(b));
+    }
+
+    /// A wire-path prefix that makes `/srv/data` valid on this OS.
+    fn drive() -> &'static str {
+        if cfg!(windows) { "/C:" } else { "" }
     }
 
     fn guard(ro: &[&Path]) -> WriteGuard {
@@ -505,7 +517,7 @@ mod tests {
         let g = guard(&[]);
         let c = g.check(&format!("{}//a/b.txt/", wire(&root))).unwrap();
         assert_eq!(c.wire, format!("{}/a/b.txt", wire(&root)));
-        assert_eq!(c.native, root.join("a/b.txt"));
+        same(&c.native, &root.join("a/b.txt"));
     }
 
     #[test]
@@ -602,6 +614,9 @@ mod tests {
         assert!(g.check(&wire(&root.join("data/other"))).is_ok());
     }
 
+    // Symlinks need a privilege on Windows, so the tests that make them are
+    // Unix-only.
+    #[cfg(unix)]
     #[test]
     fn a_symlink_in_the_parent_that_leads_into_a_read_only_folder_is_refused() {
         let (_d, root) = base();
@@ -630,6 +645,7 @@ mod tests {
         assert_eq!(c.native, root.join("open/f.txt"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_read_only_path_configured_through_a_symlink_protects_the_real_folder() {
         let (_d, root) = base();
@@ -649,15 +665,23 @@ mod tests {
 
     #[test]
     fn case_insensitive_matching_follows_the_flag() {
-        let ro = vec!["/srv/data".to_string()];
+        let d = drive();
+        let ro = vec![format!("{d}/srv/data")];
         let ci = WriteGuard::with_case(&ro, true).unwrap();
         for p in ["/SRV/Data/a.txt", "/srv/DATA", "/Srv/data/sub/deep/x"] {
-            assert_eq!(code(ci.check(p)), ErrorCode::ReadOnlyPath, "{p}");
+            assert_eq!(
+                code(ci.check(&format!("{d}{p}"))),
+                ErrorCode::ReadOnlyPath,
+                "{p}"
+            );
         }
-        assert!(ci.check("/srv/database/a").is_ok());
+        assert!(ci.check(&format!("{d}/srv/database/a")).is_ok());
         let cs = WriteGuard::with_case(&ro, false).unwrap();
-        assert!(cs.check("/SRV/Data/a.txt").is_ok());
-        assert_eq!(code(cs.check("/srv/data/a.txt")), ErrorCode::ReadOnlyPath);
+        assert!(cs.check(&format!("{d}/SRV/Data/a.txt")).is_ok());
+        assert_eq!(
+            code(cs.check(&format!("{d}/srv/data/a.txt"))),
+            ErrorCode::ReadOnlyPath
+        );
     }
 
     #[test]
@@ -665,20 +689,24 @@ mod tests {
         let (_d, root) = base();
         let ro = root.join("ro");
         std::fs::create_dir(&ro).unwrap();
-        symlink(&ro, root.join("link")).unwrap();
         let g = guard(&[&ro]);
         assert_eq!(
             code(g.check(&wire(&root.join("ro/a/b/c/f.txt")))),
             ErrorCode::ReadOnlyPath
         );
-        assert_eq!(
-            code(g.check(&wire(&root.join("link/a/b/c/f.txt")))),
-            ErrorCode::ReadOnlyPath
-        );
+        #[cfg(unix)]
+        {
+            symlink(&ro, root.join("link")).unwrap();
+            assert_eq!(
+                code(g.check(&wire(&root.join("link/a/b/c/f.txt")))),
+                ErrorCode::ReadOnlyPath
+            );
+        }
         let c = g.check(&wire(&root.join("new/a/b/f.txt"))).unwrap();
-        assert_eq!(c.native, root.join("new/a/b/f.txt"));
+        same(&c.native, &root.join("new/a/b/f.txt"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_dangling_link_in_the_parents_is_refused() {
         let (_d, root) = base();
@@ -697,11 +725,14 @@ mod tests {
         let (_d, root) = base();
         let ro = root.join("ro");
         std::fs::create_dir(&ro).unwrap();
-        symlink(&ro, root.join("link")).unwrap();
         let g = guard(&[&ro]);
         assert!(g.is_read_only_native(&ro));
         assert!(g.is_read_only_native(&ro.join(".keepnet-trash")));
-        assert!(g.is_read_only_native(&root.join("link/.keepnet-trash")));
+        #[cfg(unix)]
+        {
+            symlink(&ro, root.join("link")).unwrap();
+            assert!(g.is_read_only_native(&root.join("link/.keepnet-trash")));
+        }
         assert!(!g.is_read_only_native(&root.join(".keepnet-trash")));
         // A folder that holds a read-only one is not itself read-only.
         assert!(!g.is_read_only_native(&root));
@@ -709,6 +740,7 @@ mod tests {
 
     /// A filesystem that ignores case, simulated on the real one: each name
     /// is looked up exactly first, then without regard to case.
+    #[cfg(unix)]
     fn ci_id(p: &Path, follow: bool) -> Option<FileId> {
         let mut cur = PathBuf::from("/");
         for c in p.components() {
@@ -730,6 +762,8 @@ mod tests {
         file_id(&cur, follow)
     }
 
+    // Identities (and symlinks) are Unix-only: Windows has no file identities.
+    #[cfg(unix)]
     #[test]
     fn another_spelling_of_a_read_only_folder_is_refused_by_identity() {
         let (_d, root) = base();
@@ -755,6 +789,8 @@ mod tests {
         assert!(plain.check(&wire(&root.join("backup"))).is_ok());
     }
 
+    // Identities (and symlinks) are Unix-only: Windows has no file identities.
+    #[cfg(unix)]
     #[test]
     fn another_spelling_of_a_folder_that_holds_a_read_only_one_is_refused() {
         let (_d, root) = base();
@@ -773,6 +809,8 @@ mod tests {
         assert!(g.check(&wire(&root.join("data/other"))).is_ok());
     }
 
+    // Identities (and symlinks) are Unix-only: Windows has no file identities.
+    #[cfg(unix)]
     #[test]
     fn a_hard_link_to_a_read_only_file_is_refused() {
         let (_d, root) = base();
@@ -789,6 +827,8 @@ mod tests {
         assert!(g.is_read_only_native(&root.join("alias.txt")));
     }
 
+    // Identities (and symlinks) are Unix-only: Windows has no file identities.
+    #[cfg(unix)]
     #[test]
     fn a_read_only_path_that_doesnt_exist_yet_is_found_through_a_symlinked_parent() {
         let (_d, root) = base();
@@ -849,12 +889,15 @@ mod tests {
     fn the_final_name_is_resolved_unless_it_is_a_link() {
         let (_d, root) = base();
         std::fs::write(root.join("f"), b"x").unwrap();
-        symlink(root.join("f"), root.join("l")).unwrap();
         assert_eq!(
             final_name_resolved(&root.join("f")).unwrap(),
             wire(&root.join("f"))
         );
-        assert!(final_name_resolved(&root.join("l")).is_none());
+        #[cfg(unix)]
+        {
+            symlink(root.join("f"), root.join("l")).unwrap();
+            assert!(final_name_resolved(&root.join("l")).is_none());
+        }
         assert!(final_name_resolved(&root.join("missing")).is_none());
     }
 
@@ -865,13 +908,17 @@ mod tests {
     }
 
     /// Everything the spy identity lookup was asked about.
+    #[cfg(unix)]
     static ASKED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+    #[cfg(unix)]
     fn spy_id(p: &Path, follow: bool) -> Option<FileId> {
         ASKED.lock().unwrap().push(p.to_path_buf());
         file_id(p, follow)
     }
 
+    // Models macOS rules on Unix paths with symlinks.
+    #[cfg(unix)]
     #[test]
     fn read_only_paths_in_protected_places_are_matched_by_spelling_only() {
         let (_d, root) = base();
@@ -905,6 +952,8 @@ mod tests {
         );
     }
 
+    // Models macOS rules on Unix paths with symlinks.
+    #[cfg(unix)]
     #[test]
     fn a_link_into_a_protected_folder_is_refused_before_it_is_resolved() {
         let (_d, root) = base();

@@ -322,6 +322,25 @@ pub fn default_config_path() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// A native absolute path for the Unix-style `p` (`/srv/data` becomes
+    /// `C:\srv\data` on Windows), so the tests use paths the OS accepts.
+    fn abs(p: &str) -> String {
+        if cfg!(windows) {
+            format!("C:{}", p.replace('/', "\\"))
+        } else {
+            p.to_string()
+        }
+    }
+
+    /// The wire form of [`abs`]: `/srv/data` becomes `/C:/srv/data` on Windows.
+    fn wire(p: &str) -> String {
+        if cfg!(windows) {
+            format!("/C:{p}")
+        } else {
+            p.to_string()
+        }
+    }
+
     fn sample() -> AgentConfig {
         AgentConfig {
             hub_url: "https://hub.example.lan".into(),
@@ -330,7 +349,7 @@ mod tests {
             credential: "kac_0b0c.secret".into(),
             allow_insecure_http: false,
             ca_cert: Some(PathBuf::from("/etc/keepnet/hub-ca.pem")),
-            read_only_paths: vec!["/srv/data/backup".into()],
+            read_only_paths: vec![abs("/srv/data/backup")],
             trash_roots: Vec::new(),
             trash_roots_only: false,
             start_path: None,
@@ -399,22 +418,25 @@ mod tests {
             (65536, 60, 24)
         );
         // A partial table fills the rest with defaults.
-        let text = r#"
+        let text = format!(
+            r#"
             hub_url = "https://hub.example.lan"
             node_id = "id"
             node_name = "node-a"
             credential = "kac_id.s"
             [index]
-            roots = ["/srv/data"]
+            roots = ['{}']
             full_scan_hours = 6
-        "#;
-        let cfg: AgentConfig = toml::from_str(text).unwrap();
-        assert_eq!(cfg.index.roots, ["/srv/data"]);
+        "#,
+            abs("/srv/data")
+        );
+        let cfg: AgentConfig = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.index.roots, [abs("/srv/data")]);
         assert_eq!(cfg.index.full_scan_hours, 6);
         assert_eq!(cfg.index.max_watches, 65536);
         assert!(cfg.index.enabled);
         cfg.validate().unwrap();
-        assert_eq!(cfg.index.wire_roots().unwrap(), ["/srv/data"]);
+        assert_eq!(cfg.index.wire_roots().unwrap(), [wire("/srv/data")]);
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent.toml");
@@ -566,8 +588,8 @@ mod tests {
     #[test]
     fn read_only_convenience() {
         let cfg = sample();
-        assert!(cfg.is_read_only("/srv/data/backup/x"));
-        assert!(!cfg.is_read_only("/srv/data/other"));
+        assert!(cfg.is_read_only(&wire("/srv/data/backup/x")));
+        assert!(!cfg.is_read_only(&wire("/srv/data/other")));
     }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
@@ -586,9 +608,10 @@ mod tests {
     #[test]
     fn env_adds_read_only_paths_and_never_removes() {
         let mut c = sample();
-        let value = list(&["/srv/data/media", "", "/srv/data/backup", "/srv/data/media"]);
+        let (media, backup) = (abs("/srv/data/media"), abs("/srv/data/backup"));
+        let value = list(&[&media, "", &backup, &media]);
         c.apply_env(env(&[(ENV_READ_ONLY_PATHS, &value)])).unwrap();
-        assert_eq!(c.read_only_paths, ["/srv/data/backup", "/srv/data/media"]);
+        assert_eq!(c.read_only_paths, [backup, media]);
         c.validate().unwrap();
         // Unset or empty changes nothing.
         let before = c.clone();
@@ -601,20 +624,21 @@ mod tests {
     #[test]
     fn env_replaces_index_roots_when_set() {
         let mut c = sample();
-        c.index.roots = vec!["/old".into()];
-        let value = list(&["/srv/data", "/mnt/extra"]);
+        c.index.roots = vec![abs("/old")];
+        let (data, extra) = (abs("/srv/data"), abs("/mnt/extra"));
+        let value = list(&[&data, &extra]);
         c.apply_env(env(&[(ENV_INDEX_ROOTS, &value)])).unwrap();
-        assert_eq!(c.index.roots, ["/srv/data", "/mnt/extra"]);
+        assert_eq!(c.index.roots, [data.clone(), extra.clone()]);
         // An entry-less value (only separators) keeps the file's roots.
         let sep = list(&["", ""]);
         c.apply_env(env(&[(ENV_INDEX_ROOTS, &sep)])).unwrap();
-        assert_eq!(c.index.roots, ["/srv/data", "/mnt/extra"]);
+        assert_eq!(c.index.roots, [data, extra]);
     }
 
     #[test]
     fn env_entries_must_be_absolute_and_the_error_names_the_variable() {
         let mut c = sample();
-        let value = list(&["/srv/data", "relative/dir"]);
+        let value = list(&[&abs("/srv/data"), "relative/dir"]);
         let err = c
             .apply_env(env(&[(ENV_READ_ONLY_PATHS, &value)]))
             .unwrap_err();
@@ -630,13 +654,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent.toml");
         sample().save(&path).unwrap();
-        let value = list(&["/srv/data/extra"]);
+        let extra = abs("/srv/data/extra");
+        let value = list(&[&extra]);
         let get = env(&[(ENV_READ_ONLY_PATHS, &value)]);
         let merged = AgentConfig::load_with(&path, get).unwrap();
-        assert_eq!(
-            merged.read_only_paths,
-            ["/srv/data/backup", "/srv/data/extra"]
-        );
+        assert_eq!(merged.read_only_paths, [abs("/srv/data/backup"), extra]);
         // The file itself is untouched, and load_file never reads the overlay.
         assert_eq!(AgentConfig::load_file(&path).unwrap(), sample());
         // A bad value is an error that names the config and the variable.

@@ -47,10 +47,12 @@ async fn pinned_ca_makes_https_and_wss_work() {
     // The control channel works, and so does an HTTPS upload.
     let file = sb.data().join("f.txt");
     std::fs::write(&file, b"over tls").unwrap();
-    let (_, got) = conn
-        .read_range(file.to_str().unwrap(), 0, None)
-        .await
-        .unwrap();
+    let wire = keepnet_agent::paths::native_to_wire(
+        keepnet_agent::paths::Flavor::CURRENT,
+        file.to_str().unwrap(),
+    )
+    .unwrap();
+    let (_, got) = conn.read_range(&wire, 0, None).await.unwrap();
     assert_eq!(got.bytes, b"over tls");
 
     shutdown.cancel();

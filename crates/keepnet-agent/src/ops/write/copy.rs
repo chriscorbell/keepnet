@@ -1533,6 +1533,7 @@ mod tests {
         assert!(!again.exists());
     }
 
+    #[cfg(unix)]
     fn mkfifo(p: &Path) {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
@@ -1540,12 +1541,14 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     }
 
+    #[cfg(unix)]
     fn is_root() -> bool {
         // SAFETY: no arguments, no side effects.
         unsafe { libc::geteuid() == 0 }
     }
 
     /// A context whose trash may sit in any of `roots`.
+    #[cfg(unix)]
     fn ctx_roots(roots: Vec<PathBuf>) -> WriteCtx {
         WriteCtx {
             guard: WriteGuard::new(&[]).unwrap(),
@@ -1560,6 +1563,8 @@ mod tests {
         }
     }
 
+    // Windows has no mode bits that make a file unreadable to its owner.
+    #[cfg(unix)]
     #[test]
     fn replace_keeps_the_old_item_when_the_copy_fails() {
         if is_root() {
@@ -1733,7 +1738,6 @@ mod tests {
 
     #[test]
     fn a_failed_move_with_replace_leaves_no_journal_entry() {
-        use std::os::unix::fs::PermissionsExt;
         let a = area();
         // The old item can't be trashed: the source is put back.
         let (ctx, file) = ctx_journaled(&a, true);
@@ -1758,9 +1762,19 @@ mod tests {
             vec![("add".into(), "held".into()), ("del".into(), "".into())]
         );
         no_partials(&a.root.join("b"));
+    }
 
-        // The source can't be renamed at all: it never moved, and the entry
-        // made for it is taken back.
+    /// The source can't be renamed at all: it never moved, and the journal
+    /// entry made for it is taken back. (Windows has no folder mode that
+    /// forbids renaming what is inside.)
+    #[cfg(unix)]
+    #[test]
+    fn a_move_with_replace_whose_source_cannot_be_renamed_leaves_no_journal_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = area();
+        let src = a.root.join("a/doc.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(a.root.join("b/doc.txt"), b"old").unwrap();
         let (ctx, file) = ctx_journaled(&a, false);
         let folder = a.root.join("a");
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
@@ -1784,14 +1798,16 @@ mod tests {
 
     #[test]
     fn a_move_with_replace_copies_when_the_journal_cannot_be_written() {
-        use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         if is_root() {
             return;
         }
         let a = area();
         let (ctx, file) = ctx_journaled(&a, false);
         // Nothing can be appended to the journal from now on.
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
         ctx.partials.break_writer_for_tests();
         let src = a.root.join("a/doc.txt");
         let existing = a.root.join("b/doc.txt");
@@ -1811,6 +1827,7 @@ mod tests {
         no_partials(&a.root.join("b"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_move_across_filesystems_with_replace_trashes_only_after_the_copy() {
         let a = area();
@@ -1839,6 +1856,7 @@ mod tests {
         no_partials(&dest);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_move_across_filesystems_refuses_trees_the_copy_would_leave_pieces_of() {
         let a = area();
@@ -1897,6 +1915,7 @@ mod tests {
         assert!(with_fifo.join("pipe").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_durable_move_keeps_permissions_and_times_of_read_only_files() {
         use std::os::unix::fs::PermissionsExt;

@@ -81,8 +81,10 @@ async fn connected(timings: Option<Timings>) -> (FakeHub, Sandbox, RunningAgent,
     (hub, sb, agent, conn)
 }
 
-fn s(p: &Path) -> &str {
-    p.to_str().unwrap()
+/// The wire path of a native one (`/C:/Users/...` on Windows).
+fn s(p: &Path) -> String {
+    keepnet_agent::paths::native_to_wire(keepnet_agent::paths::Flavor::CURRENT, p.to_str().unwrap())
+        .unwrap()
 }
 
 #[tokio::test]
@@ -309,7 +311,7 @@ async fn listing_stat_and_errors() {
         std::os::unix::fs::symlink(data.join("nowhere"), data.join("broken")).unwrap();
     }
 
-    let chunks = conn.list(s(&data)).await.unwrap();
+    let chunks = conn.list(&s(&data)).await.unwrap();
     assert_eq!(chunks.len(), 1);
     assert!(!chunks[0].0, "single chunk has more=false");
     let entries = &chunks[0].1;
@@ -335,7 +337,7 @@ async fn listing_stat_and_errors() {
     let st = conn.stat(&format!("{}/a.txt", s(&data))).await.unwrap();
     assert_eq!((st.size, st.kind), (5, EntryKind::File));
     assert!(st.mtime_ms.is_some());
-    let st = conn.stat(s(&data)).await.unwrap();
+    let st = conn.stat(&s(&data)).await.unwrap();
     assert_eq!(st.kind, EntryKind::Dir);
 
     // Errors.
@@ -377,7 +379,7 @@ async fn big_listings_arrive_in_chunks() {
     for i in 0..total {
         std::fs::write(dir.join(format!("file-{i:05}.txt")), b"").unwrap();
     }
-    let chunks = conn.list(s(&dir)).await.unwrap();
+    let chunks = conn.list(&s(&dir)).await.unwrap();
     let sizes: Vec<_> = chunks.iter().map(|(_, e)| e.len()).collect();
     assert_eq!(sizes, [DIR_CHUNK_ENTRIES, DIR_CHUNK_ENTRIES, 500]);
     let flags: Vec<_> = chunks.iter().map(|(more, _)| *more).collect();
@@ -394,7 +396,7 @@ async fn big_listings_arrive_in_chunks() {
     // An empty folder is one empty, final chunk.
     let empty = sb.data().join("empty");
     std::fs::create_dir(&empty).unwrap();
-    let chunks = conn.list(s(&empty)).await.unwrap();
+    let chunks = conn.list(&s(&empty)).await.unwrap();
     assert_eq!(chunks.len(), 1);
     assert!(!chunks[0].0 && chunks[0].1.is_empty());
     agent.stop().await;
@@ -409,9 +411,9 @@ async fn ten_thousand_entries_list_quickly() {
         std::fs::write(dir.join(format!("photo-{i:05}.jpg")), b"x").unwrap();
     }
     // Warm the cache once, then time it.
-    conn.list_all(s(&dir)).await;
+    conn.list_all(&s(&dir)).await;
     let start = Instant::now();
-    let entries = conn.list_all(s(&dir)).await;
+    let entries = conn.list_all(&s(&dir)).await;
     let elapsed = start.elapsed();
     assert_eq!(entries.len(), 10_000);
     eprintln!("listing 10,000 entries took {elapsed:?}");
@@ -429,7 +431,7 @@ async fn range_reads() {
     let p = s(&file);
 
     // Whole file.
-    let (started, got) = conn.read_range(p, 0, None).await.unwrap();
+    let (started, got) = conn.read_range(&p, 0, None).await.unwrap();
     assert_eq!((started.size, started.length), (1_000_000, 1_000_000));
     assert!(started.mtime_ms.is_some());
     assert!(got.complete);
@@ -444,7 +446,7 @@ async fn range_reads() {
         (999_999, 1),
         (123_456, 7),
     ] {
-        let (started, got) = conn.read_range(p, offset, Some(length)).await.unwrap();
+        let (started, got) = conn.read_range(&p, offset, Some(length)).await.unwrap();
         assert_eq!(started.length, length);
         assert_eq!(got.content_length, Some(length));
         let o = offset as usize;
@@ -452,25 +454,29 @@ async fn range_reads() {
     }
 
     // Open-ended from an offset, and a length longer than what's left.
-    let (started, got) = conn.read_range(p, 999_000, None).await.unwrap();
+    let (started, got) = conn.read_range(&p, 999_000, None).await.unwrap();
     assert_eq!(started.length, 1000);
     assert_eq!(got.bytes, &data[999_000..]);
-    let (started, got) = conn.read_range(p, 999_990, Some(5000)).await.unwrap();
+    let (started, got) = conn.read_range(&p, 999_990, Some(5000)).await.unwrap();
     assert_eq!(started.length, 10);
     assert_eq!(got.bytes, &data[999_990..]);
 
     // Exactly at EOF: nothing to send.
-    let (started, got) = conn.read_range(p, 1_000_000, None).await.unwrap();
+    let (started, got) = conn.read_range(&p, 1_000_000, None).await.unwrap();
     assert_eq!(started.length, 0);
     assert!(got.bytes.is_empty());
     assert!(got.complete);
 
     // Out of range.
-    let err = conn.read_range(p, 1_000_001, None).await.err().unwrap();
+    let err = conn.read_range(&p, 1_000_001, None).await.err().unwrap();
     assert_eq!(err.code, ErrorCode::RangeNotSatisfiable);
 
     // Other failures come back as errors, not uploads.
-    let err = conn.read_range(s(&sb.data()), 0, None).await.err().unwrap();
+    let err = conn
+        .read_range(&s(&sb.data()), 0, None)
+        .await
+        .err()
+        .unwrap();
     assert_eq!(err.code, ErrorCode::IsADirectory);
     let err = conn
         .read_range(&format!("{}/nope", s(&sb.data())), 0, None)
@@ -488,7 +494,7 @@ async fn range_reads() {
     // An empty file.
     let empty = sb.data().join("empty.bin");
     std::fs::write(&empty, b"").unwrap();
-    let (started, got) = conn.read_range(s(&empty), 0, None).await.unwrap();
+    let (started, got) = conn.read_range(&s(&empty), 0, None).await.unwrap();
     assert_eq!((started.size, started.length), (0, 0));
     assert!(got.bytes.is_empty());
     agent.stop().await;
@@ -503,7 +509,7 @@ async fn many_seeks_in_a_row() {
     for i in 0..40u64 {
         let offset = (i * 97_003) % 3_900_000;
         let (_, got) = conn
-            .read_range(s(&file), offset, Some(50_000))
+            .read_range(&s(&file), offset, Some(50_000))
             .await
             .unwrap();
         let o = offset as usize;
@@ -520,13 +526,13 @@ async fn a_slow_read_does_not_block_listing_and_can_be_cancelled() {
     std::fs::write(&file, vec![7u8; 32 << 20]).unwrap();
     hub.shared.chunk_delay_ms.store(40, Ordering::SeqCst);
 
-    let (read_id, pending) = conn.start_read(s(&file), 0, None);
+    let (read_id, pending) = conn.start_read(&s(&file), 0, None);
     let started = conn.next_frame().await;
     assert_eq!(started.id, read_id);
 
     // Listing is answered while the upload is still going.
     let t = Instant::now();
-    let entries = conn.list_all(s(&sb.data())).await;
+    let entries = conn.list_all(&s(&sb.data())).await;
     assert!(entries.iter().any(|e| e.name == "huge.bin"));
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     assert!(pending.progress.load(Ordering::SeqCst) < 32 << 20);
@@ -543,7 +549,7 @@ async fn a_slow_read_does_not_block_listing_and_can_be_cancelled() {
     assert!(seen_at_cancel < 32 << 20);
 
     // The connection is still healthy afterwards.
-    assert!(conn.stat(s(&file)).await.is_ok());
+    assert!(conn.stat(&s(&file)).await.is_ok());
     agent.stop().await;
 }
 
@@ -554,7 +560,7 @@ async fn a_reused_request_id_is_rejected_without_disturbing_the_first() {
     std::fs::write(&file, vec![1u8; 8 << 20]).unwrap();
     hub.shared.chunk_delay_ms.store(30, Ordering::SeqCst);
 
-    let (read_id, pending) = conn.start_read(s(&file), 0, None);
+    let (read_id, pending) = conn.start_read(&s(&file), 0, None);
     let started = conn.next_frame().await;
     assert_eq!(started.id, read_id);
 
@@ -562,7 +568,7 @@ async fn a_reused_request_id_is_rejected_without_disturbing_the_first() {
     conn.send(ToAgent::Msg(HubMessage::Request(RequestFrame {
         id: read_id,
         request: AgentRequest::Stat {
-            path: s(&sb.data()).to_string(),
+            path: s(&sb.data()),
         },
     })));
     let rejected = conn.next_frame().await;
@@ -589,13 +595,13 @@ async fn hub_that_no_longer_wants_the_bytes_gets_no_error() {
     // No transfer is registered, so the fake hub answers 410.
     let id = conn.start(AgentRequest::ReadRange {
         transfer_id: "unknown".into(),
-        path: s(&file).into(),
+        path: s(&file),
         offset: 0,
         length: None,
     });
     let frames = conn.collect(id).await;
     assert_eq!(frames.len(), 1);
-    assert!(conn.stat(s(&file)).await.is_ok());
+    assert!(conn.stat(&s(&file)).await.is_ok());
     agent.stop().await;
 }
 

@@ -922,8 +922,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // The OS temp folder is a link on a Mac (`/var` is `/private/var`):
         // the rules hold for the path as written and as resolved.
-        let home = dir.path().to_str().unwrap().to_string();
-        let guard = force_policy_for_tests(dir.path(), false);
+        let wire = |p: &Path| {
+            crate::paths::native_to_wire(crate::paths::Flavor::CURRENT, p.to_str().unwrap())
+                .unwrap()
+        };
+        let home = wire(dir.path());
+        let guard = force_policy_for_tests(Path::new(&home), false);
         let docs = format!("{home}/Documents/a.txt");
         assert_eq!(
             check_wire(&docs).unwrap_err().code,
