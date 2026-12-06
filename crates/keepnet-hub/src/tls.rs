@@ -14,10 +14,11 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -27,8 +28,16 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the certificate files are checked for changes.
 pub const RELOAD_POLL: Duration = Duration::from_secs(30);
 
-/// Handshaken connections waiting for `accept()`. Bounded so a flood of
-/// clients can't pile up finished sockets; the handshake tasks wait for room.
+/// How many handshakes may run at once. The accept loop takes a permit before
+/// it accepts a connection and a handshake task holds it until the handshake
+/// is done and its stream is handed over, so a flood of clients waits in the
+/// kernel's accept backlog instead of piling up tasks and memory here.
+pub const MAX_HANDSHAKES: usize = 256;
+
+/// Capacity of the queue of finished handshakes that axum hasn't taken yet.
+/// When it is full, handshake tasks wait for room (keeping their permit), so
+/// finished sockets waiting in memory never exceed this plus
+/// [`MAX_HANDSHAKES`].
 const READY_QUEUE: usize = 128;
 
 /// The `ring` crypto provider, used explicitly instead of the process-wide
@@ -123,11 +132,18 @@ pub struct TlsServer {
     resolver: Arc<CertResolver>,
     acceptor: TlsAcceptor,
     paths: TlsConfig,
+    /// The state of the files just before [`TlsServer::load`] read them: the
+    /// reloader's baseline, so a renewal that lands during startup is noticed.
+    loaded: FileStamp,
+    /// Reloads that failed, for tests.
+    failed_reloads: AtomicU64,
 }
 
 impl TlsServer {
     /// Loads the certificate (an error here fails hub startup).
     pub fn load(paths: &TlsConfig) -> Result<Self> {
+        // Before reading: a file replaced after this point differs from it.
+        let loaded = FileStamp::of(paths);
         let certified = load_certified_key(&paths.cert, &paths.key)?;
         let resolver = Arc::new(CertResolver::new(certified));
         let mut config = ServerConfig::builder_with_provider(ring_provider())
@@ -142,15 +158,29 @@ impl TlsServer {
             resolver,
             acceptor: TlsAcceptor::from(Arc::new(config)),
             paths: paths.clone(),
+            loaded,
+            failed_reloads: AtomicU64::new(0),
         })
     }
 
     /// Re-reads the files and swaps the certificate in. On error the old
     /// certificate stays in place.
     pub fn reload(&self) -> Result<()> {
-        let next = load_certified_key(&self.paths.cert, &self.paths.key)?;
-        self.resolver.swap(next);
-        Ok(())
+        match load_certified_key(&self.paths.cert, &self.paths.key) {
+            Ok(next) => {
+                self.resolver.swap(next);
+                Ok(())
+            }
+            Err(e) => {
+                self.failed_reloads.fetch_add(1, Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    }
+
+    /// The state of the files when the certificate was first loaded.
+    pub fn loaded_stamp(&self) -> &FileStamp {
+        &self.loaded
     }
 
     /// The files this server reloads from.
@@ -184,16 +214,19 @@ impl FileStamp {
     }
 }
 
-/// Polls the certificate files every `every` and reloads when they change.
-/// A failed reload keeps the old certificate, logs why, and waits for the
-/// files to change again. Stops when `shutdown` is cancelled.
+/// Polls the certificate files every `every` and reloads when they change,
+/// starting from the state they were in when the server loaded them. A failed
+/// reload keeps the old certificate, logs why, and is retried on every poll
+/// until it works (the files may only be half written, or briefly unreadable).
+/// Stops when `shutdown` is cancelled.
 pub fn spawn_reloader(
     server: Arc<TlsServer>,
     every: Duration,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut seen = FileStamp::of(server.paths());
+        let mut seen = server.loaded_stamp().clone();
+        let mut failed = false;
         let mut tick = tokio::time::interval(every);
         tick.tick().await; // the first tick is immediate
         loop {
@@ -201,16 +234,30 @@ pub fn spawn_reloader(
                 _ = shutdown.cancelled() => return,
                 _ = tick.tick() => {}
             }
+            // Stamp before reading, so a change during the read is seen next time.
             let now = FileStamp::of(server.paths());
-            if now == seen {
+            if now == seen && !failed {
                 continue;
             }
             seen = now;
             match server.reload() {
+                Ok(()) if failed => {
+                    failed = false;
+                    tracing::info!(
+                        "reloaded the TLS certificate (the earlier failure is resolved)"
+                    );
+                }
                 Ok(()) => tracing::info!("reloaded the TLS certificate (the files changed)"),
-                Err(e) => tracing::error!(
-                    "the TLS certificate files changed but reloading failed; still serving the previous certificate: {e:#}"
-                ),
+                Err(e) if failed => {
+                    tracing::debug!("the TLS certificate reload failed again: {e:#}")
+                }
+                Err(e) => {
+                    failed = true;
+                    tracing::error!(
+                        "the TLS certificate files changed but reloading failed; still serving the previous certificate (retrying every {}s): {e:#}",
+                        every.as_secs().max(1)
+                    );
+                }
             }
         }
     })
@@ -379,7 +426,8 @@ impl TlsListener {
     fn new(listener: TcpListener, acceptor: TlsAcceptor) -> Self {
         let local_addr = listener.local_addr();
         let (tx, ready) = mpsc::channel(READY_QUEUE);
-        let acceptor_task = tokio::spawn(accept_loop(listener, acceptor, tx));
+        let permits = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+        let acceptor_task = tokio::spawn(accept_loop(listener, acceptor, tx, permits));
         Self {
             local_addr,
             ready,
@@ -400,8 +448,13 @@ async fn accept_loop(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     tx: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
+    permits: Arc<Semaphore>,
 ) {
     loop {
+        // Wait for room before accepting: excess clients queue in the kernel.
+        let Ok(permit) = permits.clone().acquire_owned().await else {
+            return;
+        };
         let (tcp, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
@@ -412,6 +465,7 @@ async fn accept_loop(
         let acceptor = acceptor.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
+            let _permit = permit; // released when the handshake task ends
             match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
                 Ok(Ok(stream)) => {
                     let _ = tx.send((stream, peer)).await;
@@ -520,26 +574,32 @@ mod tests {
         assert!(e.contains("doesn't match"), "{e}");
     }
 
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tls")
+            .join(name)
+    }
+
     #[test]
-    fn accepts_pkcs1_and_sec1_keys() {
-        // Shape check only: rcgen emits PKCS#8; the PEM parser picks the
-        // other two by their labels, and an unsupported body is an error
-        // that names the key file rather than a silent skip.
-        let dir = tempfile::tempdir().unwrap();
-        let good = write_pems(dir.path(), &["localhost"]);
-        for label in ["RSA PRIVATE KEY", "EC PRIVATE KEY"] {
-            let p = dir.path().join("k.pem");
-            std::fs::write(
-                &p,
-                format!("-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n"),
-            )
-            .unwrap();
-            let e = format!("{:#}", load_certified_key(&good.cert, &p).err().unwrap());
+    fn loads_pkcs1_and_sec1_keys() {
+        // Real keys in the two legacy encodings (rcgen only writes PKCS#8).
+        for (cert, key) in [
+            ("rsa-pkcs1.crt", "rsa-pkcs1.key"),
+            ("ec-sec1.crt", "ec-sec1.key"),
+        ] {
+            let pem = std::fs::read_to_string(fixture(key)).unwrap();
             assert!(
-                e.contains("k.pem") && !e.contains("no PEM private key"),
-                "{label}: {e}"
+                pem.contains("BEGIN RSA PRIVATE KEY") || pem.contains("BEGIN EC PRIVATE KEY"),
+                "{key} isn't a PKCS#1 or SEC1 key"
             );
+            load_certified_key(&fixture(cert), &fixture(key))
+                .unwrap_or_else(|e| panic!("{key}: {e:#}"));
         }
+        // Each key belongs to its own certificate only.
+        let e = load_certified_key(&fixture("rsa-pkcs1.crt"), &fixture("ec-sec1.key"))
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").contains("doesn't match"), "{e:#}");
     }
 
     #[test]
@@ -590,6 +650,75 @@ mod tests {
             .await
             .expect("reloader stops")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_reloader_notices_a_change_made_after_the_load() {
+        // A renewal that lands between the load and the reloader's start (a
+        // slow startup) must not be swallowed by a late baseline.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_pems(dir.path(), &["localhost"]);
+        let server = Arc::new(TlsServer::load(&paths).unwrap());
+        let first = server.resolver.current.read().unwrap().cert[0].clone();
+        assert_eq!(*server.loaded_stamp(), FileStamp::of(&paths));
+
+        write_pems(dir.path(), &["localhost", "renewed.example.lan"]);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = spawn_reloader(server.clone(), Duration::from_millis(20), stop.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while server.resolver.current.read().unwrap().cert[0] == first {
+            assert!(std::time::Instant::now() < deadline, "no reload");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+        task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_reload_is_retried_until_it_works() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_pems(dir.path(), &["localhost"]);
+        let server = Arc::new(TlsServer::load(&paths).unwrap());
+        let first = server.resolver.current.read().unwrap().cert[0].clone();
+
+        // The new pair arrives with a key nobody can read yet. Only the
+        // permissions change later, not the mtime or size, so the files'
+        // stamp stays the same while the reloader keeps failing.
+        let next = dir.path().join("next");
+        std::fs::create_dir(&next).unwrap();
+        let staged = write_pems(&next, &["localhost", "renewed.example.lan"]);
+        std::fs::set_permissions(&staged.key, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&staged.key).is_ok() {
+            return; // running as root: permissions don't stop it
+        }
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = spawn_reloader(server.clone(), Duration::from_millis(20), stop.clone());
+        std::fs::rename(&staged.key, &paths.key).unwrap();
+        std::fs::rename(&staged.cert, &paths.cert).unwrap();
+
+        // Several failures with no further change to the files.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while server.failed_reloads.load(Ordering::Relaxed) < 4 {
+            assert!(std::time::Instant::now() < deadline, "no retries");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(server.resolver.current.read().unwrap().cert[0], first);
+
+        std::fs::set_permissions(&paths.key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while server.resolver.current.read().unwrap().cert[0] == first {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the failed reload was never retried"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+        task.await.unwrap();
     }
 
     #[test]

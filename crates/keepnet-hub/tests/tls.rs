@@ -52,8 +52,14 @@ fn client_config(pems: &[&str]) -> ClientConfig {
 }
 
 fn https_client(pems: &[&str]) -> reqwest::Client {
+    https_client_from(pems, None)
+}
+
+/// Like [`https_client`], with the connection's source address pinned.
+fn https_client_from(pems: &[&str], local: Option<std::net::IpAddr>) -> reqwest::Client {
     reqwest::Client::builder()
         .tls_backend_preconfigured(client_config(pems))
+        .local_address(local)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(HTTP_TIMEOUT)
         .no_proxy()
@@ -274,22 +280,91 @@ async fn setup_and_login_over_https_set_secure_cookies() {
         }
     }
 
-    // The client's address (connect info) reaches the handlers over TLS:
-    // repeated failures are throttled, as they are over plain http.
+    h.shutdown().await;
+}
+
+/// The client's real address (connect info) must reach the handlers over TLS.
+/// Failed logins are throttled per client address and per username; with
+/// distinct usernames only the address can be what the throttle keys on. If
+/// the address were lost, every client would share one "unknown" bucket and
+/// the second client below would be throttled too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_throttling_sees_each_clients_own_address_over_tls() {
+    // Linux (and the CI runners' loopback) accepts any 127.x.y.z locally.
+    let a = std::net::IpAddr::from([127, 0, 0, 1]);
+    let b = std::net::IpAddr::from([127, 0, 0, 2]);
+    let h = TlsHub::start().await;
+    let setup = csrf(h.http.post(h.url(routes::SETUP)))
+        .json(&json!({"username": "owner", "password": PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), 200, "setup");
+
+    let from_a = https_client_from(&[&h.ca_pem], Some(a));
+    let from_b = https_client_from(&[&h.ca_pem], Some(b));
+    let fail = |client: &reqwest::Client, user: String| {
+        let req = csrf(client.post(h.url(routes::LOGIN)))
+            .json(&json!({"username": user, "password": "wrong wrong wrong"}));
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+
+    // Client A fails with a different username each time, until throttled.
     let mut codes = Vec::new();
-    for _ in 0..6 {
-        let r = csrf(h.http.post(h.url(routes::LOGIN)))
-            .json(&json!({"username": "owner", "password": "wrong wrong wrong"}))
-            .send()
-            .await
-            .unwrap();
-        codes.push(r.status().as_u16());
+    for i in 0..8 {
+        codes.push(fail(&from_a, format!("a-user-{i}")).await);
     }
     assert!(
         codes.contains(&429),
         "failed logins weren't throttled over TLS: {codes:?}"
     );
+    assert_eq!(
+        fail(&from_a, "a-fresh-user".into()).await,
+        429,
+        "client A is still throttled under a new username"
+    );
+
+    // Client B, a different address, is untouched.
+    assert_eq!(
+        fail(&from_b, "b-user".into()).await,
+        401,
+        "client B was throttled for client A's failures: its address was lost"
+    );
     h.shutdown().await;
+}
+
+/// Certificates and keys in the two older private-key encodings, PKCS#1
+/// (RSA) and SEC1 (EC), serve a real TLS handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pkcs1_and_sec1_keys_serve_https() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+    for (cert, key) in [
+        ("rsa-pkcs1.crt", "rsa-pkcs1.key"),
+        ("ec-sec1.crt", "ec-sec1.key"),
+    ] {
+        let paths = TlsConfig {
+            cert: fixtures.join(cert),
+            key: fixtures.join(key),
+        };
+        let pem = std::fs::read_to_string(&paths.cert).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut config = Config::for_tests(data.path());
+        config.public_url = "https://hub.example.lan".into();
+        config.tls = Some(paths);
+        let hub = within(30, "the hub to start", start(config))
+            .await
+            .unwrap_or_else(|e| panic!("{key}: {e:#}"));
+
+        let conn = tls_connect(hub.addr, &[&pem]).await;
+        assert_eq!(peer_cert(&conn), der_of(&pem), "{cert}");
+        let resp = https_client(&[&pem])
+            .get(format!("https://{}{}", hub.addr, routes::SESSION))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("{key}: {e:#}"));
+        assert_eq!(resp.status(), 200, "{key}");
+        within(30, "the hub to shut down", hub.shutdown()).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -623,8 +698,15 @@ async fn healthcheck_against_tls_plain_and_dead_hubs() {
     assert_eq!(code, 0, "healthcheck against the plain hub: {err}");
     within(30, "the hub to shut down", hub.shutdown()).await;
 
-    // Nothing listening any more.
+    // Nothing listening. A socket that is bound but never listens keeps the
+    // port reserved, so no parallel test can pick it up (reusing the hub's
+    // freed port was flaky) and connecting is refused.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let dead = reserved.local_addr().unwrap();
+    let env = env_for(dead, None, data.path());
     let (code, err) = run_hub(&["healthcheck"], &env).await;
+    drop(reserved);
     assert_eq!(code, 1);
     assert!(
         err.contains("unhealthy") && err.contains("connect"),
