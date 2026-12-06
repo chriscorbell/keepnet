@@ -12,10 +12,14 @@
 mod common;
 
 use common::transfers::*;
-use keepnet_proto::api::{TransferItemStatus, TransferState};
+use keepnet_proto::api::{TransferItemStatus, TransferJob, TransferState};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::Duration;
+
+fn item(job: &TransferJob, i: usize) -> &keepnet_proto::api::TransferItem {
+    &job.items[i]
+}
 
 const KIB: usize = 1024;
 const SIZE: usize = 4 * 1024 * KIB;
@@ -442,5 +446,291 @@ async fn the_hub_restart_helper_brings_both_agents_back() {
     assert_eq!(p.node_id("node-b").await, b);
     assert!(p.hub.hub.state().agents.is_online(&a));
     assert!(p.hub.hub.state().agents.is_online(&b));
+    p.stop().await;
+}
+
+// --- Finishing is never done twice --------------------------------------------
+
+/// What the database looked like if the hub had died after the destination
+/// finished every item of the job but before the answers were saved: the job
+/// and its items running, the stage still marked open and "finishing".
+fn forget_the_finish(data: &std::path::Path, job: &str) {
+    edit_db(
+        data,
+        &format!(
+            "UPDATE transfer_jobs SET state='running', finished_at=NULL WHERE id='{job}'; \
+             UPDATE transfer_items SET status='running', dest=NULL, stage_open=1, finishing=1 \
+             WHERE job_id='{job}';"
+        ),
+    );
+}
+
+/// A destination with old versions of the names the job copies, and a
+/// source with a file and a small tree.
+fn crash_setup(p: &Pair) {
+    put(&p.files_a, "doc.txt", &pattern(30_000, 21));
+    put(&p.files_a, "tree/one.txt", &pattern(1_000, 22));
+    put(&p.files_a, "tree/sub/two.bin", &pattern(70_000, 23));
+    put(&p.files_a, "tree/zero.bin", b"");
+    set_mtime(&p.da("doc.txt"), stamp(10));
+    set_mtime(&p.da("tree/one.txt"), stamp(20));
+    set_mtime(&p.da("tree/sub/two.bin"), stamp(30));
+    set_mtime(&p.da("tree/zero.bin"), stamp(35));
+    set_mtime(&p.da("tree/sub"), stamp(40));
+    set_mtime(&p.da("tree"), stamp(50));
+    put(&p.files_b, "inbox/doc.txt", b"the old document");
+    put(&p.files_b, "inbox/tree/old.txt", b"the old tree");
+}
+
+/// The hub crashes after the destination moved a copy into place. On the
+/// next start the item finishes by asking again: the destination answers with
+/// the copy it made. Nothing is replaced twice (that would trash the good
+/// copy and leave an empty one), no numbered name appears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_after_the_finish_changes_nothing_on_replace() {
+    let p = Pair::start().await;
+    crash_setup(&p);
+    let created = p
+        .start_job("copy", &["doc.txt", "tree"], "inbox", Some("replace"))
+        .await;
+    p.wait_done(&created.id).await;
+    let inbox = p.db("inbox");
+    let before = snapshot(&inbox);
+    assert_eq!(before["doc.txt"].len, 30_000);
+    let trashed = p.trash_items("node-b").await.len();
+    assert_eq!(trashed, 2, "the two old items went to the trash once");
+
+    let id = created.id.clone();
+    let p = p
+        .restart_hub_with(|_| {}, |data| forget_the_finish(data, &id), true)
+        .await;
+    let job = p.wait_done(&id).await;
+    for it in &job.items {
+        assert_eq!(it.status, TransferItemStatus::Done, "{it:?}");
+        assert!(it.dest.is_some(), "{it:?}");
+    }
+    assert_eq!(
+        item(&job, 0).dest.as_deref(),
+        Some(p.pb("inbox/doc.txt").as_str())
+    );
+    assert_eq!(
+        item(&job, 1).dest.as_deref(),
+        Some(p.pb("inbox/tree").as_str())
+    );
+    let after = snapshot(&inbox);
+    assert_same_content(&before, &after, "the destination");
+    assert_same_mtimes(&before, &after, "the destination");
+    assert_eq!(names_in(&inbox), ["doc.txt", "tree"]);
+    assert!(stages(&inbox).is_empty(), "{:?}", stages(&inbox));
+    assert_eq!(
+        p.trash_items("node-b").await.len(),
+        trashed,
+        "nothing more was trashed"
+    );
+    p.stop().await;
+}
+
+/// Same crash with `keep_both`: the numbered copies stay the only ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_after_the_finish_changes_nothing_on_keep_both() {
+    let p = Pair::start().await;
+    crash_setup(&p);
+    let created = p
+        .start_job("copy", &["doc.txt", "tree"], "inbox", Some("keep_both"))
+        .await;
+    let job = p.wait_done(&created.id).await;
+    assert_eq!(
+        item(&job, 0).dest.as_deref(),
+        Some(p.pb("inbox/doc (1).txt").as_str())
+    );
+    assert_eq!(
+        item(&job, 1).dest.as_deref(),
+        Some(p.pb("inbox/tree (1)").as_str())
+    );
+    let inbox = p.db("inbox");
+    let before = snapshot(&inbox);
+
+    let id = created.id.clone();
+    let p = p
+        .restart_hub_with(|_| {}, |data| forget_the_finish(data, &id), true)
+        .await;
+    let job = p.wait_done(&id).await;
+    assert_eq!(
+        item(&job, 0).dest.as_deref(),
+        Some(p.pb("inbox/doc (1).txt").as_str())
+    );
+    assert_eq!(
+        item(&job, 1).dest.as_deref(),
+        Some(p.pb("inbox/tree (1)").as_str())
+    );
+    assert_same_content(&before, &snapshot(&inbox), "the destination");
+    assert_eq!(
+        names_in(&inbox),
+        ["doc (1).txt", "doc.txt", "tree", "tree (1)"]
+    );
+    assert!(stages(&inbox).is_empty());
+    p.stop().await;
+}
+
+/// Same crash with `ask`, on a free name: the item must not run into a
+/// conflict with its own copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_after_the_finish_is_no_conflict_with_the_item_s_own_copy() {
+    let p = Pair::start().await;
+    crash_setup(&p);
+    std::fs::remove_file(p.db("inbox/doc.txt")).unwrap();
+    std::fs::remove_dir_all(p.db("inbox/tree")).unwrap();
+    let created = p
+        .start_job("copy", &["doc.txt", "tree"], "inbox", None)
+        .await;
+    p.wait_done(&created.id).await;
+    let inbox = p.db("inbox");
+    let before = snapshot(&inbox);
+
+    let id = created.id.clone();
+    let p = p
+        .restart_hub_with(|_| {}, |data| forget_the_finish(data, &id), true)
+        .await;
+    let job = p.wait_done(&id).await;
+    assert!(
+        job.items
+            .iter()
+            .all(|i| i.status == TransferItemStatus::Done && i.existing.is_none()),
+        "{job:#?}"
+    );
+    assert_same_content(&before, &snapshot(&inbox), "the destination");
+    p.stop().await;
+}
+
+/// A move whose copy is in place but whose source can't be reached (its node
+/// is offline) can be paused, resumed and restarted without ever opening the
+/// finished copy's stage again, and ends with the source in the trash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_waiting_to_trash_its_source_survives_pause_and_resume() {
+    let mut p = Pair::start().await;
+    let data = pattern(50_000, 31);
+    put(&p.files_a, "f.bin", &data);
+    set_mtime(&p.da("f.bin"), stamp(77));
+    std::fs::create_dir_all(p.db("inbox")).unwrap();
+    // Copy first (the source stays), then make the job look like a move that
+    // is about to trash its source.
+    let created = p
+        .start_job("copy", &["f.bin"], "inbox", Some("replace"))
+        .await;
+    p.wait_done(&created.id).await;
+    let before = snapshot(&p.db("inbox"));
+    p.a.stop_keeping_config().await;
+    let id = created.id.clone();
+    let p = p
+        .restart_hub_with(
+            |_| {},
+            |data| {
+                edit_db(
+                    data,
+                    &format!(
+                        "UPDATE transfer_jobs SET kind='move', state='running', finished_at=NULL \
+                         WHERE id='{id}'; \
+                         UPDATE transfer_items SET status='running' WHERE job_id='{id}';"
+                    ),
+                )
+            },
+            false,
+        )
+        .await;
+    common::agent::wait_online(&p.hub, &p.cookie, "node-b").await;
+    let job = p
+        .wait_job(&id, 30, "the job to wait for node-a", |j| {
+            j.state == TransferState::WaitingNode
+        })
+        .await;
+    assert_eq!(job.waiting_for.as_deref(), Some("node-a"), "{job:#?}");
+    assert_eq!(
+        item(&job, 0).dest.as_deref(),
+        Some(p.pb("inbox/f.bin").as_str())
+    );
+
+    // Pause and resume while it waits, then once more across a restart.
+    assert_eq!(p.pause(&id).await.state, TransferState::Paused);
+    p.resume(&id).await;
+    p.wait_job(&id, 30, "the job to wait again", |j| {
+        j.state == TransferState::WaitingNode
+    })
+    .await;
+    assert_eq!(p.pause(&id).await.state, TransferState::Paused);
+    let mut p = p.restart_hub_with(|_| {}, |_| {}, false).await;
+    common::agent::wait_online(&p.hub, &p.cookie, "node-b").await;
+    assert_eq!(p.job(&id).await.state, TransferState::Paused);
+    p.resume(&id).await;
+    p.wait_job(&id, 30, "the job to wait for node-a", |j| {
+        j.state == TransferState::WaitingNode
+    })
+    .await;
+    assert_eq!(std::fs::read(p.db("inbox/f.bin")).unwrap(), data);
+    assert!(stages(&p.db("inbox")).is_empty());
+    assert!(
+        p.da("f.bin").exists(),
+        "the source stays while node-a is away"
+    );
+
+    p.a.restart(&p.hub, &p.cookie).await;
+    let job = p.wait_done(&id).await;
+    let it = item(&job, 0);
+    assert_eq!(it.status, TransferItemStatus::Done, "{it:?}");
+    assert!(it.source_kept.is_none(), "{it:?}");
+    assert_same_content(&before, &snapshot(&p.db("inbox")), "the copy");
+    assert_eq!(names_in(&p.db("inbox")), ["f.bin"], "no second copy");
+    assert!(!p.da("f.bin").exists(), "the source went to the trash");
+    assert_eq!(p.trash_items("node-a").await.len(), 1);
+    assert!(
+        p.trash_items("node-b").await.is_empty(),
+        "the finished copy was not replaced"
+    );
+    p.stop().await;
+}
+
+/// The stage on the destination vanished (somebody removed it) after some
+/// files of a folder were verified. A retry copies those files again; it
+/// doesn't finish a tree that is missing them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vanished_stage_is_copied_again_on_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Pair::start().await;
+    put(&p.files_a, "proj/a-first.txt", &pattern(40_000, 41));
+    put(&p.files_a, "proj/b-locked.txt", &pattern(9_000, 42));
+    std::fs::set_permissions(
+        p.da("proj/b-locked.txt"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    if std::fs::read(p.da("proj/b-locked.txt")).is_ok() {
+        p.stop().await;
+        return;
+    }
+    let inbox = p.db("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let created = p.copy(&["proj"], "inbox").await;
+    let job = p.wait_finished(&created.id, 30).await;
+    assert_eq!(job.state, TransferState::Failed, "{job:#?}");
+    let stage = stages(&inbox).remove(0);
+    assert!(stage.join("a-first.txt").exists(), "one file was verified");
+
+    std::fs::set_permissions(
+        p.da("proj/b-locked.txt"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&stage).unwrap();
+    p.retry(&created.id).await;
+    let job = p.wait_done(&created.id).await;
+    assert_eq!(item(&job, 0).status, TransferItemStatus::Done, "{job:#?}");
+    assert_eq!(
+        std::fs::read(inbox.join("proj/a-first.txt")).unwrap(),
+        pattern(40_000, 41)
+    );
+    assert_eq!(
+        std::fs::read(inbox.join("proj/b-locked.txt")).unwrap(),
+        pattern(9_000, 42)
+    );
+    assert!(stages(&inbox).is_empty());
     p.stop().await;
 }

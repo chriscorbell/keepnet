@@ -50,7 +50,9 @@ use tokio_util::sync::CancellationToken;
 pub use errors::{Class, backoff, classify};
 pub use relay::{RELAY_CHUNK, RELAY_DEPTH};
 
-/// Finished jobs (done or cancelled) kept beyond the ones the API lists.
+/// Finished jobs (done, failed or cancelled) the hub keeps. Beyond that the
+/// oldest ones are forgotten; a failed one first has its partial copy
+/// removed from the destination.
 const KEEP_FINISHED: usize = 200;
 /// How often progress is written to the database while a job runs.
 const PERSIST_EVERY_MS: i64 = 2_000;
@@ -292,13 +294,15 @@ impl TransferJobs {
                 .then_with(|| b.id.cmp(&a.id))
         });
         let mut finished = 0;
-        jobs.retain(|j| {
-            if j.state.is_finished() {
+        jobs.retain(|j| match j.state {
+            // A failed job still holds its partial copy until the user
+            // retries, cancels or removes it: it never drops off the list.
+            TransferState::Failed => true,
+            s if s.is_finished() => {
                 finished += 1;
                 finished <= MAX_FINISHED_TRANSFERS
-            } else {
-                true
             }
+            _ => true,
         });
         jobs
     }
@@ -310,12 +314,16 @@ impl TransferJobs {
     pub async fn cancel(&self, state: &Shared, id: &str) -> Result<TransferJob, ErrorBody> {
         let rt = self.engine.find(state, id).await?;
         let mut ctl = rt.ctl.lock().await;
+        self.engine.still_listed(&rt)?;
         match rt.state() {
             TransferState::Done => return Err(conflict("The transfer already finished.")),
             TransferState::Cancelled => return Ok(rt.api()),
             _ => {}
         }
-        self.engine.cancel_locked(state, &rt, &mut ctl).await;
+        if !self.engine.cancel_locked(state, &rt, &mut ctl).await {
+            // It finished while the task was being stopped.
+            return Err(conflict("The transfer already finished."));
+        }
         drop(ctl);
         Ok(rt.api())
     }
@@ -323,12 +331,18 @@ impl TransferJobs {
     pub async fn pause(&self, state: &Shared, id: &str) -> Result<TransferJob, ErrorBody> {
         let rt = self.engine.find(state, id).await?;
         let mut ctl = rt.ctl.lock().await;
+        self.engine.still_listed(&rt)?;
         match rt.state() {
             s if s.is_finished() => return Err(conflict("The transfer already finished.")),
             TransferState::Paused => return Ok(rt.api()),
             _ => {}
         }
         Engine::stop_task(&mut ctl).await;
+        // The task may have reached its last word while it was stopped
+        // (done, failed): a finished job stays what it is.
+        if rt.state().is_finished() {
+            return Err(conflict("The transfer already finished."));
+        }
         rt.settle();
         rt.edit(|d| {
             d.state = TransferState::Paused;
@@ -344,6 +358,7 @@ impl TransferJobs {
     pub async fn resume(&self, state: &Shared, id: &str) -> Result<TransferJob, ErrorBody> {
         let rt = self.engine.find(state, id).await?;
         let mut ctl = rt.ctl.lock().await;
+        self.engine.still_listed(&rt)?;
         if rt.state() != TransferState::Paused {
             return Err(conflict("The transfer isn't paused."));
         }
@@ -360,6 +375,7 @@ impl TransferJobs {
     pub async fn retry(&self, state: &Shared, id: &str) -> Result<TransferJob, ErrorBody> {
         let rt = self.engine.find(state, id).await?;
         let mut ctl = rt.ctl.lock().await;
+        self.engine.still_listed(&rt)?;
         let was = rt.state();
         if !matches!(was, TransferState::Failed | TransferState::Cancelled) {
             return Err(conflict(
@@ -383,6 +399,7 @@ impl TransferJobs {
     ) -> Result<TransferJob, ErrorBody> {
         let rt = self.engine.find(state, id).await?;
         let mut ctl = rt.ctl.lock().await;
+        self.engine.still_listed(&rt)?;
         let changed = rt.edit(|d| {
             let mut changed = false;
             for (source, mode) in answers {
@@ -416,6 +433,7 @@ impl TransferJobs {
     pub async fn delete(&self, state: &Shared, id: &str) -> Result<(), ErrorBody> {
         let rt = self.engine.find(state, id).await?;
         let mut ctl = rt.ctl.lock().await;
+        self.engine.still_listed(&rt)?;
         match rt.state() {
             TransferState::Done | TransferState::Cancelled => {}
             TransferState::Failed => {
@@ -441,9 +459,14 @@ impl TransferJobs {
             .collect();
         for rt in finished {
             let mut ctl = rt.ctl.lock().await;
+            if self.engine.still_listed(&rt).is_err() {
+                continue;
+            }
             match rt.state() {
                 TransferState::Done | TransferState::Cancelled => {}
-                TransferState::Failed => self.engine.cancel_locked(state, &rt, &mut ctl).await,
+                TransferState::Failed => {
+                    self.engine.cancel_locked(state, &rt, &mut ctl).await;
+                }
                 _ => continue,
             }
             self.engine.forget(state, &rt).await;
@@ -463,21 +486,36 @@ impl Engine {
             .ok_or_else(not_found)
     }
 
-    /// Reads the jobs a previous process left, once.
+    /// Fails with 404 when the job was forgotten (deleted, cleared or pruned)
+    /// while the caller waited for its `ctl`: such a job must not be
+    /// changed, let alone restarted.
+    fn still_listed(&self, rt: &Arc<JobRt>) -> Result<(), ErrorBody> {
+        let listed = self
+            .jobs
+            .lock()
+            .expect("jobs poisoned")
+            .get(&rt.id)
+            .is_some_and(|known| Arc::ptr_eq(known, rt));
+        if listed { Ok(()) } else { Err(not_found()) }
+    }
+
+    /// Reads the jobs a previous process left, once. A read that fails is
+    /// tried again the next time (until then no saved job is visible).
     async fn load(self: &Arc<Self>, state: &Shared) {
-        self.loaded
-            .get_or_init(|| async {
+        let loaded = self
+            .loaded
+            .get_or_try_init(|| async {
                 let loaded = match state.db.call(store::load_jobs).await {
                     Ok(jobs) => jobs,
                     Err(e) => {
                         tracing::error!("transfers: reading saved jobs failed: {e}");
-                        return;
+                        return Err(());
                     }
                 };
                 if let Ok(rows) = state.db.call(|c| store::cleanup_rows(c)).await
                     && !rows.is_empty()
                 {
-                    self.cleanup_due.store(true, Ordering::Relaxed);
+                    self.cleanup_due.store(true, Ordering::SeqCst);
                 }
                 for data in loaded {
                     let rt = JobRt::new(data);
@@ -492,8 +530,10 @@ impl Engine {
                         self.start_task(state, &rt, &mut ctl).await;
                     }
                 }
+                Ok(())
             })
             .await;
+        let _ = loaded;
     }
 
     /// Starts the job's task unless one is already going to pick up the work.
@@ -566,8 +606,19 @@ impl Engine {
     /// Cancels a job (the caller holds `ctl`): stops its task, marks what
     /// isn't done as cancelled and sends the destination what it needs to
     /// remove the partial data, now or when the node is back.
-    async fn cancel_locked(self: &Arc<Self>, state: &Shared, rt: &Arc<JobRt>, ctl: &mut Ctl) {
+    ///
+    /// Returns false (and changes nothing) when the job turned out to be done
+    /// while its task was being stopped.
+    async fn cancel_locked(
+        self: &Arc<Self>,
+        state: &Shared,
+        rt: &Arc<JobRt>,
+        ctl: &mut Ctl,
+    ) -> bool {
         Self::stop_task(ctl).await;
+        if rt.state() == TransferState::Done {
+            return false;
+        }
         rt.live.store(0, Ordering::Relaxed);
         let (ended, stages, audit_job) = rt.edit(|d| {
             let mut ended = Vec::new();
@@ -597,32 +648,43 @@ impl Engine {
             d.finished_at_ms = Some(now_ms());
             (ended, stages, trail::JobFacts::of(d))
         });
-        if !stages.is_empty() {
-            let node = rt.view(|d| d.dest_node_id.clone());
-            let now = now_ms();
-            let rows = stages.clone();
-            let saved = state
-                .db
-                .call(move |c| {
-                    for (rid, path) in &rows {
-                        store::add_cleanup(c, rid, &node, path, now)?;
-                    }
-                    Ok(())
-                })
-                .await;
-            if let Err(e) = saved {
-                tracing::error!("transfers: could not queue the cleanup: {e}");
-            }
-            self.cleanup_due.store(true, Ordering::Relaxed);
-        }
+        let node = rt.view(|d| d.dest_node_id.clone());
+        self.queue_stages(state, &node, stages).await;
         self.persist(state, rt).await;
         for item in &ended {
             trail::item_end(state, &audit_job, item).await;
         }
-        if !stages.is_empty() {
-            let (engine, state) = (self.clone(), state.clone());
-            tokio::spawn(async move { engine.run_cleanup(&state).await });
+        self.prune(state).await;
+        true
+    }
+
+    /// Remembers stages to remove from the destination node (now if it is
+    /// online, otherwise when it is back).
+    async fn queue_stages(
+        self: &Arc<Self>,
+        state: &Shared,
+        node: &str,
+        stages: Vec<(String, String)>,
+    ) {
+        if stages.is_empty() {
+            return;
         }
+        let (node, now) = (node.to_string(), now_ms());
+        let saved = state
+            .db
+            .call(move |c| {
+                for (rid, path) in &stages {
+                    store::add_cleanup(c, rid, &node, path, now)?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = saved {
+            tracing::error!("transfers: could not queue the cleanup: {e}");
+        }
+        self.cleanup_due.store(true, Ordering::SeqCst);
+        let (engine, state) = (self.clone(), state.clone());
+        tokio::spawn(async move { engine.run_cleanup(&state).await });
     }
 
     /// Puts failed (or, after a cancel, all unfinished) work back.
@@ -651,6 +713,9 @@ impl Engine {
                     item.partial = 0;
                     item.dirs_made = false;
                     item.stage_open = false;
+                    item.finishing = false;
+                    item.dest = None;
+                    item.source_kept = None;
                     item.receive_id = random_token(18);
                 }
                 touched.push((item.idx, all));
@@ -689,15 +754,22 @@ impl Engine {
         }
     }
 
-    /// Keeps the number of finished jobs bounded.
-    pub async fn prune(&self, state: &Shared) {
+    /// Keeps the number of finished jobs bounded: the ones that finished
+    /// longest ago are forgotten, and a failed one first has its partial
+    /// copy removed from the destination.
+    pub async fn prune(self: &Arc<Self>, state: &Shared) {
         let mut finished: Vec<(i64, String)> = self
             .jobs
             .lock()
             .expect("jobs poisoned")
             .values()
-            .filter(|rt| matches!(rt.state(), TransferState::Done | TransferState::Cancelled))
-            .map(|rt| (rt.view(|d| d.created_at_ms), rt.id.clone()))
+            .filter(|rt| rt.state().is_finished())
+            .map(|rt| {
+                (
+                    rt.view(|d| d.finished_at_ms.unwrap_or(d.created_at_ms)),
+                    rt.id.clone(),
+                )
+            })
             .collect();
         if finished.len() <= KEEP_FINISHED {
             return;
@@ -706,57 +778,104 @@ impl Engine {
         let excess = finished.len() - KEEP_FINISHED;
         for (_, id) in finished.into_iter().take(excess) {
             let rt = self.jobs.lock().expect("jobs poisoned").get(&id).cloned();
-            if let Some(rt) = rt {
-                self.forget(state, &rt).await;
+            let Some(rt) = rt else { continue };
+            // Not while someone is acting on it (a retry, say).
+            let Ok(mut ctl) = rt.ctl.try_lock() else {
+                continue;
+            };
+            if rt.state() == TransferState::Failed {
+                self.cancel_locked_quietly(state, &rt, &mut ctl).await;
             }
+            self.forget(state, &rt).await;
         }
     }
 
+    /// The part of cancelling a failed job that frees the destination: its
+    /// stages are queued for removal. (Nobody is told: the job is being
+    /// forgotten.)
+    async fn cancel_locked_quietly(
+        self: &Arc<Self>,
+        state: &Shared,
+        rt: &Arc<JobRt>,
+        _ctl: &mut Ctl,
+    ) {
+        let (node, stages) = rt.edit(|d| {
+            let mut stages = Vec::new();
+            for item in d.items.iter_mut().filter(|i| i.stage_open) {
+                stages.push((item.receive_id.clone(), item.target(&d.dest_dir)));
+                item.stage_open = false;
+            }
+            (d.dest_node_id.clone(), stages)
+        });
+        self.queue_stages(state, &node, stages).await;
+    }
+
     /// Removes stages that cancelled jobs left on nodes that were offline.
+    ///
+    /// `cleanup_due` means "there may be rows this run hasn't seen": it is
+    /// set when a stage is queued (and when rows are left that couldn't be
+    /// removed yet), and cleared here *before* the rows are read, so a stage
+    /// queued while a run is going is never lost: the run goes around again,
+    /// or (for a caller that found a run going) the next tick starts one.
     async fn run_cleanup(self: &Arc<Self>, state: &Shared) {
         if self.cleaning.swap(true, Ordering::SeqCst) {
+            self.cleanup_due.store(true, Ordering::SeqCst);
             return;
         }
-        let rows = state
-            .db
-            .call(|c| store::cleanup_rows(c))
-            .await
-            .unwrap_or_default();
-        let mut left = false;
-        for (receive_id, node_id, path) in rows {
-            if !state.agents.is_online(&node_id) {
-                left = true;
+        loop {
+            self.cleanup_due.store(false, Ordering::SeqCst);
+            let rows = state
+                .db
+                .call(|c| store::cleanup_rows(c))
+                .await
+                .unwrap_or_default();
+            let mut left = false;
+            for (receive_id, node_id, path) in rows {
+                if !state.agents.is_online(&node_id) {
+                    left = true;
+                    continue;
+                }
+                let abort = WriteRequest::ReceiveAbort {
+                    receive_id: receive_id.clone(),
+                    path,
+                };
+                let done = match crate::fileops::write_request(state, &node_id, abort).await {
+                    Ok(WriteResponse::Ack) => true,
+                    Ok(other) => {
+                        tracing::warn!(
+                            "transfers: unexpected answer to a stage cleanup: {other:?}"
+                        );
+                        true
+                    }
+                    Err(e) if e.code == ErrorCode::NotFound => true,
+                    // Nobody will ever be able to remove it: stop asking.
+                    Err(e) if classify(&e) == Class::Permanent => {
+                        tracing::warn!("transfers: giving up on removing a partial copy: {e}");
+                        true
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "transfers: removing a partial copy failed, will retry: {e}"
+                        );
+                        false
+                    }
+                };
+                if done {
+                    let rid = receive_id.clone();
+                    let _ = state.db.call(move |c| store::remove_cleanup(c, &rid)).await;
+                } else {
+                    left = true;
+                }
+            }
+            if self.cleanup_due.load(Ordering::SeqCst) {
+                // More was queued while this pass ran: read the rows again.
                 continue;
             }
-            let abort = WriteRequest::ReceiveAbort {
-                receive_id: receive_id.clone(),
-                path,
-            };
-            let done = match crate::fileops::write_request(state, &node_id, abort).await {
-                Ok(WriteResponse::Ack) => true,
-                Ok(other) => {
-                    tracing::warn!("transfers: unexpected answer to a stage cleanup: {other:?}");
-                    true
-                }
-                Err(e) if e.code == ErrorCode::NotFound => true,
-                // Nobody will ever be able to remove it: stop asking.
-                Err(e) if classify(&e) == Class::Permanent => {
-                    tracing::warn!("transfers: giving up on removing a partial copy: {e}");
-                    true
-                }
-                Err(e) => {
-                    tracing::debug!("transfers: removing a partial copy failed, will retry: {e}");
-                    false
-                }
-            };
-            if done {
-                let rid = receive_id.clone();
-                let _ = state.db.call(move |c| store::remove_cleanup(c, &rid)).await;
-            } else {
-                left = true;
+            if left {
+                self.cleanup_due.store(true, Ordering::SeqCst);
             }
+            break;
         }
-        self.cleanup_due.store(left, Ordering::Relaxed);
         self.cleaning.store(false, Ordering::SeqCst);
     }
 
@@ -784,7 +903,7 @@ impl Engine {
                     self.persist(state, &rt).await;
                 }
             }
-            if self.cleanup_due.load(Ordering::Relaxed) && !self.cleaning.load(Ordering::Relaxed) {
+            if self.cleanup_due.load(Ordering::SeqCst) && !self.cleaning.load(Ordering::Relaxed) {
                 let (engine, state) = (self.clone(), state.clone());
                 tokio::spawn(async move { engine.run_cleanup(&state).await });
             }

@@ -436,6 +436,20 @@ impl Pair {
     /// by themselves. Logs in again for a new cookie and waits until both
     /// nodes are back.
     pub async fn restart_hub(self, config: impl FnOnce(&mut Config)) -> Pair {
+        self.restart_hub_with(config, |_| {}, true).await
+    }
+
+    /// Like [`Pair::restart_hub`]. `between` runs while no hub is running,
+    /// with the data folder (the hub's database is `keepnet.db` in it): a
+    /// test can make the database look the way a crash at a precise moment
+    /// would have left it. With `wait_nodes` false the call returns without
+    /// waiting for the agents to reconnect (a test that keeps one offline).
+    pub async fn restart_hub_with(
+        self,
+        config: impl FnOnce(&mut Config),
+        between: impl FnOnce(&Path),
+        wait_nodes: bool,
+    ) -> Pair {
         let Pair {
             hub,
             a,
@@ -453,6 +467,7 @@ impl Pair {
         } = hub;
         let addr = running.addr;
         within(30, "the old hub to shut down", running.shutdown()).await;
+        between(data.path());
 
         let mut cfg = Config::for_tests(data.path());
         cfg.listen = addr;
@@ -490,9 +505,18 @@ impl Pair {
             files_a,
             files_b,
         };
-        pair.wait_nodes_online(60).await;
+        if wait_nodes {
+            pair.wait_nodes_online(60).await;
+        }
         pair
     }
+}
+
+/// Runs SQL on the hub's database (`keepnet.db` in `data`). Only while no hub
+/// is running on it.
+pub fn edit_db(data: &Path, sql: &str) {
+    let conn = rusqlite::Connection::open(data.join("keepnet.db")).expect("open the hub database");
+    conn.execute_batch(sql).expect("edit the hub database");
 }
 
 fn wire(root: &Path, rel: &str) -> String {

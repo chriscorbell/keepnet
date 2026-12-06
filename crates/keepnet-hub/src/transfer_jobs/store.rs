@@ -45,13 +45,14 @@ pub fn take_snapshot(d: &mut JobData) -> Snapshot {
 
 const ITEM_COLS: &str = "job_id, idx, source, name, kind, status, conflict, receive_id, stage_open, \
      dirs_made, scanned, size, mtime_ms, mode, dest, existing_json, bytes_total, bytes_done, \
-     partial_bytes, files_total, files_done, files_failed, left_out, source_kept_json, error_json, failures_json";
+     partial_bytes, files_total, files_done, files_failed, left_out, source_kept_json, error_json, failures_json, \
+     finishing";
 
 fn write_item(c: &Connection, job_id: &str, i: &ItemData) -> rusqlite::Result<()> {
     c.execute(
         &format!(
             "INSERT INTO transfer_items({ITEM_COLS}) VALUES \
-             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26) \
+             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27) \
              ON CONFLICT(job_id, idx) DO UPDATE SET source=excluded.source, name=excluded.name, \
              kind=excluded.kind, status=excluded.status, conflict=excluded.conflict, \
              receive_id=excluded.receive_id, stage_open=excluded.stage_open, \
@@ -61,7 +62,8 @@ fn write_item(c: &Connection, job_id: &str, i: &ItemData) -> rusqlite::Result<()
              bytes_done=excluded.bytes_done, partial_bytes=excluded.partial_bytes, files_total=excluded.files_total, \
              files_done=excluded.files_done, files_failed=excluded.files_failed, \
              left_out=excluded.left_out, source_kept_json=excluded.source_kept_json, \
-             error_json=excluded.error_json, failures_json=excluded.failures_json"
+             error_json=excluded.error_json, failures_json=excluded.failures_json, \
+             finishing=excluded.finishing"
         ),
         params![
             job_id,
@@ -94,6 +96,7 @@ fn write_item(c: &Connection, job_id: &str, i: &ItemData) -> rusqlite::Result<()
             } else {
                 serde_json::to_string(&i.failures).ok()
             },
+            i.finishing,
         ],
     )?;
     Ok(())
@@ -182,6 +185,7 @@ fn item_from_row(r: &Row<'_>) -> rusqlite::Result<(String, ItemData)> {
             source_kept: from_json(r.get(23)?),
             error: from_json(r.get(24)?),
             failures: from_json(r.get(25)?).unwrap_or_default(),
+            finishing: r.get(26)?,
             dirty: false,
         },
     ))
@@ -365,6 +369,19 @@ pub fn pending_files(
         file_from_row,
     )?
     .collect()
+}
+
+/// The file of the item that was verified last (the highest `seq`).
+pub fn last_done_file(c: &Connection, job: &str, item: usize) -> rusqlite::Result<Option<FileRow>> {
+    c.query_row(
+        &format!(
+            "SELECT {FILE_COLS} FROM transfer_files WHERE job_id=?1 AND item_idx=?2 \
+             AND kind='file' AND state='done' ORDER BY seq DESC LIMIT 1"
+        ),
+        params![job, item as i64],
+        file_from_row,
+    )
+    .optional()
 }
 
 /// Folders below the item (not the item itself, not failed ones), `limit`

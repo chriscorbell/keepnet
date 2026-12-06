@@ -64,6 +64,9 @@ pub struct ItemData {
     pub receive_id: String,
     /// The stage may exist on the destination.
     pub stage_open: bool,
+    /// `ReceiveFinish` was (or is about to be) sent and its answer isn't
+    /// saved yet: the stage may already have been moved into place.
+    pub finishing: bool,
     /// The stage's folders were created.
     pub dirs_made: bool,
     pub scanned: bool,
@@ -102,6 +105,7 @@ impl ItemData {
             conflict,
             receive_id,
             stage_open: false,
+            finishing: false,
             dirs_made: false,
             scanned: false,
             size: 0,

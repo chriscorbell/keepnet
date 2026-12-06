@@ -766,3 +766,117 @@ async fn a_slow_link_keeps_the_relay_small() {
     );
     p.stop().await;
 }
+
+/// The same source twice, or one source inside another, is refused before
+/// anything is created: a move would trash the inner source with the outer
+/// one, and a replace would trash its own first copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_and_nested_sources_are_refused() {
+    let p = Pair::start().await;
+    put(&p.files_a, "a/b.txt", b"inside");
+    put(&p.files_a, "a/sub/c.txt", b"deeper");
+    put(&p.files_a, "a2/x.txt", b"sibling");
+    std::fs::create_dir_all(p.db("inbox")).unwrap();
+
+    let cases: [(&[&str], &str); 5] = [
+        (&["a", "a"], "twice"),
+        (&["a", "a/"], "twice"),
+        (&["a", "a/b.txt"], "inside"),
+        (&["a/sub/c.txt", "a"], "inside"),
+        (&["a2", "a/b.txt", "a"], "inside"),
+    ];
+    for kind in ["copy", "move"] {
+        for (sources, what) in cases {
+            let (status, v) = p
+                .create_raw(p.body(kind, sources, "inbox", Some("replace")))
+                .await;
+            assert_eq!(status, 400, "{kind} {sources:?}: {v}");
+            assert_eq!(v["error"]["code"], "invalid_request", "{v}");
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(what), "{sources:?}: {message}");
+        }
+    }
+    let resp = p.hub.get(routes::TRANSFERS, &p.cookie).await;
+    let list: TransferList = resp.json().await.unwrap();
+    assert!(list.jobs.is_empty(), "nothing was created: {list:?}");
+    assert!(p.da("a/b.txt").exists() && p.da("a/sub/c.txt").exists());
+
+    // Siblings that only share a name prefix are fine.
+    let job = p.copy(&["a", "a2"], "inbox").await;
+    let job = p.wait_done(&job.id).await;
+    assert_eq!(job.items.len(), 2);
+    assert_eq!(names_in(&p.db("inbox")), ["a", "a2"]);
+    p.stop().await;
+}
+
+/// Failed jobs keep their partial copies on the destination until they are
+/// cancelled, removed or cleared. Clearing several at once must leave no
+/// stage behind (the cleanups of the cancelled jobs must not shadow each
+/// other).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clearing_several_failed_jobs_leaves_no_stage_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Pair::start().await;
+    let names = ["p1", "p2", "p3", "p4", "p5"];
+    for n in names {
+        put(&p.files_a, &format!("{n}/ok.txt"), &pattern(20_000, 5));
+        put(&p.files_a, &format!("{n}/locked.txt"), b"nobody reads this");
+        std::fs::set_permissions(
+            p.da(&format!("{n}/locked.txt")),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+    }
+    if std::fs::read(p.da("p1/locked.txt")).is_ok() {
+        // Running as a user that can read anything: nothing can fail here.
+        p.stop().await;
+        return;
+    }
+    let inbox = p.db("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let mut ids = Vec::new();
+    for n in names {
+        ids.push(p.copy(&[n], "inbox").await.id);
+    }
+    for id in &ids {
+        let job = p.wait_finished(id, 30).await;
+        assert_eq!(job.state, TransferState::Failed, "{job:#?}");
+    }
+    assert_eq!(
+        stages(&inbox).len(),
+        names.len(),
+        "each failure keeps its stage"
+    );
+
+    let resp = p
+        .hub
+        .post_json(routes::TRANSFERS_CLEAR, Some(&p.cookie), json!({}))
+        .await;
+    assert_eq!(resp.status(), 204);
+    let list: TransferList = p
+        .hub
+        .get(routes::TRANSFERS, &p.cookie)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(list.jobs.is_empty(), "{list:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !stages(&inbox).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stages left after clearing: {:?}",
+            stages(&inbox)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(names_in(&inbox).is_empty(), "{:?}", names_in(&inbox));
+    for n in names {
+        std::fs::set_permissions(
+            p.da(&format!("{n}/locked.txt")),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+    p.stop().await;
+}

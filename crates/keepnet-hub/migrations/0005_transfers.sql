@@ -27,6 +27,11 @@ CREATE INDEX transfer_jobs_created_idx ON transfer_jobs(created_at);
 -- One source path of a job. `receive_id` names the hidden stage on the
 -- destination; `stage_open` is set before the stage is first requested, so a
 -- cancel always knows whether there may be something to clean up.
+-- `finishing` is set (and saved) before the destination is asked to move the
+-- stage into place, and cleared when the answer is saved together with
+-- `dest`: after a crash an item that is `finishing` asks again (the
+-- destination answers with the copy it already made), and one with a `dest`
+-- is never opened again.
 CREATE TABLE transfer_items (
     job_id          TEXT NOT NULL REFERENCES transfer_jobs(id) ON DELETE CASCADE,
     idx             INTEGER NOT NULL,
@@ -37,6 +42,7 @@ CREATE TABLE transfer_items (
     conflict        TEXT NOT NULL,               -- ConflictMode
     receive_id      TEXT NOT NULL,
     stage_open      INTEGER NOT NULL DEFAULT 0,
+    finishing       INTEGER NOT NULL DEFAULT 0,
     dirs_made       INTEGER NOT NULL DEFAULT 0,  -- the stage's folders exist
     scanned         INTEGER NOT NULL DEFAULT 0,
     size            INTEGER NOT NULL DEFAULT 0,  -- the item's own size (files)

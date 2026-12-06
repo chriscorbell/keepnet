@@ -83,6 +83,7 @@ async fn create(
         })?;
         sources.push(wire);
     }
+    reject_overlapping(&sources, source.os == "windows")?;
     for row in [&source, &dest] {
         if !state.agents.is_online(&row.id) {
             return Err(ApiErr::new(
@@ -124,6 +125,44 @@ async fn create(
         )
         .await?;
     Ok((StatusCode::CREATED, Json(job)))
+}
+
+/// Two sources that are the same path, or one inside the other, can't be
+/// copied together: a move would trash the inner item's source with the
+/// outer one, and a replace would trash its own first copy.
+fn reject_overlapping(sources: &[String], case_insensitive: bool) -> Result<(), ApiErr> {
+    let key = |s: &str| {
+        if case_insensitive {
+            s.to_lowercase()
+        } else {
+            s.to_string()
+        }
+    };
+    let keys: Vec<String> = sources.iter().map(|s| key(s)).collect();
+    for (i, a) in keys.iter().enumerate() {
+        for (j, b) in keys.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if a == b && i < j {
+                return Err(ApiErr::invalid(format!(
+                    "“{}” is listed twice.",
+                    path::file_name(&sources[i])
+                )));
+            }
+            if b.len() > a.len()
+                && b.starts_with(a.as_str())
+                && (a == "/" || b.as_bytes()[a.len()] == b'/')
+            {
+                return Err(ApiErr::invalid(format!(
+                    "“{}” is inside “{}”, which is copied too.",
+                    path::file_name(&sources[j]),
+                    path::file_name(&sources[i])
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn show(State(state): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<TransferJob>> {

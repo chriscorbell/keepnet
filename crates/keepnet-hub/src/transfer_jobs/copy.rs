@@ -24,9 +24,20 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// How long a destination may take to claim its bytes: it rehashes what it
-/// already has first, which takes a while for a big file.
-const PULL_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long a destination may take to claim its bytes, however little it
+/// has to rehash.
+const PULL_TTL_BASE: Duration = Duration::from_secs(10 * 60);
+/// The slowest disk the claim deadline allows for: a destination that
+/// resumes rehashes what it already holds before it pulls.
+const REHASH_FLOOR_BYTES_PER_SEC: u64 = 20 * 1024 * 1024;
+
+/// How long the offer for a pull stays claimable when the destination
+/// resumes at `offset`: a fixed allowance plus the time to read `offset`
+/// bytes from a slow disk. (The offer is withdrawn the moment the attempt
+/// ends, so a long deadline never holds anything back.)
+fn pull_ttl(offset: u64) -> Duration {
+    PULL_TTL_BASE + Duration::from_secs(offset / REHASH_FLOOR_BYTES_PER_SEC)
+}
 /// When one side of a copy fails, how long the other gets to report the
 /// real cause.
 const GRACE: Duration = Duration::from_millis(1500);
@@ -187,19 +198,29 @@ impl Run {
             .map(|_| ()))
     }
 
-    /// Removes the item's stage on the destination.
-    async fn drop_stage(&self, idx: usize, item: &ItemData, target: &str) -> Flow<()> {
+    /// Removes the item's stage on the destination. The stage only counts as
+    /// gone when the destination said so (or never had it): a stage that
+    /// couldn't be removed stays marked open, so a cancel still cleans it up.
+    async fn drop_stage(
+        &self,
+        idx: usize,
+        item: &ItemData,
+        target: &str,
+    ) -> Flow<Result<(), ErrorBody>> {
         let req = WriteRequest::ReceiveAbort {
             receive_id: item.receive_id.clone(),
             path: target.to_string(),
         };
-        // Whether or not it worked, the stage is no longer ours to count on.
-        let _ = self.retry(|| self.write(&self.dst_id, req.clone())).await?;
+        match self.retry(|| self.write(&self.dst_id, req.clone())).await? {
+            Ok(_) => {}
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            Err(e) => return Ok(Err(e)),
+        }
         self.rt.edit_item(idx, |i| {
             i.stage_open = false;
             i.dirs_made = false;
         });
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// Copies one file of an item, however many attempts it takes.
@@ -284,11 +305,20 @@ impl Run {
                 }
                 Err(AttemptErr::Mismatch) => {
                     // The bad copy goes; the file fails (retry starts it over).
-                    let _ = self.discard(item, &target, &file.rel).await?;
+                    // If it can't be removed, that is the problem to report:
+                    // the bad bytes are still there and a retry would resume
+                    // from them.
+                    match self.discard(item, &target, &file.rel).await? {
+                        Ok(()) => {}
+                        Err(e) if e.code == ErrorCode::NotFound => {}
+                        Err(e) => return self.file_failed(idx, &file, e).await,
+                    }
                     if file.rel.is_empty() {
                         // Nothing else lives in this stage: remove it, so a
                         // retry starts from a clean one.
-                        self.drop_stage(idx, item, &target).await?;
+                        if let Err(e) = self.drop_stage(idx, item, &target).await? {
+                            return self.file_failed(idx, &file, e).await;
+                        }
                     }
                     let e = ErrorBody::new(
                         ErrorCode::HashMismatch,
@@ -660,9 +690,10 @@ async fn dest_side(
     // The offer is withdrawn when `_ticket` drops, whatever happens.
     let (pull_id, _ticket) = match body {
         Some(body) => {
-            let (id, ticket) = state
-                .pulls
-                .offer_for(&handle.node_id, body, length, PULL_TTL);
+            let (id, ticket) =
+                state
+                    .pulls
+                    .offer_for(&handle.node_id, body, length, pull_ttl(a.offset));
             (id, Some(ticket))
         }
         None => (String::new(), None),
@@ -693,3 +724,19 @@ async fn dest_side(
 
 #[allow(dead_code)]
 fn _unused(_: Stopped) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_claim_deadline_grows_with_what_the_destination_must_rehash() {
+        assert_eq!(pull_ttl(0), PULL_TTL_BASE);
+        // 1 TiB at the floor rate is about 14.5 hours on top.
+        let ttl = pull_ttl(1 << 40);
+        assert!(ttl > Duration::from_secs(14 * 3600), "{ttl:?}");
+        assert!(ttl < Duration::from_secs(16 * 3600), "{ttl:?}");
+        // 20 GB (the case that used to time out) gets at least 16 more minutes.
+        assert!(pull_ttl(20_000_000_000) > PULL_TTL_BASE + Duration::from_secs(900));
+    }
+}

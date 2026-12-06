@@ -96,7 +96,8 @@ struct Scanned {
 }
 
 enum Open {
-    Ready,
+    /// The stage is there; a file stage already holds this many bytes.
+    Ready(u64),
     Conflict(keepnet_proto::FileEntry),
     Skipped(keepnet_proto::FileEntry),
 }
@@ -260,6 +261,7 @@ impl Run {
         for item in &ended {
             trail::item_end(&self.state, &facts, item).await;
         }
+        self.engine.prune(&self.state).await;
     }
 
     /// Runs `f` until it succeeds, waiting for offline nodes and retrying
@@ -358,8 +360,7 @@ impl Run {
         }
         self.rt.live.store(0, Ordering::Relaxed);
         self.persist().await;
-        let finished = self.rt.state();
-        if matches!(finished, TransferState::Done) {
+        if self.rt.state().is_finished() {
             self.engine.prune(&self.state).await;
         }
         Ok(())
@@ -554,12 +555,33 @@ impl Run {
             i.dirty = true;
         });
 
+        // The copy is already in place (the destination's answer was saved
+        // before a pause, a crash or a restart): only a move's last step is
+        // left. The stage must not be opened again: it is gone, and a new
+        // one would collide with the copy (or replace it with nothing).
+        if item.dest.is_some() {
+            return self.complete_item(idx, &item).await;
+        }
+        // An item whose finish was sent but not answered (and saved) skips
+        // the copying: its files were all verified, and the stage may
+        // already be in place; the destination answers a repeated finish
+        // with the copy it made.
+        if !item.finishing && !self.copy_item(idx, &mut item, &target).await? {
+            return Ok(());
+        }
+        self.finish_item(idx, &target).await
+    }
+
+    /// Opens the stage and copies every file that isn't verified yet.
+    /// Returns false when the item ended (or must wait for an answer)
+    /// instead of being ready to finish.
+    async fn copy_item(&self, idx: usize, item: &mut ItemData, target: &str) -> Flow<bool> {
         // A stage left by an earlier answer isn't wanted when the user now
         // says "skip".
         if item.conflict == keepnet_proto::api::ConflictMode::Skip && item.stage_open {
             let abort = WriteRequest::ReceiveAbort {
                 receive_id: item.receive_id.clone(),
-                path: target.clone(),
+                path: target.to_string(),
             };
             match self
                 .retry(|| self.write(&self.dst_id, abort.clone()))
@@ -567,7 +589,10 @@ impl Run {
             {
                 Ok(_) => {}
                 Err(e) if e.code == ErrorCode::NotFound => {}
-                Err(e) => return self.fail_item(idx, e).await,
+                Err(e) => {
+                    self.fail_item(idx, e).await?;
+                    return Ok(false);
+                }
             }
             self.rt.edit_item(idx, |i| {
                 i.stage_open = false;
@@ -575,21 +600,24 @@ impl Run {
             });
         }
 
-        // The stage may exist from here on; record that before asking.
-        if !self.item(idx).stage_open {
+        // The stage may exist from here on; record that before asking. A
+        // stage this hub never opened (or removed) holds none of the files
+        // the manifest may call done.
+        let fresh = !self.item(idx).stage_open;
+        if fresh {
             self.rt.edit_item(idx, |i| i.stage_open = true);
         }
         self.persist().await;
-        let open = self.retry(|| self.open_stage(&item, &target)).await?;
-        match open {
-            Ok(Open::Ready) => {}
+        let opened = self.retry(|| self.open_stage(item, target)).await?;
+        let offset = match opened {
+            Ok(Open::Ready(offset)) => offset,
             Ok(Open::Conflict(existing)) => {
                 self.rt.edit_item(idx, |i| {
                     i.status = TransferItemStatus::Conflict;
                     i.existing = Some(existing);
                 });
                 self.persist().await;
-                return Ok(());
+                return Ok(false);
             }
             Ok(Open::Skipped(existing)) => {
                 self.rt.edit_item(idx, |i| {
@@ -598,16 +626,28 @@ impl Run {
                     i.stage_open = false;
                 });
                 self.end_item(idx).await;
-                return Ok(());
+                return Ok(false);
             }
-            Err(e) => return self.fail_item(idx, e).await,
-        }
+            Err(e) => {
+                self.fail_item(idx, e).await?;
+                return Ok(false);
+            }
+        };
         self.rt.edit_item(idx, |i| i.existing = None);
+        if let Err(e) = self
+            .verify_done_files(idx, item, target, fresh, offset)
+            .await?
+        {
+            self.fail_item(idx, e).await?;
+            return Ok(false);
+        }
+        *item = self.item(idx);
 
         // Folders of the stage.
         if item.kind == EntryKind::Dir && !item.dirs_made {
-            if let Err(e) = self.make_dirs(idx, &item, &target).await? {
-                return self.fail_item(idx, e).await;
+            if let Err(e) = self.make_dirs(idx, item, target).await? {
+                self.fail_item(idx, e).await?;
+                return Ok(false);
             }
             self.rt.edit_item(idx, |i| i.dirs_made = true);
             self.persist().await;
@@ -616,8 +656,7 @@ impl Run {
         // The files.
         let mut cursor = -1i64;
         loop {
-            let (job, kind) = (self.id.clone(), item.kind);
-            let _ = kind;
+            let job = self.id.clone();
             let page = self
                 .state
                 .db
@@ -626,9 +665,9 @@ impl Run {
             let page = match page {
                 Ok(p) => p,
                 Err(e) => {
-                    return self
-                        .fail_item(idx, ErrorBody::new(ErrorCode::Internal, e.to_string()))
-                        .await;
+                    let e = ErrorBody::new(ErrorCode::Internal, e.to_string());
+                    self.fail_item(idx, e).await?;
+                    return Ok(false);
                 }
             };
             if page.is_empty() {
@@ -637,10 +676,13 @@ impl Run {
             for file in page {
                 cursor = file.seq;
                 // The item may have changed (size after a stale restart).
-                item = self.item(idx);
-                match self.copy_file(idx, &item, file).await? {
+                *item = self.item(idx);
+                match self.copy_file(idx, item, file).await? {
                     FileOutcome::Done | FileOutcome::Failed => {}
-                    FileOutcome::ItemFailed(e) => return self.fail_item(idx, e).await,
+                    FileOutcome::ItemFailed(e) => {
+                        self.fail_item(idx, e).await?;
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -660,9 +702,9 @@ impl Run {
         let ((done_bytes, files_done, files_failed), failed) = match tally {
             Ok(t) => t,
             Err(e) => {
-                return self
-                    .fail_item(idx, ErrorBody::new(ErrorCode::Internal, e.to_string()))
-                    .await;
+                let e = ErrorBody::new(ErrorCode::Internal, e.to_string());
+                self.fail_item(idx, e).await?;
+                return Ok(false);
             }
         };
         self.rt.edit_item(idx, |i| {
@@ -697,27 +739,124 @@ impl Run {
                     },
                 )
             };
-            return self.fail_item(idx, e).await;
+            self.fail_item(idx, e).await?;
+            return Ok(false);
         }
 
         // Folder times, deepest first (a folder's time changes whenever
         // something is created in it).
         if item.kind == EntryKind::Dir
-            && let Err(e) = self.set_dir_times(idx, &item, &target).await?
+            && let Err(e) = self.set_dir_times(idx, item, target).await?
         {
             tracing::debug!("transfers: setting folder times failed: {e}");
         }
+        Ok(true)
+    }
 
-        // Finish: move the stage into place.
+    /// Makes sure the manifest doesn't call a file done that the stage on
+    /// the destination doesn't hold (a stage this hub opens afresh, or one
+    /// that vanished since): such rows go back to pending, so the files are
+    /// copied again instead of a finish failing on missing bytes.
+    async fn verify_done_files(
+        &self,
+        idx: usize,
+        item: &ItemData,
+        target: &str,
+        fresh: bool,
+        offset: u64,
+    ) -> Flow<Result<(), ErrorBody>> {
+        let job = self.id.clone();
+        let last = self
+            .state
+            .db
+            .call(move |c| store::last_done_file(c, &job, idx))
+            .await;
+        let last = match last {
+            Ok(Some(last)) => last,
+            Ok(None) => return Ok(Ok(())),
+            Err(e) => return Ok(Err(ErrorBody::new(ErrorCode::Internal, e.to_string()))),
+        };
+        let holds = if fresh {
+            false
+        } else if item.kind == EntryKind::File {
+            // `ReceiveOpen` told us how much the stage file holds.
+            offset == last.size
+        } else {
+            // A folder: ask for the file that was verified last.
+            match self
+                .retry(|| self.stage_file_len(item, target, &last.rel))
+                .await?
+            {
+                Ok(len) => len == Some(last.size),
+                Err(e) => return Ok(Err(e)),
+            }
+        };
+        if holds {
+            return Ok(Ok(()));
+        }
+        tracing::info!(
+            "transfers: {} no longer holds what was copied of “{}”; copying it again",
+            self.dst_name,
+            item.name
+        );
+        Ok(self.reset_copied_files(idx).await)
+    }
+
+    /// Puts every file of the item back to pending (the stage doesn't hold
+    /// them).
+    async fn reset_copied_files(&self, idx: usize) -> Result<(), ErrorBody> {
+        let job = self.id.clone();
+        self.state
+            .db
+            .call(move |c| store::reset_files(c, &job, idx, true))
+            .await
+            .map_err(|e| ErrorBody::new(ErrorCode::Internal, e.to_string()))?;
+        self.rt.edit_item(idx, |i| {
+            i.bytes_done = 0;
+            i.files_done = 0;
+            i.partial = 0;
+            i.dirs_made = false;
+        });
+        Ok(())
+    }
+
+    /// The length of a file of the stage; `None` when there is no such file.
+    async fn stage_file_len(
+        &self,
+        item: &ItemData,
+        target: &str,
+        rel: &str,
+    ) -> Result<Option<u64>, ErrorBody> {
+        let req = WriteRequest::ReceiveStatus {
+            receive_id: item.receive_id.clone(),
+            path: target.to_string(),
+            rel: rel.to_string(),
+        };
+        match self.write(&self.dst_id, req).await {
+            Ok(WriteResponse::ReceiveState { offset }) => Ok(Some(offset)),
+            Ok(other) => Err(unexpected("a status request", other)),
+            Err(e) if e.code == ErrorCode::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Moves the stage into place. The intent is saved before the request
+    /// goes out and the answer right after it comes back, so that whatever
+    /// happens in between (a crash, a pause, a lost reply) the next pass
+    /// knows what it has to do.
+    async fn finish_item(&self, idx: usize, target: &str) -> Flow<()> {
         self.set_phase(Some(TransferPhase::Finishing));
-        item = self.item(idx);
-        let finish = self.retry(|| self.finish_stage(&item, &target)).await?;
+        self.rt.edit_item(idx, |i| i.finishing = true);
+        self.persist().await;
+        let item = self.item(idx);
+        let finish = self.retry(|| self.finish_stage(&item, target)).await?;
         let entry = match finish {
             Ok(Finish::Done(entry)) => entry,
             Ok(Finish::Conflict(existing)) => {
                 self.rt.edit_item(idx, |i| {
                     i.status = TransferItemStatus::Conflict;
                     i.existing = Some(existing);
+                    i.finishing = false;
                 });
                 self.persist().await;
                 return Ok(());
@@ -727,23 +866,46 @@ impl Run {
                     i.status = TransferItemStatus::Skipped;
                     i.existing = Some(existing);
                     i.stage_open = false;
+                    i.finishing = false;
                 });
                 self.end_item(idx).await;
                 return Ok(());
+            }
+            Err(e) if e.code == ErrorCode::NotFound => {
+                // The stage is gone and no finished copy was found: what was
+                // copied is lost. Start the item over on the next retry.
+                let _ = self.reset_copied_files(idx).await;
+                self.rt.edit_item(idx, |i| i.finishing = false);
+                let e = ErrorBody::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "The partial copy of “{}” disappeared from {} before it was finished. \
+                         Retry to copy it again.",
+                        item.name, self.dst_name
+                    ),
+                );
+                return self.fail_item(idx, e).await;
             }
             Err(e) => return self.fail_item(idx, e).await,
         };
         self.rt.edit_item(idx, |i| {
             i.stage_open = false;
+            i.finishing = false;
             i.dest = Some(entry.path.clone());
             i.error = None;
         });
+        // One write for the answer: from here on the item is never opened
+        // again.
+        self.persist().await;
+        self.complete_item(idx, &item).await
+    }
 
-        // A move trashes the source, but only a source that is still what
-        // was copied.
+    /// The last step of an item whose copy is in place: a move trashes the
+    /// source (but only a source that is still what was copied).
+    async fn complete_item(&self, idx: usize, item: &ItemData) -> Flow<()> {
         let kept = if self.kind == TransferKind::Move {
             self.set_phase(Some(TransferPhase::Trashing));
-            self.finish_move(idx, &item).await?
+            self.finish_move(idx, item).await?
         } else {
             None
         };
@@ -751,6 +913,7 @@ impl Run {
             i.status = TransferItemStatus::Done;
             i.source_kept = kept;
             i.bytes_done = i.bytes_total;
+            i.finishing = false;
         });
         self.end_item(idx).await;
         Ok(())
@@ -769,7 +932,7 @@ impl Run {
             conflict: item.conflict,
         };
         match self.write(&self.dst_id, req).await? {
-            WriteResponse::ReceiveState { .. } => Ok(Open::Ready),
+            WriteResponse::ReceiveState { offset } => Ok(Open::Ready(offset)),
             WriteResponse::Conflict { existing } => Ok(Open::Conflict(existing)),
             WriteResponse::Skipped { existing } => Ok(Open::Skipped(existing)),
             other => Err(unexpected("opening a copy", other)),
@@ -927,9 +1090,19 @@ impl Run {
         let req = WriteRequest::Trash {
             path: item.source.clone(),
         };
-        match self.retry(|| self.write(&self.src_id, req.clone())).await? {
-            Ok(WriteResponse::Trashed { .. }) => Ok(None),
-            Ok(other) => Ok(Some(unexpected("trashing the source", other))),
+        // A request that was sent may have been carried out even though its
+        // answer never came; asking again then finds nothing to trash.
+        let sent = AtomicBool::new(false);
+        let trash = || async {
+            let before = sent.swap(true, Ordering::SeqCst);
+            match self.write(&self.src_id, req.clone()).await {
+                Err(e) if before && e.code == ErrorCode::NotFound => Ok(None),
+                other => other.map(Some),
+            }
+        };
+        match self.retry(trash).await? {
+            Ok(Some(WriteResponse::Trashed { .. }) | None) => Ok(None),
+            Ok(Some(other)) => Ok(Some(unexpected("trashing the source", other))),
             Err(e) => Ok(Some(e)),
         }
     }
