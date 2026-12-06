@@ -1,6 +1,6 @@
 /** Keyboard shortcuts for file management, as a pure mapping so it can be tested without a DOM. */
 
-export type FileShortcut = 'rename' | 'trash' | 'copy' | 'cut' | 'paste' | 'newFolder' | 'download'
+export type FileShortcut = 'rename' | 'trash' | 'copy' | 'cut' | 'paste' | 'newFolder' | 'download' | 'star'
 
 interface KeyLike {
   key: string
@@ -16,7 +16,7 @@ export function isApplePlatform(): boolean {
 }
 
 /**
- * What a key press asks for: F2 renames; Delete (and Cmd+Backspace on macOS) trashes; Cmd/Ctrl
+ * What a key press asks for: F2 renames; S stars or unstars; Delete (and Cmd+Backspace on macOS) trashes; Cmd/Ctrl
  * with C, X or V copies, cuts or pastes; Cmd/Ctrl+Enter downloads; Cmd/Ctrl+Shift+N makes a
  * folder. Anything else is null.
  */
@@ -26,6 +26,7 @@ export function fileShortcut(e: KeyLike, apple: boolean): FileShortcut | null {
   if (!mod) {
     if (e.key === 'F2' && !e.shiftKey) return 'rename'
     if (e.key === 'Delete' && !e.shiftKey) return 'trash'
+    if ((e.key === 's' || e.key === 'S') && !e.shiftKey) return 'star'
     return null
   }
   const key = e.key.toLowerCase()

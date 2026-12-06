@@ -68,6 +68,9 @@ fn generate() -> String {
     decl::<api::MatchKind>(&cfg, &mut out);
     decl::<api::SearchHit>(&cfg, &mut out);
     decl::<api::SearchResponse>(&cfg, &mut out);
+    decl::<api::LargestFilesQuery>(&cfg, &mut out);
+    decl::<api::LargestFile>(&cfg, &mut out);
+    decl::<api::LargestFilesResponse>(&cfg, &mut out);
     decl::<api::IndexStatusList>(&cfg, &mut out);
     decl::<api::NodeIndexStatus>(&cfg, &mut out);
     decl::<api::IndexSettingsView>(&cfg, &mut out);
@@ -145,6 +148,11 @@ fn generate() -> String {
         api::SEARCH_MAX_QUERY_CHARS
     ));
     out.push_str(&format!(
+        "export const STORAGE_MAX_LIMIT = {};\nexport const STORAGE_DEFAULT_LIMIT = {};\n",
+        api::STORAGE_MAX_LIMIT,
+        api::STORAGE_DEFAULT_LIMIT
+    ));
+    out.push_str(&format!(
         "export const IGNORE_MAX_PATTERNS = {};\nexport const IGNORE_MAX_PATTERN_LEN = {};\n\n",
         ignore::MAX_PATTERNS,
         ignore::MAX_PATTERN_LEN
@@ -189,6 +197,7 @@ fn generate() -> String {
         ("nodePreviewStream", routes::NODE_PREVIEW_STREAM),
         ("nodePreviewHls", routes::NODE_PREVIEW_HLS),
         ("search", routes::SEARCH),
+        ("storageLargest", routes::STORAGE_LARGEST),
         ("indexStatus", routes::INDEX_STATUS),
         ("indexSettings", routes::INDEX_SETTINGS),
         ("indexIgnore", routes::INDEX_IGNORE),

@@ -628,6 +628,9 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       case 'newFolder':
         void newFolder()
         return true
+      case 'star':
+        // Skeleton: the Starred builder wires this up.
+        return false
       case 'download':
         if (downloadTargets.length === 0) return false
         downloadEntries(downloadTargets)

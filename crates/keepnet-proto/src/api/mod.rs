@@ -14,6 +14,7 @@ mod nodes;
 mod prefs;
 mod preview;
 mod search;
+mod storage;
 mod transfers;
 
 pub use admin::*;
@@ -26,6 +27,7 @@ pub use nodes::*;
 pub use prefs::*;
 pub use preview::*;
 pub use search::*;
+pub use storage::*;
 pub use transfers::*;
 
 use crate::error::ErrorBody;

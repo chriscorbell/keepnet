@@ -99,7 +99,16 @@ read_only?: boolean,
  * For a folder: how many entries it holds directly (hidden ones
  * included). Not set for a folder the agent may not open.
  */
-item_count?: number, };
+item_count?: number, 
+/**
+ * For an image: its width in pixels, read from the file's header (never
+ * by decoding it). Not set when the format isn't recognized.
+ */
+width?: number, 
+/**
+ * For an image: its height in pixels (see `width`).
+ */
+height?: number, };
 
 export type Place = { 
 /**
@@ -481,6 +490,48 @@ took_ms: number,
  */
 note?: string, };
 
+export type LargestFilesQuery = { 
+/**
+ * Only this node (its name). Every node when omitted. An unknown name is
+ * 404 `not_found`.
+ */
+node?: string, 
+/**
+ * 1..=[`STORAGE_MAX_LIMIT`], default [`STORAGE_DEFAULT_LIMIT`].
+ */
+limit?: number, 
+/**
+ * `next_cursor` of the previous page; the first page when omitted. A
+ * cursor that doesn't parse is 400 `invalid_request`.
+ */
+cursor?: string, 
+/**
+ * Leave out hidden files, exactly as search's `exclude_hidden` does.
+ * The UI sets this while "Show hidden files" is off.
+ */
+exclude_hidden?: boolean, };
+
+export type LargestFile = { 
+/**
+ * Node name (for URLs).
+ */
+node: string, 
+/**
+ * Whether the node is online right now (offline rows come from the
+ * index and can't be downloaded or trashed until it is back).
+ */
+online: boolean, 
+/**
+ * Always a file (`kind` = `file`).
+ */
+entry: FileEntry, };
+
+export type LargestFilesResponse = { items: Array<LargestFile>, 
+/**
+ * Pass as `cursor` for the next page; absent on the last page.
+ */
+next_cursor?: string, };
+
 export type IndexStatusList = { 
 /**
  * Sorted by node name.
@@ -675,9 +726,23 @@ export type Pin = { id: number, node: string, path: string,
 /**
  * Last path segment (the node name for `/`).
  */
-name: string, created_at_ms: number, };
+name: string, 
+/**
+ * `dir` for a starred folder, `file` for a starred file. Pins made
+ * before files could be starred are folders.
+ */
+kind: EntryKind, 
+/**
+ * From the name (and `kind`), for the icon.
+ */
+category: FileCategory, created_at_ms: number, };
 
-export type CreatePinRequest = { node: string, path: string, };
+export type CreatePinRequest = { node: string, path: string, 
+/**
+ * What is being starred; a folder when omitted (older clients only
+ * pinned folders). `other` is refused.
+ */
+kind?: EntryKind, };
 
 export type RecentAction = "opened" | "previewed" | "downloaded";
 
@@ -918,6 +983,8 @@ export const MIN_PASSWORD_LEN = 10;
 export const SEARCH_MAX_LIMIT = 200;
 export const SEARCH_DEFAULT_LIMIT = 50;
 export const SEARCH_MAX_QUERY_CHARS = 256;
+export const STORAGE_MAX_LIMIT = 200;
+export const STORAGE_DEFAULT_LIMIT = 50;
 export const IGNORE_MAX_PATTERNS = 500;
 export const IGNORE_MAX_PATTERN_LEN = 1024;
 
@@ -958,6 +1025,7 @@ export const ROUTES = {
   nodePreviewStream: "/api/v1/nodes/{node}/preview/stream/{*path}",
   nodePreviewHls: "/api/v1/nodes/{node}/preview/hls/{*path}",
   search: "/api/v1/search",
+  storageLargest: "/api/v1/storage/largest",
   indexStatus: "/api/v1/index/status",
   indexSettings: "/api/v1/index/settings",
   indexIgnore: "/api/v1/index/settings/ignore",

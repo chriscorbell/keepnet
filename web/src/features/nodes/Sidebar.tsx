@@ -1,4 +1,4 @@
-import { Activity, ChevronRight, Folder, Settings2, Sun, Moon, Trash2, Layers, X } from 'lucide-react'
+import { Activity, ChevronRight, Folder, HardDrive, Settings2, Sun, Moon, Trash2, Layers, X } from 'lucide-react'
 import { useCallback, useId, useState } from 'react'
 import { browseHref, openFileHref } from '../../api/urls'
 import { usePrefs } from '../../app/prefs'
@@ -202,7 +202,7 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
         {pins.length > 0 && (
           <>
             <h2 className="side-heading">
-              <Link href="/pinned" className="side-heading-link">
+              <Link href="/starred" className="side-heading-link">
                 Pinned
               </Link>
             </h2>
@@ -243,6 +243,10 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
 
         <h2 className="side-heading">Library</h2>
         <div className="side-links">
+          <Link href="/storage" className="side-link" aria-current={route.name === 'storage' ? 'page' : undefined} data-testid="sidebar-storage">
+            <HardDrive size={16} aria-hidden="true" />
+            <span>Storage</span>
+          </Link>
           <Link href="/trash" className="side-link" aria-current={route.name === 'trash' ? 'page' : undefined}>
             <Trash2 size={16} aria-hidden="true" />
             <span>Trash</span>

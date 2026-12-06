@@ -158,7 +158,7 @@ export function HomePage() {
           <section className="home-section" aria-labelledby="home-pins-h">
             <div className="home-section-head">
               <h2 id="home-pins-h">Pinned folders</h2>
-              <Link href="/pinned" className="home-more">
+              <Link href="/starred" className="home-more">
                 Manage
               </Link>
             </div>

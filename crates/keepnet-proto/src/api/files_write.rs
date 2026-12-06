@@ -302,7 +302,7 @@ pub struct SaveTextQuery {
     pub force: Option<bool>,
 }
 
-// --- Pinned folders and recent files ---------------------------------------
+// --- Starred items (pins) and recent files -----------------------------------
 
 /// `GET /api/v1/pins`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,17 +321,27 @@ pub struct Pin {
     pub path: String,
     /// Last path segment (the node name for `/`).
     pub name: String,
+    /// `dir` for a starred folder, `file` for a starred file. Pins made
+    /// before files could be starred are folders.
+    pub kind: EntryKind,
+    /// From the name (and `kind`), for the icon.
+    pub category: FileCategory,
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub created_at_ms: i64,
 }
 
-/// `POST /api/v1/pins` -> [`Pin`]. Pinning a folder that is already pinned
-/// returns the existing pin. `DELETE /api/v1/pins/{id}` -> 204.
+/// `POST /api/v1/pins` -> [`Pin`]. Starring something that is already
+/// starred returns the existing pin (with its kind as first stored). `DELETE /api/v1/pins/{id}` -> 204.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CreatePinRequest {
     pub node: String,
     pub path: String,
+    /// What is being starred; a folder when omitted (older clients only
+    /// pinned folders). `other` is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub kind: Option<EntryKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

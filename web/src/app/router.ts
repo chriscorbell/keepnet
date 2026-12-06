@@ -4,7 +4,8 @@ export type Route =
   | { name: 'home' }
   | { name: 'browse'; node: string; path: string }
   | { name: 'admin' }
-  | { name: 'pinned' }
+  | { name: 'starred' }
+  | { name: 'storage' }
   | { name: 'recent' }
   | { name: 'trash' }
   | { name: 'audit' }
@@ -30,7 +31,10 @@ export function parseRoute(pathname: string): Route {
     }
     case 'admin':
       return parts.length === 2 ? { name: 'admin' } : { name: 'notFound', pathname }
-    case 'pinned':
+    case 'pinned': // The old name of Starred: old links and bookmarks still work.
+      return parts.length === 2 ? { name: 'starred' } : { name: 'notFound', pathname }
+    case 'starred':
+    case 'storage':
     case 'recent':
     case 'trash':
     case 'audit':
@@ -49,8 +53,10 @@ export function formatRoute(route: Route): string {
       return browseHref(route.node, route.path)
     case 'admin':
       return '/admin'
-    case 'pinned':
-      return '/pinned'
+    case 'starred':
+      return '/starred'
+    case 'storage':
+      return '/storage'
     case 'recent':
       return '/recent'
     case 'trash':

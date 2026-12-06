@@ -10,7 +10,15 @@ vi.mock('../fileops/FileOpsProvider', () => ({ useNotices: () => notices }))
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 
-const pin = (id: number, node: string, path: string): Pin => ({ id, node, path, name: path.split('/').pop() || node, created_at_ms: id })
+const pin = (id: number, node: string, path: string): Pin => ({
+  id,
+  node,
+  path,
+  name: path.split('/').pop() || node,
+  kind: 'dir',
+  category: 'folder',
+  created_at_ms: id,
+})
 
 const latest: { api: PinsApi | null } = { api: null }
 function Probe() {

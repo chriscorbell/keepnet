@@ -40,9 +40,13 @@ fn pin_name(node: &str, path: &str) -> String {
 fn pin_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pin> {
     let node: String = r.get(1)?;
     let path: String = r.get(2)?;
+    // Skeleton: every pin is a folder until the kind column exists (0008).
+    let name = pin_name(&node, &path);
     Ok(Pin {
         id: r.get(0)?,
-        name: pin_name(&node, &path),
+        kind: EntryKind::Dir,
+        category: FileCategory::from_name(&name, EntryKind::Dir),
+        name,
         node,
         path,
         created_at_ms: r.get(3)?,

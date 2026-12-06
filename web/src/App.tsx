@@ -11,6 +11,7 @@ import { NodesProvider, useNodes } from './features/nodes/nodes'
 import { Sidebar } from './features/nodes/Sidebar'
 import { HeaderSearch } from './features/search/HeaderSearch'
 import { SearchIconButton, SearchProvider } from './features/search/SearchProvider'
+import { ShortcutsHelp } from './features/shortcuts/ShortcutsHelp'
 import { TransferPanel } from './features/transfers/TransferPanel'
 import { TransferProvider } from './features/transfers/TransferProvider'
 import { UploadDropZone, type UploadTarget } from './features/upload/UploadDropZone'
@@ -21,7 +22,8 @@ import { useDocumentTitle, usePhone } from './ui/hooks'
 import './styles/app.css'
 
 const AdminPage = lazy(() => import('./features/admin/AdminPage'))
-const PinnedPage = lazy(() => import('./features/library/PinnedPage'))
+const StarredPage = lazy(() => import('./features/library/StarredPage'))
+const StoragePage = lazy(() => import('./features/storage/StoragePage'))
 const RecentPage = lazy(() => import('./features/library/RecentPage'))
 const TrashPage = lazy(() => import('./features/trash/TrashPage'))
 const AuditPage = lazy(() => import('./features/audit/AuditPage'))
@@ -49,8 +51,11 @@ function Routes() {
     case 'admin':
       page = <AdminPage />
       break
-    case 'pinned':
-      page = <PinnedPage />
+    case 'starred':
+      page = <StarredPage />
+      break
+    case 'storage':
+      page = <StoragePage />
       break
     case 'recent':
       page = <RecentPage />
@@ -121,6 +126,7 @@ function Shell() {
       </div>
       <TransferPanel />
       <UploadDropZone target={uploadTarget} />
+      <ShortcutsHelp />
     </div>
   )
 }

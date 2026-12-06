@@ -92,6 +92,10 @@ pub const NODE_PREVIEW_HLS: &str = "/api/v1/nodes/{node}/preview/hls/{*path}";
 
 /// GET `api::SearchQuery` as the query string -> `api::SearchResponse`.
 pub const SEARCH: &str = "/api/v1/search";
+/// GET `api::LargestFilesQuery` as the query string ->
+/// `api::LargestFilesResponse`: the largest indexed files, for the Storage
+/// page.
+pub const STORAGE_LARGEST: &str = "/api/v1/storage/largest";
 /// GET -> `api::IndexStatusList`.
 pub const INDEX_STATUS: &str = "/api/v1/index/status";
 /// GET -> `api::IndexSettingsView`.
@@ -142,6 +146,7 @@ pub const UPLOAD: &str = "/api/v1/uploads/{id}";
 /// POST `api::FinishUploadRequest` -> `api::ItemResult`.
 pub const UPLOAD_FINISH: &str = "/api/v1/uploads/{id}/finish";
 /// GET -> `api::PinList`; POST `api::CreatePinRequest` -> `api::Pin`.
+/// Pins are what the UI calls starred items (folders and files).
 pub const PINS: &str = "/api/v1/pins";
 /// DELETE -> 204.
 pub const PIN: &str = "/api/v1/pins/{id}";

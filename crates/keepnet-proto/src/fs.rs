@@ -203,6 +203,15 @@ pub struct EntryDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
     pub item_count: Option<u64>,
+    /// For an image: its width in pixels, read from the file's header (never
+    /// by decoding it). Not set when the format isn't recognized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub width: Option<u32>,
+    /// For an image: its height in pixels (see `width`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub height: Option<u32>,
 }
 
 /// A mounted filesystem or drive on a node.

@@ -626,6 +626,8 @@ impl Ctx {
                                     .map(|r| r.count() as u64)
                                     .unwrap_or(0)
                             }),
+                            width: None,
+                            height: None,
                         };
                         AgentResponse::Details { entry, details }
                     }),
