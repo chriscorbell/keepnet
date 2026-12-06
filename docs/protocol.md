@@ -306,11 +306,44 @@ starts no new item or file, lets an item that is finishing (the destination's
 finish, trashing the source, the audit row) complete within `shutdown_grace_secs`,
 and resumes the rest when it starts again.
 
+## Stale partials (`partials` capability)
+
+Uploads and incoming copies stage into `.keepnet-partial-<id>` next to their
+target and survive an agent restart so they can resume. To find the ones no job
+will ever come back for, the agent journals every partial it creates in
+`partials.journal` (JSON lines, owner-only, beside its config file): the path, who
+owns it (an upload id, a receive id, `local` for its own scratch work such as quick
+edits and copies within the node, or `held` for a user's item parked during a
+replacing move), its shape and the time it was last touched. The entry is written
+and fsynced before the partial exists, and removed once the partial is renamed
+into place or deleted.
+
+- At startup the agent first gives back `held` items (to where they came from,
+  else to the move's destination, else as `name (recovered)` next to the
+  original; never overwriting, never under a read-only path), then removes the
+  `local` partials of the process before it: nobody can resume those.
+- On connect, and hourly while connected, the hub sends the complete list of ids
+  that are still live for the node: `{"op":"partials","partials_op":"sweep","live_uploads":[...],"live_receives":[...]}`.
+  Live uploads are the node's upload sessions; live receives are the stages of
+  every job with this node as destination that isn't `done` or `cancelled`
+  (paused, waiting and failed jobs keep theirs), plus stages queued for cleanup.
+  The hub sends nothing when the list would exceed 20,000 ids, so the agent never
+  works from a partial list.
+- The agent removes a journaled upload or receive partial only when its id isn't
+  in the list, it was last touched at least 6 hours ago (the agent's own
+  constant; the hub can't shorten it), no request holds it, its name is exactly
+  `.keepnet-partial-<id>` with the recorded shape, and it isn't read-only. Removal
+  never follows links. While it works it sends `{"partials_kind":"progress"}` frames
+  every 5 s, then answers `{"kind":"partials","partials_kind":"swept","removed_uploads":n,"removed_receives":n,"forgotten":n,"kept":n}`.
+- Partials the journal doesn't know (made by an agent older than this, or by
+  hand) are never touched.
+
 ## Compatibility
 
 - New fields are optional, and unknown fields are ignored.
 - New operations are new `op` values, sent only to agents that advertise the
-  matching capability (`index` since M2, `fs.write` since M4, `hash` since M5).
+  matching capability (`index` since M2, `fs.write` since M4, `hash` since M5,
+  `partials` since M6). An agent never sweeps by id without a list from the hub.
   Older agents keep working read-only, and agents without `hash` can't take part
   in copies between nodes (the UI says to update them).
 - A request an agent can't decode is answered with `unsupported`.

@@ -126,6 +126,20 @@ The agent treats the hub as untrusted input for writes:
   matches what the editor opened (unless the owner chooses to overwrite).
 - **Keepnet's own names** (`.keepnet-trash`, `.keepnet-partial*`) can't be created,
   renamed to or targeted, and never show up in listings or the index.
+- **Stale partials are cleaned up without trusting the hub.** The agent deletes
+  only partials it journaled itself, with the exact name and shape it recorded,
+  never through a link, never under a read-only path, and never within 6 hours of
+  their last use, whatever list the hub sends. A hostile hub could at most have the
+  agent delete its own unfinished partials. Partials from agents older than this
+  feature are never swept; delete them by hand if you find any.
+- **Interrupted moves give your item back.** A move that replaces an existing item
+  on the same drive briefly parks your item under a hidden `.keepnet-partial-*`
+  name next to the destination. The agent journals that before the rename and never
+  deletes such an item. If the agent dies mid-move, the next start returns it to
+  where it came from if that spot is free, otherwise to the destination if that is
+  free, otherwise next to the original as `name (recovered)`. It never overwrites
+  anything and never writes into a read-only path. A journal line from a newer
+  agent is kept as is, and a journal that can't be read is left untouched.
 - **Bytes** for uploads, edits and incoming copies are fetched from the hub by the
   agent with its own credential, by a one-time transfer id bound to that node.
 - **Copies between nodes are verified.** The source agent and the destination

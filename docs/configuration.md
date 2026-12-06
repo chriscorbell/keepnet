@@ -174,7 +174,7 @@ The agent is one binary, `keepnet-agent`. Its commands:
 | `join <hub-url> --token <token>` | Enroll this machine and write the config file. Flags: `--ca-cert <pem>` (trust this CA for the hub), `--allow-insecure-http` (plain `http://` to a loopback hub, for development). The token can also come from `KEEPNET_JOIN_TOKEN`. |
 | `run` | Connect to the hub and serve files until stopped. `--log-file <path>` appends the log to a file instead of standard error (the file is rotated to `<path>.old` at start when it's over 10 MB). Without a config file, and with `KEEPNET_HUB_URL` and `KEEPNET_JOIN_TOKEN` set, it enrolls first (see [Containers](#containers)). |
 | `install` | Set the agent up to start at login or boot: a systemd unit on Linux (enabled, then restarted, so running it again after an upgrade restarts the agent), a LaunchAgent on macOS, a startup task on Windows. The service account or `--user` must be able to read the binary (use `/usr/local/bin` or `C:\Program Files\keepnet\` for those installs). A Linux system unit refuses a config owned by someone other than `--user`. The Windows service mode hands the config's folder to the service account with `icacls` and leaves the service stopped until you set its password; see [self-hosting.md](self-hosting.md#windows). Flags: `--dry-run`, `--system` and `--user <name>` (Linux system unit), `--service` and `--service-account <account>` (Windows service), `--allow-root`, `--binary <path>`, `--no-start`. |
-| `uninstall` | Stop the agent and remove what `install` set up; the config folder (config, `index-state.json`, `agent-status.json`) stays, so delete it yourself for a full cleanup. Flags: `--dry-run`, `--system`, `--user <name>`, `--service`. |
+| `uninstall` | Stop the agent and remove what `install` set up; the config folder (config, `index-state.json`, `agent-status.json`, `partials.journal`) stays, so delete it yourself for a full cleanup. Flags: `--dry-run`, `--system`, `--user <name>`, `--service`. |
 | `doctor` | Check the setup and say how to fix each problem. `--json` prints the report as JSON; `--timeout <secs>` is the limit for each network step (default 10). Exits 1 if a check failed. For a Windows service, run it as the service account. See [Troubleshooting](self-hosting.md#troubleshooting) for the checks. |
 | `healthcheck` | Exit 0 when the running agent is connected or reconnecting, 1 otherwise. Reads the status file (below). Used by the container health check. |
 | `version` | Print the agent and protocol versions. |
@@ -272,7 +272,9 @@ full_scan_hours = 24        # full rescan interval, to catch anything the watche
 By default the agent indexes every local filesystem its user can read, minus
 pseudo and temporary filesystems (proc, sysfs, tmpfs, cgroup, ...), container
 overlay layers, network mounts that weren't opted in, and the ignore list. It
-keeps a small `index-state.json` next to its config file.
+keeps a small `index-state.json` next to its config file, and `partials.journal`
+(owner-only), its record of the hidden partial files it has made, so that ones no
+job will resume can be cleaned up (see [protocol.md](protocol.md#stale-partials-partials-capability)).
 
 On Linux, each watched folder uses one inotify watch. If the kernel limit
 (`/proc/sys/fs/inotify/max_user_watches`) is reached, the admin page says so and
