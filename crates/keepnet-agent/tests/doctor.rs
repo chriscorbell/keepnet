@@ -45,6 +45,8 @@ fn config(hub_url: &str, credential: &str) -> AgentConfig {
         allow_insecure_http: hub_url.starts_with("http://"),
         ca_cert: None,
         read_only_paths: vec![],
+        trash_roots: vec![],
+        trash_roots_only: false,
         index: Default::default(),
     }
 }
