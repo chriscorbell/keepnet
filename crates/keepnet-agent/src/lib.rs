@@ -1,1 +1,42 @@
-//! Keepnet agent library.
+//! Keepnet agent: serves one machine's files to a Keepnet hub.
+//!
+//! The agent dials out to the hub over one WebSocket, answers its requests
+//! (list, stat, volumes, byte ranges) and uploads file bytes over separate
+//! HTTPS requests. It listens on no ports.
+//!
+//! Modules:
+//! - [`config`]: the TOML config file.
+//! - [`enroll`]: `join`, trading a join token for a credential.
+//! - [`connection`]: the WebSocket loop with reconnect and backoff.
+//! - `dispatch`: routes requests to [`ops`]; [`inflight`] tracks them for `Cancel`.
+//! - [`ops`]: `fs` (list/stat), `read` (ranges), `volumes`. Later milestones add
+//!   `write` (M4) and `hash` (M5) here, and an `index` module (M2).
+//! - [`paths`]: wire path <-> native path mapping, Windows drive listing.
+//! - [`readonly`], [`endpoint`], [`tls`]: read-only paths, hub URL rules, rustls setup.
+
+pub mod config;
+pub mod connection;
+mod dispatch;
+pub mod endpoint;
+pub mod enroll;
+pub mod inflight;
+pub mod ops;
+pub mod paths;
+pub mod readonly;
+pub mod tls;
+
+pub use config::{AgentConfig, default_config_path};
+pub use enroll::{JoinOptions, join};
+
+use std::path::Path;
+use tokio_util::sync::CancellationToken;
+
+/// Runs the agent until `shutdown` is cancelled. Re-reads the config file
+/// before every (re)connect attempt, so running [`join`] again (re-enroll)
+/// takes effect without a restart.
+pub async fn run(config_path: &Path, shutdown: CancellationToken) -> anyhow::Result<()> {
+    connection::run_with_timings(config_path, shutdown, connection::Timings::default()).await
+}
+
+#[doc(hidden)]
+pub use connection::{Timings, run_with_timings};

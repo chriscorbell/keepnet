@@ -1,0 +1,125 @@
+//! Read-only path matching.
+//!
+//! The agent config can mark paths as read-only. Write operations (M4) call
+//! [`ReadOnlyPaths::is_read_only`] and refuse with `ReadOnlyPath`. Matching is by
+//! whole path segments: `/srv/data/backup` covers `/srv/data/backup` and
+//! everything below it, but not `/srv/data/backup2`.
+
+use keepnet_proto::path;
+
+/// Whether comparisons ignore case on this OS (Windows and macOS file systems
+/// are case-insensitive by default).
+pub const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// A validated set of read-only wire-path prefixes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadOnlyPaths {
+    prefixes: Vec<String>,
+    case_insensitive: bool,
+}
+
+impl ReadOnlyPaths {
+    /// Builds a matcher using this OS's case rules.
+    pub fn new(paths: &[String]) -> Result<Self, String> {
+        Self::with_case(paths, CASE_INSENSITIVE)
+    }
+
+    /// Builds a matcher with explicit case rules (used by tests).
+    pub fn with_case(paths: &[String], case_insensitive: bool) -> Result<Self, String> {
+        let mut prefixes = Vec::with_capacity(paths.len());
+        for p in paths {
+            let wire = to_wire(p)
+                .ok_or_else(|| format!("read_only_paths: {p:?} is not an absolute path"))?;
+            prefixes.push(fold(&wire, case_insensitive));
+        }
+        Ok(Self {
+            prefixes,
+            case_insensitive,
+        })
+    }
+
+    /// True when `wire_path` is one of the configured paths or below one.
+    /// A path that can't be normalized is treated as read-only: the safe answer.
+    pub fn is_read_only(&self, wire_path: &str) -> bool {
+        let Ok(p) = path::normalize(wire_path) else {
+            return true;
+        };
+        let p = fold(&p, self.case_insensitive);
+        self.prefixes.iter().any(|prefix| covers(prefix, &p))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.prefixes.is_empty()
+    }
+}
+
+/// Accepts wire paths (`/srv/data`) and native Windows paths (`C:\data`).
+pub(crate) fn to_wire(p: &str) -> Option<String> {
+    path::windows_to_wire(p).or_else(|| path::normalize(p).ok())
+}
+
+fn fold(p: &str, case_insensitive: bool) -> String {
+    if case_insensitive {
+        p.to_lowercase()
+    } else {
+        p.to_string()
+    }
+}
+
+fn covers(prefix: &str, p: &str) -> bool {
+    if prefix == "/" {
+        return true;
+    }
+    p == prefix || (p.starts_with(prefix) && p.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ro(paths: &[&str], ci: bool) -> ReadOnlyPaths {
+        let v: Vec<String> = paths.iter().map(|s| s.to_string()).collect();
+        ReadOnlyPaths::with_case(&v, ci).unwrap()
+    }
+
+    #[test]
+    fn prefix_on_segment_boundaries() {
+        let m = ro(&["/srv/data/backup"], false);
+        assert!(m.is_read_only("/srv/data/backup"));
+        assert!(m.is_read_only("/srv/data/backup/2024/a.txt"));
+        assert!(m.is_read_only("/srv/data/backup/"));
+        assert!(!m.is_read_only("/srv/data/backup2"));
+        assert!(!m.is_read_only("/srv/data"));
+        assert!(!m.is_read_only("/srv/data/backu"));
+        assert!(!m.is_read_only("/other"));
+    }
+
+    #[test]
+    fn case_rules() {
+        let sensitive = ro(&["/srv/Data"], false);
+        assert!(!sensitive.is_read_only("/srv/data/x"));
+        let insensitive = ro(&["/srv/Data"], true);
+        assert!(insensitive.is_read_only("/SRV/data/x"));
+        assert!(!insensitive.is_read_only("/srv/database"));
+    }
+
+    #[test]
+    fn root_and_windows_forms() {
+        assert!(ro(&["/"], false).is_read_only("/anything/at/all"));
+        let m = ro(&[r"C:\Backups", "/d:/photos"], true);
+        assert!(m.is_read_only("/C:/Backups/2024"));
+        assert!(m.is_read_only("/c:/backups"));
+        assert!(m.is_read_only("/D:/Photos/x.jpg"));
+        assert!(!m.is_read_only("/C:/Users"));
+    }
+
+    #[test]
+    fn invalid_and_empty() {
+        assert!(ReadOnlyPaths::with_case(&["relative/path".to_string()], false).is_err());
+        let none = ReadOnlyPaths::default();
+        assert!(none.is_empty());
+        assert!(!none.is_read_only("/x"));
+        // Unparseable query paths fail safe.
+        assert!(ro(&["/a"], false).is_read_only("/a/../b"));
+    }
+}
