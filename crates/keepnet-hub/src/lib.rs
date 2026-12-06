@@ -14,6 +14,7 @@ pub mod index;
 pub mod nodes;
 pub mod preview;
 pub mod state;
+pub mod tls;
 pub mod user;
 pub mod util;
 pub mod zipstream;
@@ -21,8 +22,10 @@ pub mod zipstream;
 pub use config::Config;
 
 use anyhow::{Context, Result};
+use axum::serve::ListenerExt;
 use state::{AppState, Shared};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -34,12 +37,24 @@ pub struct RunningHub {
     pub addr: SocketAddr,
     state: Shared,
     server: JoinHandle<()>,
+    tls: Option<Arc<tls::TlsServer>>,
 }
 
 impl RunningHub {
     /// The shared state, for tests that want to look inside.
     pub fn state(&self) -> &Shared {
         &self.state
+    }
+
+    /// Re-reads the TLS certificate and key files and serves the new pair
+    /// to new connections (connections already open keep theirs). `Ok(false)`
+    /// when the hub isn't serving TLS. On error the previous certificate stays
+    /// in use.
+    pub fn reload_tls(&self) -> Result<bool> {
+        match &self.tls {
+            None => Ok(false),
+            Some(tls) => tls.reload().map(|()| true),
+        }
     }
 
     /// Resolves when the server stops on its own (e.g. a fatal error).
@@ -84,11 +99,18 @@ pub async fn start(config: Config) -> Result<RunningHub> {
         tracing::warn!("dev_mode is on: /api/v1/dev/* is enabled");
     }
 
+    // Load the certificate before binding anything: a bad pair is a startup error.
+    let tls = match &config.tls {
+        Some(paths) => Some(Arc::new(tls::TlsServer::load(paths)?)),
+        None => None,
+    };
+
     auth::password::warm_dummy_hash();
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
     let addr = listener.local_addr()?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
     let state = AppState::new(config, db, index);
     match &state.ui_dir {
         Some(d) => tracing::info!("serving the web UI from {}", d.display()),
@@ -129,21 +151,38 @@ pub async fn start(config: Config) -> Result<RunningHub> {
         });
     }
 
+    if let Some(tls) = &tls {
+        tls::spawn_reloader(tls.clone(), tls::RELOAD_POLL, state.shutdown.clone());
+    }
+
     let shutdown = state.shutdown.clone();
-    let server = tokio::spawn(async move {
-        let serve = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move { shutdown.cancelled().await });
-        if let Err(e) = serve.await {
-            tracing::error!("server error: {e}");
+    let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+    let server = match &tls {
+        Some(tls) => {
+            // `tap_io` gives axum's connect-info (the client's address, for
+            // rate limiting) a listener type it knows how to read.
+            let listener = tls.listener(listener).tap_io(|_| {});
+            tokio::spawn(async move {
+                let serve = axum::serve(listener, make_service)
+                    .with_graceful_shutdown(async move { shutdown.cancelled().await });
+                if let Err(e) = serve.await {
+                    tracing::error!("server error: {e}");
+                }
+            })
         }
-    });
-    tracing::info!("keepnet hub listening on {addr}");
+        None => tokio::spawn(async move {
+            let serve = axum::serve(listener, make_service)
+                .with_graceful_shutdown(async move { shutdown.cancelled().await });
+            if let Err(e) = serve.await {
+                tracing::error!("server error: {e}");
+            }
+        }),
+    };
+    tracing::info!("keepnet hub listening on {scheme}://{addr}");
     Ok(RunningHub {
         addr,
         state,
         server,
+        tls,
     })
 }

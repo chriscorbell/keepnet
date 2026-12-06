@@ -21,6 +21,9 @@ struct Cli {
 enum Command {
     /// Run the hub (the default).
     Serve,
+    /// Check that the hub is answering on its listen port, for container
+    /// and service health checks. Exits 0 when it is, 1 (with the reason) when not.
+    Healthcheck,
     /// Manage the owner account.
     User {
         #[command(subcommand)]
@@ -61,6 +64,13 @@ fn main() -> Result<()> {
         .build()?;
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => runtime.block_on(serve(config)),
+        Command::Healthcheck => match runtime.block_on(keepnet_hub::tls::probe_session(&config)) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                eprintln!("unhealthy: {e:#}");
+                std::process::exit(1);
+            }
+        },
         Command::User {
             command:
                 UserCommand::SetPassword {
@@ -91,17 +101,55 @@ async fn serve(config: Config) -> Result<()> {
     let hub = start(config).await?;
     let state = hub.state().clone();
     let mut hub = hub;
-    tokio::select! {
-        _ = shutdown_signal() => {
-            tracing::info!("shutting down");
-            hub.shutdown().await;
-        }
-        _ = hub.wait() => {
-            state.shutdown.cancel();
-            bail!("the server stopped unexpectedly");
+    let mut reload = reload_signal();
+    loop {
+        tokio::select! {
+            _ = shutdown_signal() => {
+                tracing::info!("shutting down");
+                hub.shutdown().await;
+                return Ok(());
+            }
+            _ = hub.wait() => {
+                state.shutdown.cancel();
+                bail!("the server stopped unexpectedly");
+            }
+            _ = reload.recv() => match hub.reload_tls() {
+                Ok(true) => tracing::info!("reloaded the TLS certificate (SIGHUP)"),
+                Ok(false) => tracing::info!("SIGHUP ignored: the hub isn't serving TLS"),
+                Err(e) => tracing::error!(
+                    "reloading the TLS certificate failed; still serving the previous one: {e:#}"
+                ),
+            },
         }
     }
-    Ok(())
+}
+
+/// SIGHUP on Unix; never fires elsewhere.
+struct ReloadSignal(#[cfg(unix)] Option<tokio::signal::unix::Signal>);
+
+fn reload_signal() -> ReloadSignal {
+    #[cfg(unix)]
+    {
+        let sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .map_err(|e| tracing::warn!("cannot listen for SIGHUP: {e}"))
+            .ok();
+        ReloadSignal(sig)
+    }
+    #[cfg(not(unix))]
+    {
+        ReloadSignal()
+    }
+}
+
+impl ReloadSignal {
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        if let Some(sig) = &mut self.0 {
+            sig.recv().await;
+            return;
+        }
+        std::future::pending::<()>().await
+    }
 }
 
 async fn shutdown_signal() {

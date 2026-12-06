@@ -31,6 +31,20 @@ pub struct Config {
     pub trust_forwarded_for: bool,
     /// Preview tools and limits (`[previews]`).
     pub previews: crate::preview::PreviewConfig,
+    /// Serve HTTPS with this certificate (`[tls]`). Unset: plain http, for
+    /// use behind a TLS-terminating reverse proxy or on loopback.
+    pub tls: Option<TlsConfig>,
+}
+
+/// The hub's own TLS certificate (`[tls]`). Both files are PEM and are
+/// re-read on SIGHUP and when they change on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// Certificate chain, leaf first.
+    pub cert: PathBuf,
+    /// Private key (PKCS#8, PKCS#1 or SEC1).
+    pub key: PathBuf,
 }
 
 impl Default for Config {
@@ -46,6 +60,7 @@ impl Default for Config {
             insecure_cookies: false,
             trust_forwarded_for: false,
             previews: Default::default(),
+            tls: None,
         }
     }
 }
@@ -119,6 +134,21 @@ impl Config {
         if let Some(v) = flag("KEEPNET_TRUST_FORWARDED_FOR")? {
             self.trust_forwarded_for = v;
         }
+        match (nonempty("KEEPNET_TLS_CERT"), nonempty("KEEPNET_TLS_KEY")) {
+            (Some(cert), Some(key)) => {
+                self.tls = Some(TlsConfig {
+                    cert: PathBuf::from(cert.trim()),
+                    key: PathBuf::from(key.trim()),
+                });
+            }
+            (Some(_), None) => bail!(
+                "KEEPNET_TLS_CERT is set but KEEPNET_TLS_KEY is not: set both (or neither) to serve HTTPS"
+            ),
+            (None, Some(_)) => bail!(
+                "KEEPNET_TLS_KEY is set but KEEPNET_TLS_CERT is not: set both (or neither) to serve HTTPS"
+            ),
+            (None, None) => {}
+        }
         self.previews.apply_env(&get)?;
         Ok(())
     }
@@ -128,6 +158,12 @@ impl Config {
         let url = self.public_url.trim();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             bail!("public_url must start with http:// or https://, got {url:?}");
+        }
+        if self.tls.is_some() && !url.starts_with("https://") {
+            bail!(
+                "the hub serves HTTPS ([tls] or KEEPNET_TLS_CERT is set), so public_url must start with https://, got {url:?}: \
+                 set public_url (KEEPNET_PUBLIC_URL) to the address people use to reach the hub, like https://hub.example.lan:7340"
+            );
         }
         self.previews.validate()?;
         Ok(())
@@ -243,6 +279,71 @@ mod tests {
     #[test]
     fn unknown_keys_are_rejected() {
         assert!(toml::from_str::<Config>("lisen = \"x\"").is_err());
+    }
+
+    #[test]
+    fn tls_from_file_and_env() {
+        let c: Config = toml::from_str(
+            "public_url = \"https://h.example.lan\"\n[tls]\ncert = \"/c.pem\"\nkey = \"/k.pem\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.tls,
+            Some(TlsConfig {
+                cert: "/c.pem".into(),
+                key: "/k.pem".into()
+            })
+        );
+        assert!(c.validate().is_ok());
+        assert!(toml::from_str::<Config>("[tls]\ncert = \"/c.pem\"").is_err());
+        assert!(toml::from_str::<Config>("[tls]\ncert = \"/c\"\nkey = \"/k\"\nx = 1").is_err());
+
+        // Env overrides the file.
+        let mut c = c;
+        let env: HashMap<&str, &str> = [
+            ("KEEPNET_TLS_CERT", "/e.pem"),
+            ("KEEPNET_TLS_KEY", "/e.key"),
+        ]
+        .into_iter()
+        .collect();
+        c.apply_env(|k| env.get(k).map(|v| v.to_string())).unwrap();
+        assert_eq!(c.tls.as_ref().unwrap().cert, PathBuf::from("/e.pem"));
+        assert_eq!(c.tls.as_ref().unwrap().key, PathBuf::from("/e.key"));
+
+        // Both or neither.
+        for (k, missing) in [
+            ("KEEPNET_TLS_CERT", "KEEPNET_TLS_KEY"),
+            ("KEEPNET_TLS_KEY", "KEEPNET_TLS_CERT"),
+        ] {
+            let mut c = Config::default();
+            let err = c
+                .apply_env(|name| (name == k).then(|| "/x".to_string()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(missing), "{err}");
+        }
+        let mut c = Config::default();
+        c.apply_env(|k| (k == "KEEPNET_TLS_CERT").then(|| "  ".to_string()))
+            .unwrap();
+        assert!(c.tls.is_none(), "blank counts as unset");
+    }
+
+    #[test]
+    fn tls_requires_an_https_public_url() {
+        let mut c = Config {
+            tls: Some(TlsConfig {
+                cert: "/c.pem".into(),
+                key: "/k.pem".into(),
+            }),
+            ..Config::default()
+        };
+        let err = c.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("https://") && err.contains("KEEPNET_PUBLIC_URL"),
+            "{err}"
+        );
+        c.public_url = "https://hub.example.lan:7340".into();
+        assert!(c.validate().is_ok());
     }
 
     #[test]
