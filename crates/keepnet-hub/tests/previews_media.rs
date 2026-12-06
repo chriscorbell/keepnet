@@ -108,6 +108,11 @@ async fn setup_with(configure: impl FnOnce(&mut Config)) -> Env {
     )
     .await
     .expect("agent joins");
+    // These tests don't use the index: keep the agent from walking this
+    // machine's disk.
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("\n[index]\nenabled = false\n");
+    std::fs::write(&config, text).unwrap();
     let shutdown = CancellationToken::new();
     tokio::spawn({
         let shutdown = shutdown.clone();
