@@ -76,13 +76,15 @@ describe('serverJobFields', () => {
   })
 
   it('writes a note for a source that was kept, by reason', () => {
-    const kept = (code: 'read_only_path' | 'cannot_trash' | 'stale' | 'invalid_request' | 'io') =>
+    const kept = (code: 'read_only_path' | 'cannot_trash' | 'stale' | 'invalid_request' | 'io' | 'not_found') =>
       serverJobFields(hubJob({ kind: 'move', state: 'done', items: [hubItem({ status: 'done', source_kept: { code, message: 'm' } })] })).notes
     expect(kept('read_only_path')).toEqual(['Kept “a.txt” on node-a: it is read-only there.'])
     expect(kept('cannot_trash')).toEqual(['Kept “a.txt” on node-a: it has no trash on its drive.'])
     expect(kept('stale')).toEqual(['Kept “a.txt” on node-a: it changed after it was copied.'])
     expect(kept('invalid_request')).toEqual(["Kept “a.txt” on node-a: some items in it weren't copied."])
     expect(kept('io')).toEqual(["Kept “a.txt” on node-a: it couldn't be moved to the trash."])
+    // A source that was already gone isn't "kept".
+    expect(kept('not_found')).toEqual(["“a.txt” was no longer on node-a after it was copied, so it wasn't moved to the trash."])
   })
 
   it('counts links and special files that were left out', () => {

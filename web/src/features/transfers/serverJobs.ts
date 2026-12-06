@@ -88,6 +88,8 @@ function title(t: TransferJob): string {
 function keptNote(item: TransferItem, node: string): string | null {
   const err = item.source_kept
   if (!err) return null
+  // Not kept at all: the source was gone before the move could trash it (and isn't in the trash).
+  if (err.code === 'not_found') return `“${item.name}” was no longer on ${node} after it was copied, so it wasn't moved to the trash.`
   const head = `Kept “${item.name}” on ${node}: `
   switch (err.code) {
     case 'read_only_path':

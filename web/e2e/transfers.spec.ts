@@ -2,6 +2,10 @@
 // agents: drag a folder from node-a onto a pinned folder on node-b (copy), Shift-drag and
 // Ctrl+X / Ctrl+V (move), and a name clash answered in the conflict dialog.
 //
+// The e2e hub paces node-to-node copies (scripts/dev.sh --e2e sets [transfers] max_bytes_per_sec,
+// about 1 MiB/s unless KEEPNET_E2E_TRANSFER_BPS says otherwise), so a few MiB take several seconds:
+// that is the window in which the tests below look at a copy that is half done.
+//
 // Every test works in its own scratch folders (e2e-xfer-<random>) under the two fixture folders,
 // pins its node-b folder for the sidebar drop target, and cleans everything up afterwards, so the
 // fixtures other specs rely on never change.
@@ -34,7 +38,7 @@ interface Fixture {
 }
 
 /** A folder with files, a subfolder and an empty file on node-a, an empty target folder on node-b, pinned. */
-async function newFixture(request: APIRequestContext): Promise<Fixture> {
+async function newFixture(request: APIRequestContext, opts: { bigBytes?: number } = {}): Promise<Fixture> {
   const id = scratchName("e2e-xfer");
   const srcDir = path.join(FILES, "node-a", id);
   const destName = scratchName("dest");
@@ -47,6 +51,8 @@ async function newFixture(request: APIRequestContext): Promise<Fixture> {
     "sub/deep/d.txt": Buffer.from("deep\n"),
     "empty.dat": Buffer.alloc(0),
   };
+  // A file that takes several seconds at the e2e pace, for tests that watch a copy in progress.
+  if (opts.bigBytes) files["big.bin"] = randomBytes(opts.bigBytes);
   for (const [rel, bytes] of Object.entries(files)) {
     const full = path.join(srcDir, top, rel);
     mkdirSync(path.dirname(full), { recursive: true });
@@ -121,6 +127,22 @@ function expectCopy(dir: string, fx: Fixture): void {
   }
 }
 
+/** What the hub lists in `node`'s trash. */
+async function trashedOn(page: Page, node: string): Promise<{ name: string; original_path: string; kind: string }[]> {
+  const res = await page.request.get("/api/v1/trash");
+  expect(res.status()).toBe(200);
+  const body = (await res.json()) as { nodes: { node: string; items: { name: string; original_path: string; kind: string }[] }[] };
+  return body.nodes.find((n) => n.node === node)?.items ?? [];
+}
+
+/** The hub's job whose items include `source` (newest first). */
+async function hubJobFor(page: Page, source: string): Promise<{ id: string; state: string; bytes_total: number; bytes_done: number } | undefined> {
+  const res = await page.request.get("/api/v1/transfers");
+  expect(res.status()).toBe(200);
+  const body = (await res.json()) as { jobs: { id: string; state: string; bytes_total: number; bytes_done: number; items: { source: string }[] }[] };
+  return body.jobs.find((j) => j.items.some((i) => i.source === source));
+}
+
 /** The panel's row for the job that mentions `name`, once it is done and verified. */
 async function expectVerified(page: Page, name: string, title: RegExp): Promise<Locator> {
   const job = page.getByTestId("transfer-job").filter({ hasText: name });
@@ -174,9 +196,18 @@ test("moves a folder to another node with Shift while dragging", async ({ page }
 
   await expectVerified(page, fx.top, /Moving/);
   expectCopy(path.join(fx.destDir, fx.top), fx);
-  // The source went to node-a's trash: gone from the folder, on disk and on screen.
+  // The source went to node-a's trash: gone from the folder, on disk and on screen...
   expect(existsSync(fx.topPath)).toBe(false);
   await expect(rowFor(page, fx.topPath)).toHaveCount(0);
+  // ...and it is in node-a's trash (the hub's list, then the trash page), not deleted.
+  const trashed = await trashedOn(page, "node-a");
+  expect(trashed.filter((t) => t.original_path === fx.topPath).map((t) => t.name)).toEqual([fx.top]);
+  expect(trashed.filter((t) => t.original_path === fx.topPath)[0]!.kind).toBe("dir");
+  await page.goto("/trash");
+  const section = page.locator('[data-testid="trash-node"][data-node="node-a"]');
+  await expect(section.getByTestId("trash-item").filter({ hasText: fx.top })).toHaveCount(1);
+  // And not in node-b's: that one got the copy.
+  expect((await trashedOn(page, "node-b")).some((t) => t.original_path === path.join(fx.destDir, fx.top))).toBe(false);
 });
 
 test("moves with Ctrl+X and Ctrl+V between nodes", async ({ page }) => {
@@ -236,4 +267,105 @@ test("the hub refuses a transfer within one node", async ({ page }) => {
     data: { kind: "copy", source_node: "node-a", sources: ["/srv/x"], dest_node: "node-a", dest_dir: "/srv/y" },
   });
   expect(res.status()).toBe(400);
+});
+
+test("the transfer panel shows a copy that is half done, then finishes it verified", async ({ page }) => {
+  const fx = await newFixture(page.request, { bigBytes: 6 * 1024 * 1024 });
+  await openFolder(page, "node-a", fx.srcDir);
+  await expect(rowFor(page, fx.topPath)).toBeVisible();
+
+  await drag(page, rowFor(page, fx.topPath), pinFor(page, fx.destName));
+
+  const job = page.getByTestId("transfer-job").filter({ hasText: fx.top });
+  await expect(job).toHaveCount(1);
+  const bar = job.getByRole("progressbar");
+  // Mid-progress: running, not yet verified, with a bar that is neither empty nor full.
+  await expect(job).toHaveAttribute("data-job-status", "running", { timeout: 20_000 });
+  await expect
+    .poll(async () => Number(await bar.getAttribute("aria-valuenow")), { timeout: 30_000, message: "the bar to move" })
+    .toBeGreaterThan(5);
+  const seen = Number(await bar.getAttribute("aria-valuenow"));
+  expect(seen).toBeLessThan(100);
+  await expect(job).not.toHaveAttribute("data-job-status", "done");
+  await expect(job).not.toHaveAttribute("data-verification", "verified");
+  // The hub agrees: some bytes are across, not all, and what is across never goes back.
+  const midway = await hubJobFor(page, path.join(fx.srcDir, fx.top));
+  expect(midway?.state).toBe("running");
+  expect(midway!.bytes_done).toBeGreaterThan(0);
+  expect(midway!.bytes_done).toBeLessThan(midway!.bytes_total);
+  // The copy goes on to the end: the bar never goes back, and the job ends verified.
+  let last = seen;
+  await expect
+    .poll(
+      async () => {
+        const status = await job.getAttribute("data-job-status");
+        const now = Number((await bar.getAttribute("aria-valuenow", { timeout: 500 }).catch(() => null)) ?? last);
+        if (now < last) return `the bar went back from ${last} to ${now}`;
+        last = now;
+        return status;
+      },
+      { timeout: 45_000, intervals: [250] },
+    )
+    .toBe("done");
+  await expect(job).toHaveAttribute("data-verification", "verified");
+  expectCopy(path.join(fx.destDir, fx.top), fx);
+});
+
+test("a cut stays on the clipboard until the move to another node is done", async ({ page }) => {
+  const fx = await newFixture(page.request, { bigBytes: 6 * 1024 * 1024 });
+  await openFolder(page, "node-a", fx.srcDir);
+  const row = rowFor(page, fx.topPath);
+  await row.locator(".cell-size").click();
+  await page.keyboard.press("Control+x");
+
+  await pinFor(page, fx.destName).click();
+  await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText(fx.destName);
+  const keep = rowFor(page, path.join(fx.destDir, "keep.txt"));
+  await expect(keep).toBeVisible();
+  await keep.locator(".cell-size").click();
+  await page.keyboard.press("Control+v");
+
+  const job = page.getByTestId("transfer-job").filter({ hasText: fx.top });
+  await expect(job).toHaveAttribute("data-job-status", "running", { timeout: 20_000 });
+  // Pasting the same cut again while it moves is refused, with a reason, and starts nothing.
+  await keep.locator(".cell-size").click();
+  await page.keyboard.press("Control+v");
+  await expect(page.getByRole("alert").filter({ hasText: "already being moved" })).toBeVisible();
+  await expect(page.getByTestId("transfer-job").filter({ hasText: fx.top })).toHaveCount(1);
+  expect(existsSync(fx.topPath)).toBe(true);
+
+  // Done: the cut is spent, so another paste has nothing to paste.
+  await expect(job).toHaveAttribute("data-job-status", "done", { timeout: 45_000 });
+  expect(existsSync(fx.topPath)).toBe(false);
+  await keep.locator(".cell-size").click();
+  await page.keyboard.press("Control+v");
+  await expect(page.getByRole("status").filter({ hasText: "Nothing to paste." })).toBeVisible();
+});
+
+test("a cut whose move is cancelled stays on the clipboard and can be pasted again", async ({ page }) => {
+  const fx = await newFixture(page.request, { bigBytes: 6 * 1024 * 1024 });
+  await openFolder(page, "node-a", fx.srcDir);
+  await rowFor(page, fx.topPath).locator(".cell-size").click();
+  await page.keyboard.press("Control+x");
+  await pinFor(page, fx.destName).click();
+  const keep = rowFor(page, path.join(fx.destDir, "keep.txt"));
+  await expect(keep).toBeVisible();
+  await keep.locator(".cell-size").click();
+  await page.keyboard.press("Control+v");
+
+  const job = page.getByTestId("transfer-job").filter({ hasText: fx.top });
+  await expect(job).toHaveAttribute("data-job-status", "running", { timeout: 20_000 });
+  const hub = await hubJobFor(page, path.join(fx.srcDir, fx.top));
+  expect(hub).toBeTruthy();
+  const cancelled = await page.request.post(`/api/v1/transfers/${hub!.id}/cancel`, { headers: CSRF });
+  expect(cancelled.status()).toBe(200);
+  await expect(job).toHaveAttribute("data-job-status", "cancelled", { timeout: 20_000 });
+  // The source was never touched and the cut is still there: paste it again and it goes through.
+  expect(existsSync(fx.topPath)).toBe(true);
+  await keep.locator(".cell-size").click();
+  await page.keyboard.press("Control+v");
+  await expect(page.getByTestId("transfer-job").filter({ hasText: fx.top })).toHaveCount(2);
+  await expect.poll(async () => (await hubJobFor(page, path.join(fx.srcDir, fx.top)))?.state, { timeout: 60_000 }).toBe("done");
+  expectCopy(path.join(fx.destDir, fx.top), fx);
+  expect(existsSync(fx.topPath)).toBe(false);
 });

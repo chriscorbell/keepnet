@@ -5,7 +5,9 @@
 #   scripts/dev.sh            hub :47340, Vite :47173 (open http://127.0.0.1:47173)
 #   scripts/dev.sh --no-vite  hub serves the built UI (web/dist) on :47340
 #   scripts/dev.sh --e2e      fresh state under .dev/e2e, hub on :47440 serving
-#                             web/dist, no Vite (used by the Playwright tests)
+#                             web/dist, no Vite (used by the Playwright tests);
+#                             node-to-node copies are paced to about 1 MiB/s
+#                             (KEEPNET_E2E_TRANSFER_BPS=<bytes> changes that)
 #   scripts/dev.sh --port <n> put the hub on another port (Playwright passes
 #                             KEEPNET_E2E_PORT this way)
 #   scripts/dev.sh --reset    wipe .dev/run (hub database, agent configs) first
@@ -109,6 +111,12 @@ data_dir = "$state/hub-data"
 ui_dir = "$root/web/dist"
 dev_mode = true
 TOML
+
+if [ "$mode" = e2e ] && [ -z "$hub_image" ]; then
+  # Pace node-to-node copies (about 1 MiB/s) so the e2e tests can look at one
+  # that is half done; KEEPNET_E2E_TRANSFER_BPS changes the pace (0: unlimited).
+  printf '\n[transfers]\nmax_bytes_per_sec = %s\n' "${KEEPNET_E2E_TRANSFER_BPS:-1048576}" >> "$state/hub.toml"
+fi
 
 if [ -n "$hub_image" ]; then
   # The hub in a container: host networking so the host's agents reach it on
