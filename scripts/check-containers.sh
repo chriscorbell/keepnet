@@ -15,7 +15,10 @@
 #
 # Only 127.0.0.1 is published, on a port docker picks. Everything it creates
 # (containers, network, volumes, temp files) is removed on every exit path;
-# the images stay (keepnet-hub:check, keepnet-agent:check) so a rerun is fast.
+# the images stay (keepnet-hub:check-<key>, keepnet-agent:check-<key>, tagged
+# per checkout, see scripts/lib/checkout.sh) so a rerun is fast. Each checkout
+# also gets its own cargo build cache inside the image builds (CARGO_CACHE_ID),
+# so checkouts with different sources never share compiled crates.
 # Every wait has a time limit (the builds get 20 minutes each, under the 45
 # minutes scripts/check.sh gives this whole script).
 #
@@ -30,6 +33,8 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+# shellcheck source=scripts/lib/checkout.sh
+. "$root/scripts/lib/checkout.sh"
 
 keep=0
 case "${1:-}" in
@@ -48,8 +53,11 @@ if ! command -v openssl >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; th
   exit 0
 fi
 
-hub_image=keepnet-hub:check
-agent_image=keepnet-agent:check
+key=$(checkout_key "$root")
+hub_image=keepnet-hub:check-$key
+agent_image=keepnet-agent:check-$key
+mapfile -t build_args < <(checkout_label "$root")
+build_args+=(--build-arg "CARGO_CACHE_ID=$key")
 run=$(openssl rand -hex 4)
 net=keepnet-check-$run
 hub=keepnet-check-hub-$run      # also the hub's name on the private network
@@ -108,11 +116,12 @@ is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = 
 # `timeout --foreground` keeps the child in this script's process group, so
 # the signal scripts/check.sh (or Ctrl-C) sends to the group reaches docker
 # too and the traps above run.
+checkout_prune_images
 log "building $hub_image (the first build downloads about 1 GB)"
-timeout --foreground 1200 docker build -q -f deploy/hub/Dockerfile --target standard -t "$hub_image" . >/dev/null \
+timeout --foreground 1200 docker build -q -f deploy/hub/Dockerfile --target standard "${build_args[@]}" -t "$hub_image" . >/dev/null \
   || die "the hub image didn't build"
 log "building $agent_image"
-timeout --foreground 1200 docker build -q -f deploy/agent/Dockerfile -t "$agent_image" . >/dev/null \
+timeout --foreground 1200 docker build -q -f deploy/agent/Dockerfile "${build_args[@]}" -t "$agent_image" . >/dev/null \
   || die "the agent image didn't build"
 log "image sizes: hub $(docker image inspect -f '{{.Size}}' "$hub_image" | awk '{printf "%.0f MB", $1/1e6}'), agent $(docker image inspect -f '{{.Size}}' "$agent_image" | awk '{printf "%.1f MB", $1/1e6}')"
 

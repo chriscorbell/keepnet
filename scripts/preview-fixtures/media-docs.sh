@@ -13,7 +13,10 @@ set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 out="$root/crates/keepnet-hub/tests/fixtures/previews"
-image=keepnet-hub-tools-test
+# The tools image is tagged per checkout, like scripts/check-previews.sh does.
+# shellcheck source=scripts/lib/checkout.sh
+. "$root/scripts/lib/checkout.sh"
+image=keepnet-hub-tools-test:$(checkout_key "$root")
 
 if { ! command -v ffmpeg >/dev/null 2>&1 || ! command -v soffice >/dev/null 2>&1; } \
   && [ -z "${KEEPNET_FIXTURES_IN_DOCKER:-}" ]; then
@@ -24,7 +27,8 @@ if { ! command -v ffmpeg >/dev/null 2>&1 || ! command -v soffice >/dev/null 2>&1
   fi
   if ! docker image inspect "$image" >/dev/null 2>&1; then
     echo "media-docs: building $image (the first build downloads about 1 GB)" >&2
-    docker build -f "$root/deploy/hub/Dockerfile" --target tools-test -t "$image" "$root"
+    docker build -f "$root/deploy/hub/Dockerfile" --target tools-test \
+      --label "org.keepnet.checkout=$(cd "$root" && pwd -P)" -t "$image" "$root"
   fi
   mkdir -p "$out"
   docker run --rm -u "$(id -u):$(id -g)" \

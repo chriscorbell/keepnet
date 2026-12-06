@@ -32,9 +32,15 @@ RUN apk add --no-cache musl-dev ca-certificates binutils
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+# The build directory is cached between builds. cargo decides freshness by
+# file mtimes, which COPY keeps, so a cache shared by different checkouts could
+# hand one checkout crates built from another's source: scripts that build
+# from several checkouts pass a per-checkout CARGO_CACHE_ID (see
+# scripts/lib/checkout.sh). A plain `docker build` uses the default one.
+ARG CARGO_CACHE_ID=default
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,id=keepnet-agent-target-${CARGO_CACHE_ID},target=/src/target,sharing=locked \
     cargo build --release -p keepnet-agent --locked && \
     install -D target/release/keepnet-agent /out/keepnet-agent && \
     if readelf -l /out/keepnet-agent | grep -q INTERP || readelf -d /out/keepnet-agent 2>/dev/null | grep -q NEEDED; then \

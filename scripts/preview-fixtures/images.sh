@@ -36,7 +36,10 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 out="$root/crates/keepnet-hub/tests/fixtures/previews/images"
-image=keepnet-hub-tools-test
+# The tools image is tagged per checkout, like scripts/check-previews.sh does.
+# shellcheck source=scripts/lib/checkout.sh
+. "$root/scripts/lib/checkout.sh"
+image=keepnet-hub-tools-test:$(checkout_key "$root")
 
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "images.sh: docker is not available" >&2
@@ -44,7 +47,8 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
 fi
 
 mkdir -p "$out"
-docker build -q -f "$root/deploy/hub/Dockerfile" --target tools-test -t "$image" "$root" >/dev/null
+docker build -q -f "$root/deploy/hub/Dockerfile" --target tools-test \
+  --label "org.keepnet.checkout=$(cd "$root" && pwd -P)" -t "$image" "$root" >/dev/null
 
 docker run --rm -i -e OWNER="$(id -u):$(id -g)" -v "$out":/out "$image" sh -s <<'CONTAINER'
 set -eu
