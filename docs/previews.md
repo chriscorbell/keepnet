@@ -1,0 +1,206 @@
+# Previews
+
+Select a file and press Space (or click the eye icon) to open it in quick look,
+and see thumbnails in the grid. The hub makes every preview: it fetches the bytes
+from the agent, converts them with external tools where the browser can't show the
+file itself, and caches the results.
+
+Every tool is optional. When one is missing, the previews that need it are
+turned off, quick look says why, and the file stays one click from a download.
+`GET /api/v1/previews/capabilities` (and the startup log) lists what the hub
+found and what is disabled.
+
+## What each type needs
+
+| Type | How it's shown | Needs |
+| --- | --- | --- |
+| JPEG, PNG, GIF, WebP, AVIF | The original file in the browser. Grid thumbnails (320 px WebP) are made by the hub. | libvips for thumbnails |
+| BMP, ICO | The original file in the browser, as is; no thumbnail | nothing |
+| HEIC / HEIF | Converted to WebP (up to 4096 px) | libvips with libheif |
+| Camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, PEF, SRW and more) | Converted to WebP | ImageMagick with libraw |
+| PSD, PSB | Converted to WebP (the flattened image) | ImageMagick |
+| TIFF | Converted to WebP | libvips |
+| SVG | The original file, shown only as an image (`<img>`), never inline; no thumbnail | nothing |
+| Video | The browser's own player when it can play the file, else a live transcode (H.264/AAC in fragmented MP4). Posters in the grid. | ffmpeg and ffprobe (the browser alone is enough for formats it plays) |
+| Audio | The browser's own player, or a live transcode to AAC; cover art as the thumbnail | ffmpeg and ffprobe |
+| PDF | pdf.js in the page with text selection, find and zoom; first-page thumbnails | pdfium for thumbnails only |
+| Word, Excel, PowerPoint, OpenDocument | Converted to PDF by LibreOffice (cached), then shown with pdf.js | LibreOffice (`full` image) |
+| Text, code, JSON, YAML, logs, Markdown | CodeMirror 6 with syntax highlighting; Markdown rendered and sanitized, with a source toggle. Loaded in 512 KiB chunks; read-only for now. | nothing |
+| Files with no extension | Opened as text if the first 8 KiB look like text | nothing |
+| Anything else | A metadata panel and a download button | nothing |
+
+### Tools
+
+| Tool | Program | Used for |
+| --- | --- | --- |
+| ffmpeg 8 | `ffmpeg`, `ffprobe` | media details, video posters, audio cover art, transcoding |
+| libvips 8.17 | `vips` | thumbnails, HEIC, TIFF; always run with `VIPS_BLOCK_UNTRUSTED=1` |
+| ImageMagick 7 | `magick` | camera RAW (libraw) and PSD, under a restrictive policy |
+| pdfium | `libpdfium.so` | PDF first-page thumbnails, in a separate worker process |
+| LibreOffice | `soffice` | Office documents to PDF (`full` image only) |
+
+Override the program names or paths in `[previews]` (see
+[configuration.md](configuration.md#previews)). PDF thumbnails use the
+`libpdfium.so` named by `pdfium_lib` / `KEEPNET_PDFIUM_LIB`; only when that isn't
+set does the hub look in `/usr/lib`, `/usr/local/lib`, `/opt/pdfium/lib` and its own
+directory. A configured path that doesn't work disables PDF thumbnails (and says
+why) instead of falling back to another copy.
+
+## Container images
+
+| Image | Contains | Size (x86_64) |
+| --- | --- | --- |
+| `standard` | everything above except LibreOffice | about 0.7 GB |
+| `full` | `standard` + LibreOffice Writer, Calc, Impress and fonts | about 1.7 GB |
+
+Build them with `docker build -f deploy/hub/Dockerfile --target standard .` (or
+`--target full`; a build without `--target` gives `standard`); see [deploy/README.md](../deploy/README.md) and the Compose
+example in [deploy/compose.example.yaml](../deploy/compose.example.yaml). Running
+the hub without a container works too: install the tools you want (they are found
+on `PATH`) and, for PDF thumbnails, run `scripts/fetch-pdfium.sh` and set
+`KEEPNET_PDFIUM_LIB`.
+
+## Hardware video
+
+Transcoding is software (`libx264`) unless the hub finds a working hardware
+encoder at startup. In `auto` mode it tries VAAPI (Intel Quick Sync hardware through
+the Intel media driver, and AMD GPUs) on the render node (`/dev/dri/renderD*`), then
+QSV, each with a one-second test encode, and uses the first that works. Set
+`hw_accel = "none"` to force software, or `"vaapi"` / `"qsv"` to try only that one
+(if its test encode fails, the hub logs a warning and uses software). The choice
+shows up in the capabilities as `hw_accel` and in the startup log. If a hardware
+encode fails when a stream starts, the hub retries once in software.
+
+In a container, hardware video needs two things: the device and the host's render
+group. Without both, the hub falls back to software and says so in the log.
+
+```sh
+docker run ... --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" ...
+```
+
+In Compose, use `devices: ["/dev/dri:/dev/dri"]` and `group_add: ["<render GID>"]`
+with the numeric group ID that owns `/dev/dri/renderD128` on the host (it differs
+between distributions, so look it up). The image's own `video` group only covers
+`/dev/dri/card*`; the render node belongs to the host's `render` group, which the
+image doesn't know by name, so it has to be added by number.
+
+The image's VAAPI drivers are x86_64 only. ffmpeg's own `qsv` mode needs Intel's
+VPL runtime (`libvpl` and the oneVPL GPU runtime), which Alpine doesn't package and
+the images don't include, so QSV's test encode fails there and `auto` ends up on
+VAAPI, which drives the same Quick Sync hardware. `qsv` only works if you build an
+image (or install tools on the host) that has a VPL runtime.
+
+## How previews are made and cached
+
+The cache lives in `<data_dir>/previews/` (files sharded by hash) with an index
+in the hub's database. An entry is keyed by node, path, size and modification time,
+so a changed file gets a new preview and old ones age out. The total size is capped
+by `preview_cache_mb` (10 GB by default); when it's exceeded the least recently
+used entries are removed down to about 90% of the limit. A failure is remembered
+(for up to 24 hours) only when the file itself is the problem: a tool rejected it (it
+exited with an error, as for a corrupt image or document), it is over a size limit,
+or an audio file has no cover art, so it isn't retried on every scroll. Nothing
+else is remembered: a timeout, a missing tool, an offline node, a failed download
+or a cancelled request is tried again next time. Remembered failures are also
+cleared whenever the hub restarts, so installing a missing codec or raising a limit
+takes effect right away. The scratch directory `<data_dir>/previews/tmp` is emptied
+at startup. Delete the whole `previews` directory at any time; it's rebuilt on
+demand.
+
+Thumbnail URLs carry the file's size and modification time, so browsers cache them
+for a year, and a cached thumbnail is served without contacting the agent (it keeps
+working when the node is offline). Several requests for the same thumbnail share
+one conversion, and a conversion nobody is waiting for any more is cancelled.
+
+Video that the browser can play is streamed straight from the agent with Range
+support, so seeking is instant. Anything else is transcoded on the fly. The UI
+tells the player which to use from a quick `ffprobe` of the file; the rule is
+conservative (MP4/MOV/WebM/Ogg/MP3/M4A/WAV/FLAC with H.264, VP8, VP9 or AV1 video
+and AAC, MP3, Opus, Vorbis or FLAC audio), so Matroska, AVI, WMV, HEVC and similar
+are transcoded even when a particular browser could play them.
+
+A transcode is cut short when it can't be useful: if the player stops reading for
+3 minutes (a closed or stalled connection) ffmpeg is killed and its slot freed, and
+a request to start beyond the end of the file is refused rather than producing an
+empty stream.
+
+## Security
+
+The hub opens files that come from other machines, so every converter is treated as
+hostile-input-facing:
+
+- **Separate processes.** ffmpeg, vips, ImageMagick and LibreOffice run as child
+  processes in their own process group; a timeout or a closed browser tab kills the
+  whole group. pdfium is a library, so it runs in a `keepnet-hub preview-worker`
+  child process rather than inside the hub. A crashing converter turns into an
+  error for that one file.
+- **Limits.** Converters run with a wall-clock timeout, a CPU-time limit, a
+  maximum output file size (`RLIMIT_FSIZE`), a memory limit and lower priority. The
+  memory limit is an address-space limit for libvips, ImageMagick and the pdfium
+  worker, and a heap limit (`RLIMIT_DATA`) for ffmpeg and LibreOffice, which map large
+  regions they never touch. Every converter also gets `oom_score_adj` 1000, so under
+  memory pressure the kernel kills a converter before it kills the hub. Files over
+  `max_input_mb` (images, PDFs) or `office_max_input_mb` aren't converted. Only a few
+  conversions run at once, and transcodes beyond `max_transcodes` get a "busy, try
+  again" answer.
+- **No loader surprises.** libvips runs with `VIPS_BLOCK_UNTRUSTED=1`, which blocks
+  its ImageMagick, SVG and PDF loaders, so a file with a misleading name can't reach
+  them. ImageMagick is always given an explicit format (`dng:file`, `psd:file`) and
+  runs under `deploy/hub/imagemagick-policy.xml`: only the `dng` (every camera RAW
+  format) and PSD readers and the WebP/PNG/JPEG/TIFF writers (write-only) are
+  allowed, with no SVG, MSL, MVG, text, URL, PDF or PostScript handling, no
+  delegates (external programs), no `@file` indirection, and memory, disk, size and
+  time limits.
+- **Media from agents stays on loopback.** ffmpeg and ffprobe read the file through
+  a loopback-only HTTP URL guarded by a random token that exists only while the
+  transcode runs. They are started with `-protocol_whitelist http,tcp` and a list of
+  ordinary media demuxers, so a file can't make them open local files or other hosts
+  (a playlist such as HLS, DASH or `.m3u8`, an SDP file, or a concat list), and a
+  file that turns out to be a playlist or another network source is refused.
+- **No active content.** HTML and SVG are never rendered inline: SVG is shown only
+  through an `<img>` (which can't run script), HTML is shown as source text. Raw
+  files and derived images are served with `X-Content-Type-Options: nosniff` and a
+  sandboxing Content-Security-Policy. Markdown is rendered with `marked`, then
+  sanitized with DOMPurify: no scripts, styles, frames, forms or event handlers,
+  no `javascript:` links, remote images are blocked, and links open in a new tab
+  with `rel="noopener noreferrer"`.
+- **Read-only for now.** Quick look never writes to a file.
+
+## Limits and defaults
+
+| What | Value | Setting |
+| --- | --- | --- |
+| Thumbnail size | 320 px on the long edge (WebP, quality 75) | fixed |
+| Converted image size | at most 4096 px (WebP, quality 85) | fixed |
+| Largest image or PDF the hub converts | 512 MB | `max_input_mb` |
+| Largest Office file converted | 100 MB | `office_max_input_mb` |
+| Image and PDF conversion timeout | 60 s | `timeout_secs` |
+| Office conversion timeout | 120 s | `office_timeout_secs` |
+| Memory limit for image and PDF converters | 2048 MB | `memory_limit_mb` |
+| Simultaneous transcodes | 2 | `max_transcodes` |
+| Simultaneous thumbnail conversions | half the CPUs, 1 to 4 | `thumbnail_workers` |
+| Office conversions at once | 1 | fixed |
+| Text loaded per request | 512 KiB | fixed |
+| Largest text file that will be editable (later milestone) | 2 MiB | fixed |
+| Preview cache | 10 GB | `preview_cache_mb` |
+
+## Known limits
+
+- **Seeking in transcoded video.** The stream is a progressive fragmented MP4 with
+  no Range support (Safari insists on Range for a normal `<video>` source, and a
+  live transcode has no length to offer). Seeking works through the player's own
+  seek bar in Keepnet's UI, which restarts the transcode at the chosen time. The
+  browser's built-in controls only move within what has already been received,
+  and a transcoded video can't be saved from the player's menu (download the
+  original instead). Files the browser plays directly have normal seeking.
+- **Transcode quality.** Up to 1080p H.264 and AAC stereo, tuned for a quick start
+  rather than size. Audio-only files drop the video track.
+- **Animated GIF and WebP** get a thumbnail of the first frame.
+- **PSD, PSB and RAW** show the flattened or embedded-processed image, not layers
+  or the camera's settings.
+- **Office fidelity** depends on LibreOffice and its fonts: unusual fonts are
+  replaced and complex layouts can shift. The first preview of a document takes a
+  few seconds; later ones come from the cache.
+- **Password-protected or damaged files** show an error rather than a preview.
+- **Files over the limits** above, and files from an offline node that aren't
+  cached yet, can't be previewed.

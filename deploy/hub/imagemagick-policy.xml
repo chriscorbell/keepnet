@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ImageMagick policy for the Keepnet hub. Deny by default: only the coders
+     Keepnet uses can run. Camera RAW (every format goes
+     through the `dng` coder, which is libraw) and PSD can be read; WebP (the
+     hub's output) and PNG, JPEG and TIFF can only be written, never read, so a hostile file can't reach SVG, MSL, MVG, text, URL, PDF or
+     PostScript handling, delegates (external programs), `@file` indirection or
+     filters, and a misnamed JPEG or PNG can't be decoded through ImageMagick.
+     The hub always passes an explicit coder prefix (`dng:file`, `psd:file`)
+     and runs ImageMagick under its own memory, CPU and time limits as well;
+     the resource limits here are a second line. -->
+<!DOCTYPE policymap [
+  <!ELEMENT policymap (policy)*>
+  <!ATTLIST policymap xmlns CDATA #FIXED "">
+  <!ELEMENT policy EMPTY>
+  <!ATTLIST policy xmlns CDATA #FIXED "" domain NMTOKEN #REQUIRED
+    name NMTOKEN #IMPLIED pattern CDATA #IMPLIED rights NMTOKEN #IMPLIED
+    stealth NMTOKEN #IMPLIED value CDATA #IMPLIED>
+]>
+<policymap>
+  <policy domain="resource" name="memory" value="1GiB"/>
+  <policy domain="resource" name="map" value="2GiB"/>
+  <policy domain="resource" name="disk" value="4GiB"/>
+  <policy domain="resource" name="area" value="256MP"/>
+  <policy domain="resource" name="width" value="32KP"/>
+  <policy domain="resource" name="height" value="32KP"/>
+  <policy domain="resource" name="time" value="120"/>
+  <policy domain="resource" name="thread" value="2"/>
+  <policy domain="resource" name="list-length" value="32"/>
+  <policy domain="resource" name="file" value="256"/>
+  <policy domain="resource" name="max-memory-request" value="512MiB"/>
+  <policy domain="resource" name="max-profile-size" value="2MiB"/>
+  <policy domain="delegate" rights="none" pattern="*"/>
+  <policy domain="path" rights="none" pattern="@*"/>
+  <policy domain="filter" rights="none" pattern="*"/>
+  <policy domain="module" rights="none" pattern="*"/>
+  <policy domain="module" rights="read | write" pattern="{DNG,PSD,WEBP,PNG,JPEG,TIFF}"/>
+  <policy domain="coder" rights="none" pattern="*"/>
+  <policy domain="coder" rights="read" pattern="{DNG,PSD,PSB}"/>
+  <policy domain="coder" rights="write" pattern="{WEBP,PNG,JPEG,JPG,TIFF,TIF}"/>
+</policymap>

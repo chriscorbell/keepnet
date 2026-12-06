@@ -1,0 +1,73 @@
+# Example Docker Compose file for the Keepnet hub. Change the placeholders
+# (hostnames, paths, group IDs) and run it in place, from the repository root
+# (the build context below is the repository root, so the Dockerfile and the
+# sources are found):
+#
+#   docker compose -f deploy/compose.example.yaml build
+#   docker compose -f deploy/compose.example.yaml run --rm keepnet-hub user set-password --username owner
+#   docker compose -f deploy/compose.example.yaml up -d
+#
+# To run a copy somewhere else (say /srv/keepnet/compose.yaml), build or pull
+# the image yourself and replace the `build:` section with `image: <your image>`;
+# otherwise set `context:` to the path of a checkout of this repository.
+#
+# The hub speaks plain HTTP on port 7340. Put a reverse proxy (or a VPN or
+# tunnel that provides HTTPS) in front of it: session cookies are Secure, so
+# login needs HTTPS. See docs/configuration.md for every setting.
+services:
+  keepnet-hub:
+    # `standard` has every preview tool except LibreOffice (no Office
+    # previews). Use `target: full` (and a different tag) to add Word, Excel,
+    # PowerPoint and OpenDocument previews; it is about 1 GB larger.
+    build:
+      context: ..          # the repository root, relative to this file
+      dockerfile: deploy/hub/Dockerfile
+      target: standard
+    image: keepnet-hub:latest
+    restart: unless-stopped
+
+    environment:
+      # The URL your browser and your agents use to reach the hub. Agents get it
+      # in their join command, so it must be reachable from every machine.
+      KEEPNET_PUBLIC_URL: https://hub.example.lan
+      # Preview cache limit in MB (thumbnails, converted images, Office PDFs).
+      KEEPNET_PREVIEW_CACHE_MB: "10240"
+      # Behind a reverse proxy that sets X-Forwarded-For:
+      # KEEPNET_TRUST_FORWARDED_FOR: "true"
+      # Preview tuning (all optional; see docs/previews.md):
+      # KEEPNET_HW_ACCEL: auto        # auto | vaapi | qsv | none
+      # KEEPNET_MAX_TRANSCODES: "2"   # simultaneous video transcodes
+
+    ports:
+      # Loopback only: the reverse proxy on this machine forwards to it.
+      - "127.0.0.1:7340:7340"
+
+    volumes:
+      # The database, sessions and the preview cache. The container user is
+      # uid/gid 10001; a named volume gets the right owner automatically. For
+      # a bind mount, run `chown 10001:10001 /srv/keepnet/hub` first.
+      - keepnet-data:/data
+      # - /srv/keepnet/hub:/data
+
+    # Hardware video encoding (VAAPI; Intel Quick Sync hardware, AMD). It needs
+    # both lines: the device, and the numeric ID of the host group that owns
+    # /dev/dri/renderD128 (`stat -c %g /dev/dri/renderD128`); the image doesn't
+    # know that group by name. Without them, video is transcoded in software.
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "105"      # the host's render group ID
+
+    # Hardening. The hub needs no privileges; previews run converters on files
+    # from your machines, so keep the container locked down.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    # deploy:
+    #   resources:
+    #     limits: { memory: 4g, cpus: "4" }
+
+volumes:
+  keepnet-data:

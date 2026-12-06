@@ -26,7 +26,7 @@ internet.
 
 ## Status
 
-Early development. Working today (milestones M0 and M1):
+Early development. Working today (milestones M0, M1 and M3):
 
 - Agent enrollment with one-time join tokens, rename, revoke and re-enroll
 - Owner login (Argon2id, 30-day sliding sessions, sign out everywhere, rate-limited
@@ -38,10 +38,17 @@ Early development. Working today (milestones M0 and M1):
   works), and folders or multi-selections as zips streamed on the fly
 - Drag-out to the desktop in Chrome-family browsers (one file, or a selection as a
   zip), pending hands-on checks on macOS and Windows
+- Previews (press Space on a file): thumbnails in the grid; images including HEIC,
+  camera RAW, TIFF and PSD; video and audio, played directly when the browser can
+  and transcoded on the fly (with hardware encoding where available) when not; PDF
+  with find and zoom; Word, Excel, PowerPoint and OpenDocument files (through
+  LibreOffice); and text, code and sanitized Markdown. See
+  [docs/previews.md](docs/previews.md)
+- Hub container images (`standard` and `full`) with the preview tools included, see
+  [deploy/README.md](deploy/README.md)
 
-Planned: index and search, previews (images incl. HEIC/RAW, video, PDF, Office,
-code), file management with trash, verified transfers between nodes, packaging
-(service install, container images) and a self-hosting guide.
+Planned: index and search, file management with trash, verified transfers between
+nodes, the agent's service install and container image, and a self-hosting guide.
 
 ## Repository layout
 
@@ -51,16 +58,37 @@ crates/keepnet-proto    shared types and the versioned wire protocol; generates 
 crates/keepnet-agent    agent binary
 crates/keepnet-hub      hub binary (HTTP API, agent connections, file relay)
 web/                    React + TypeScript UI (pnpm, Vite), built to static files the hub serves
-deploy/                 service templates (container images come later)
-docs/                   configuration reference, protocol notes, security model
-scripts/                dev.sh (local hub + two agents) and check.sh (every check)
+deploy/                 hub container images (Dockerfile, Compose example), service templates
+docs/                   configuration reference, previews, protocol notes, security model
+scripts/                dev.sh (local hub + two agents), check.sh (every check), check-previews.sh (tool tests in a container)
 ```
 
 ## Development
 
 Requirements: Rust (stable), Node.js 22+ and pnpm, plus `ffmpeg` for the sample
 videos. Optional: `zig` and `cargo-zigbuild` to cross-build the agent for Windows
-and macOS.
+and macOS; Docker for the preview tool tests and the hub images.
+
+The hub finds the preview tools on `PATH`; a tool you don't have just turns off the
+previews that need it, and `scripts/dev.sh` prints which ones it found. The tools
+are `ffmpeg`/`ffprobe`, `vips` (libvips, with libheif for HEIC), `magick`
+(ImageMagick 7 with libraw) and `soffice` (LibreOffice). For PDF thumbnails run
+`scripts/fetch-pdfium.sh` once; it downloads pdfium to `.dev/tools/pdfium`, which
+`scripts/dev.sh` picks up. The tests that need real tools run in a container that has
+all of them, so you don't need to install anything:
+
+```sh
+scripts/check-previews.sh                                  # builds the tool image, runs the tool-dependent tests
+scripts/check-previews.sh -- thumbnails_                   # only tests with "thumbnails_" in their name
+scripts/check-previews.sh -- --test previews thumbnails_   # one test file, filtered
+scripts/check-previews.sh -- -- --nocapture                # options for the test harness
+```
+
+Anything the script doesn't recognize before the first `--` is an error; what comes
+after it goes to `cargo test`.
+
+Without Docker the script says so and exits cleanly, and the tool-dependent tests
+skip themselves in a plain `cargo test`.
 
 ```sh
 pnpm -C web install
@@ -76,13 +104,13 @@ places to look, including a 100,000-file folder at `.dev/files/node-b/big-folder
 Use `--no-vite` to have the hub serve the built UI instead, and `--reset` to start
 from an empty database. Ctrl+C stops everything.
 
-Run every check (format, lints, Rust and web tests, agent cross builds, the
-TypeScript type freshness check, the 300 KB initial-JS budget, and the Playwright
-end-to-end proofs):
+Run every check (format, lints, Rust and web tests, the preview tool tests in a
+container, agent cross builds, the TypeScript type freshness check, the 300 KB
+initial-JS budget, and the Playwright end-to-end proofs):
 
 ```sh
 scripts/check.sh          # everything
-scripts/check.sh --fast   # skip cross builds and Playwright
+scripts/check.sh --fast   # skip the container tests, cross builds and Playwright
 ```
 
 The UI's API types are generated from `crates/keepnet-proto`. After changing a type
@@ -108,5 +136,21 @@ keepnet-agent join https://hub.example.lan --token kjt_...
 keepnet-agent run
 ```
 
-See [docs/configuration.md](docs/configuration.md) for every setting and
+## Running it in a container
+
+```sh
+docker build -f deploy/hub/Dockerfile --target standard -t keepnet-hub .
+docker volume create keepnet-data
+docker run --rm -it -v keepnet-data:/data keepnet-hub user set-password --username owner
+docker run -d -p 127.0.0.1:7340:7340 -e KEEPNET_PUBLIC_URL=https://hub.example.lan \
+  -v keepnet-data:/data keepnet-hub
+```
+
+Use `--target full` for an image that adds LibreOffice for Office previews.
+[deploy/README.md](deploy/README.md) has the details and a Compose example, and
+[docs/previews.md](docs/previews.md) covers hardware video encoding (it needs
+`--device /dev/dri` plus the host's render group ID).
+
+See [docs/configuration.md](docs/configuration.md) for every setting,
+[docs/previews.md](docs/previews.md) for how previews work and what they need, and
 [docs/security.md](docs/security.md) for the security model.

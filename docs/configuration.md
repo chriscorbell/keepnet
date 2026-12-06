@@ -9,9 +9,9 @@ The hub reads a TOML file (`keepnet-hub serve --config hub.toml`, or the path in
 | --- | --- | --- | --- |
 | `listen` | `KEEPNET_LISTEN` | `127.0.0.1:7340` | Address and port to listen on. Use `0.0.0.0:7340` in a container. |
 | `public_url` | `KEEPNET_PUBLIC_URL` | `http://127.0.0.1:7340` | The URL browsers and agents use to reach the hub. Shown in join commands. |
-| `data_dir` | `KEEPNET_DATA_DIR` | `./data` | Holds the SQLite database (`keepnet.db`). |
+| `data_dir` | `KEEPNET_DATA_DIR` | `./data` | Holds the SQLite database (`keepnet.db`) and the preview cache (`previews/`). |
 | `ui_dir` | `KEEPNET_UI_DIR` | `./web/dist` if present | The built web UI. |
-| `preview_cache_mb` | `KEEPNET_PREVIEW_CACHE_MB` | `10240` | Preview cache size limit (used once previews exist). |
+| `preview_cache_mb` | `KEEPNET_PREVIEW_CACHE_MB` | `10240` | Preview cache size limit in MB. The least recently used previews are removed when it's exceeded. |
 | `trash_days` | `KEEPNET_TRASH_DAYS` | `30` | Days trash is kept (used once trash exists). |
 | `dev_mode` | `KEEPNET_DEV_MODE` | `false` | Enables development-only endpoints. Never enable it in a real deployment. |
 | `insecure_cookies` | `KEEPNET_INSECURE_COOKIES` | `false` | Drops the `Secure` cookie flag. Happens automatically when `public_url` is plain HTTP on a loopback address. |
@@ -23,6 +23,42 @@ Example:
 listen = "0.0.0.0:7340"
 public_url = "https://hub.example.lan"
 data_dir = "/var/lib/keepnet"
+```
+
+### Previews
+
+The `[previews]` table configures the tools the hub uses for thumbnails and
+previews and how much work it does at once. Every tool is optional: one that isn't
+found turns off the previews that need it. The container images have all of them
+on `PATH`. See [previews.md](previews.md) for what each one does.
+
+| Key | Env var | Default | Meaning |
+| --- | --- | --- | --- |
+| `ffmpeg` | `KEEPNET_FFMPEG` | `ffmpeg` | ffmpeg program: video posters, audio cover art, transcoding. |
+| `ffprobe` | `KEEPNET_FFPROBE` | `ffprobe` | ffprobe program: media details. |
+| `vips` | `KEEPNET_VIPS` | `vips` | libvips' `vips` command: image thumbnails, HEIC/HEIF, TIFF. |
+| `magick` | `KEEPNET_MAGICK` | `magick` | ImageMagick 7's `magick` command: camera RAW and PSD. |
+| `soffice` | `KEEPNET_SOFFICE` | `soffice` | LibreOffice: Word, Excel, PowerPoint and OpenDocument files. |
+| `pdfium_lib` | `KEEPNET_PDFIUM_LIB` | searched | Path to `libpdfium.so` for PDF thumbnails. When set, only that file is tried (if it doesn't work, PDF thumbnails are off and the reason is shown). Unset: looks in `/usr/lib`, `/usr/local/lib`, `/opt/pdfium/lib` and next to the hub binary. The container images set it. |
+| `hw_accel` | `KEEPNET_HW_ACCEL` | `auto` | Hardware video encoding: `auto` (try VAAPI, then QSV, at startup), `vaapi` or `qsv` (try only that one), or `none` (software only). A hardware encoder that doesn't work falls back to software. The container images have VAAPI drivers but no QSV (VPL) runtime, so on Intel they use VAAPI. In a container the render node also needs `--device /dev/dri` and the host's render group ID, see [previews.md](previews.md#hardware-video). |
+| `vaapi_device` | `KEEPNET_VAAPI_DEVICE` | first `/dev/dri/renderD*` | The VAAPI render node. |
+| `max_transcodes` | `KEEPNET_MAX_TRANSCODES` | `2` | Video transcodes that may run at once. More requests wait briefly, then get a "busy" answer. |
+| `thumbnail_workers` | | `0` | Thumbnails made at once. `0`: half the CPUs, between 1 and 4. |
+| `max_input_mb` | | `512` | Largest image or PDF the hub downloads to convert or thumbnail. |
+| `office_max_input_mb` | | `100` | Largest Office file the hub converts. |
+| `timeout_secs` | | `60` | Time limit for one image or PDF conversion. |
+| `office_timeout_secs` | | `120` | Time limit for one Office conversion. |
+| `memory_limit_mb` | | `2048` | Memory limit for converter processes: an address-space limit for libvips, ImageMagick and the pdfium worker, and a heap limit for ffmpeg and LibreOffice. |
+
+Example:
+
+```toml
+preview_cache_mb = 20480
+
+[previews]
+hw_accel = "vaapi"
+max_transcodes = 3
+soffice = "/opt/libreoffice/program/soffice"
 ```
 
 Manage the owner account from the command line:

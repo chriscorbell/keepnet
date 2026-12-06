@@ -7,6 +7,16 @@
 #   scripts/dev.sh --e2e      fresh state under .dev/e2e, hub on :47440 serving
 #                             web/dist, no Vite (used by the Playwright tests)
 #   scripts/dev.sh --reset    wipe .dev/run (hub database, agent configs) first
+#   scripts/dev.sh --hub-image <tag>
+#                             run the hub from a container image (for example
+#                             keepnet-hub:dev, see deploy/README.md) with host
+#                             networking instead of the cargo-built binary; the
+#                             agents and fixtures still run on the host. The
+#                             hub serves the image's own built UI.
+#
+# Preview tools: the hub finds ffmpeg, vips, magick and soffice on PATH. For PDF
+# thumbnails run scripts/fetch-pdfium.sh once; this script then points the hub at
+# .dev/tools/pdfium. Startup prints which tools the hub found.
 #
 # Sign in as "dev" with password "keepnet-dev-password". Fixture files are in
 # .dev/files (node-a: a small tree and test videos; node-b: a 100,000-file
@@ -19,15 +29,21 @@ cd "$root"
 
 mode=dev
 reset=0
-for arg in "$@"; do
-  case "$arg" in
+hub_image=
+while [ $# -gt 0 ]; do
+  case "$1" in
     --no-vite) mode=no-vite ;;
     --e2e) mode=e2e ;;
     --reset) reset=1 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
-    *) echo "unknown option: $arg" >&2; exit 2 ;;
+    --hub-image) hub_image=${2:?--hub-image needs an image tag}; shift ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
+  shift
 done
+if [ -n "$hub_image" ] && ! command -v docker >/dev/null 2>&1; then
+  echo "dev: --hub-image needs docker" >&2; exit 1
+fi
 
 user=dev
 password=keepnet-dev-password
@@ -45,20 +61,34 @@ hub_url="http://127.0.0.1:$port"
 files="$root/.dev/files"
 mkdir -p "$state"
 
+hub_container=keepnet-dev-hub-$port
 pids=()
 cleanup() {
   trap - EXIT INT TERM
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  [ -z "$hub_image" ] || docker rm -f "$hub_container" >/dev/null 2>&1 || true
   wait 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "dev: building hub and agent" >&2
-cargo build -q -p keepnet-hub -p keepnet-agent
+if [ -n "$hub_image" ]; then
+  echo "dev: building agent (the hub runs from image $hub_image)" >&2
+  cargo build -q -p keepnet-agent
+else
+  echo "dev: building hub and agent" >&2
+  cargo build -q -p keepnet-hub -p keepnet-agent
+fi
 hub_bin="$root/target/debug/keepnet-hub"
 agent_bin="$root/target/debug/keepnet-agent"
+
+# PDF thumbnails: use the pdfium that scripts/fetch-pdfium.sh installed.
+if [ -z "${KEEPNET_PDFIUM_LIB:-}" ]; then
+  for lib in "$root"/.dev/tools/pdfium/lib/libpdfium.*; do   # .so on Linux, .dylib on macOS
+    if [ -f "$lib" ]; then export KEEPNET_PDFIUM_LIB="$lib"; break; fi
+  done
+fi
 
 scripts/fixtures.sh "$files"
 
@@ -70,12 +100,32 @@ ui_dir = "$root/web/dist"
 dev_mode = true
 TOML
 
-# Create the dev owner account (idempotent: resets the password).
-printf '%s\n' "$password" | "$hub_bin" user set-password --config "$state/hub.toml" \
-  --username "$user" --password-stdin >/dev/null
+if [ -n "$hub_image" ]; then
+  # The hub in a container: host networking so the host's agents reach it on
+  # loopback, the host user so files in hub-data stay yours, and /dev/dri when
+  # there is a render node so hardware video encoding can be tried.
+  mkdir -p "$state/hub-data"
+  hub_docker=(docker run --rm --user "$(id -u):$(id -g)" -v "$state/hub-data:/data"
+    -e KEEPNET_LISTEN="127.0.0.1:$port" -e KEEPNET_PUBLIC_URL="$hub_url" -e KEEPNET_DEV_MODE=true)
+  shopt -s nullglob
+  render_nodes=(/dev/dri/renderD*)
+  shopt -u nullglob
+  if [ ${#render_nodes[@]} -gt 0 ]; then
+    hub_docker+=(--device /dev/dri)
+    for node in "${render_nodes[@]}"; do hub_docker+=(--group-add "$(stat -c %g "$node")"); done
+  fi
+  printf '%s\n' "$password" | "${hub_docker[@]}" -i "$hub_image" user set-password \
+    --username "$user" --password-stdin >/dev/null
+  "${hub_docker[@]}" --name "$hub_container" --network host "$hub_image" serve > "$state/hub.log" 2>&1 &
+  pids+=($!)
+else
+  # Create the dev owner account (idempotent: resets the password).
+  printf '%s\n' "$password" | "$hub_bin" user set-password --config "$state/hub.toml" \
+    --username "$user" --password-stdin >/dev/null
 
-"$hub_bin" serve --config "$state/hub.toml" > "$state/hub.log" 2>&1 &
-pids+=($!)
+  "$hub_bin" serve --config "$state/hub.toml" > "$state/hub.log" 2>&1 &
+  pids+=($!)
+fi
 
 for _ in $(seq 1 100); do
   curl -fsS "$hub_url/api/v1/session" >/dev/null 2>&1 && break
@@ -100,6 +150,20 @@ for node in node-a node-b; do
 done
 
 echo "dev: hub $hub_url (logs in $state), user '$user' / '$password'" >&2
+# Which preview tools did the hub find? (Detection runs in the background at
+# startup; the capabilities endpoint waits for it.)
+if tools=$(curl -fsS --max-time 30 -b "$jar" "$hub_url/api/v1/previews/capabilities" 2>/dev/null); then
+  printf '%s' "$tools" | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+found = [t["name"] for t in c["tools"] if t["available"]]
+missing = [t["name"] for t in c["tools"] if not t["available"]]
+hw = c.get("hw_accel", "none")
+print("dev: preview tools found: " + (", ".join(found) or "none") + "; missing: " + (", ".join(missing) or "none") + "; video encoding: " + hw)
+' >&2 || echo "dev: could not read the preview capabilities" >&2
+else
+  echo "dev: preview capabilities not available from this hub" >&2
+fi
 echo "dev: fixtures: node-a:$files/node-a  node-b:$files/node-b/big-folder" >&2
 
 if [ "$mode" = dev ]; then

@@ -1,0 +1,13 @@
+# Keep the build context small and free of local-only files.
+/target
+**/node_modules
+/.dev
+/web/dist
+/web/test-results
+/web/playwright-report
+.git
+*.local.md
+SPEC.md
+.privacy-patterns.local
+# Test data isn't needed to build the images.
+**/tests/fixtures
