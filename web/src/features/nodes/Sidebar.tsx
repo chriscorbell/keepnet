@@ -8,7 +8,7 @@ import { parentPath } from '../../app/paths'
 import type { Route } from '../../app/router'
 import type { NodeSummary, Pin } from '../../proto/generated'
 import { Link } from '../../ui/Link'
-import { useNow } from '../../ui/hooks'
+import { useNow, usePhone } from '../../ui/hooks'
 import { AccountMenu } from '../auth/AccountMenu'
 import { useSession } from '../auth/session'
 import { SourceLink } from '../auth/SourceLink'
@@ -146,6 +146,7 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
   const { nodes, status, error } = useNodes()
   const [theme, setTheme] = useTheme()
   const now = useNow()
+  const phone = usePhone()
   const [opened, setOpened] = useState(readExpanded)
   const toggle = useCallback((name: string, open: boolean) => {
     setOpened((prev) => {
@@ -174,7 +175,8 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
         <NewButton variant="sidebar" />
       </div>
 
-      <SearchButton className="search-btn" />
+      {/* On a desktop the header's search field is the way in; the drawer on a phone keeps a button. */}
+      {phone && <SearchButton className="search-btn" />}
 
       <div className="side-scroll">
         <h2 className="side-heading">Machines</h2>

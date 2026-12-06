@@ -41,6 +41,14 @@ describe('placesOf', () => {
     ])
   })
 
+  it('leaves system mounts (boot, EFI, snaps, macOS system volumes) out', () => {
+    const list = placesOf({
+      places: [],
+      volumes: [vol('/boot'), vol('/boot/efi'), vol('/snap/hello/42'), vol('/System/Volumes/Data'), vol('/bootleg'), vol('/Volumes/Archive')],
+    })
+    expect(list.map((p) => p.path)).toEqual(['/bootleg', '/Volumes/Archive'])
+  })
+
   it('marks network filesystems as shares', () => {
     const list = placesOf({ places: [], volumes: [vol('/mnt/storage', { label: 'storage', fs_type: 'nfs4' })] })
     expect(list).toEqual([{ name: 'storage', path: '/mnt/storage', kind: 'share' }])

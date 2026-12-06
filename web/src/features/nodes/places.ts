@@ -81,6 +81,17 @@ function volumeName(v: Volume): string {
  * folders, the owner's own), then its volumes other than `/` (network filesystems as shares).
  * A path appears once, the first time it is listed.
  */
+/**
+ * Mounts that hold the system, not files someone browses to: the boot and EFI partitions, snap
+ * packages, and macOS's own system volumes. They stay in the volume list (with their disk use),
+ * just not among the places.
+ */
+const SYSTEM_MOUNTS = /^\/(boot|efi|snap|run|System\/Volumes|private\/var\/vm)(\/|$)/i
+
+export function isSystemMount(mountPoint: string): boolean {
+  return SYSTEM_MOUNTS.test(mountPoint)
+}
+
 export function placesOf(node: Pick<NodeSummary, 'places' | 'volumes'>): PlaceLink[] {
   const seen = new Set<string>()
   const out: PlaceLink[] = []
@@ -92,7 +103,7 @@ export function placesOf(node: Pick<NodeSummary, 'places' | 'volumes'>): PlaceLi
   }
   for (const p of node.places ?? []) add({ name: p.name, path: p.path, kind: p.kind })
   for (const v of node.volumes ?? []) {
-    if (samePathKey(v.mount_point) === '/') continue
+    if (samePathKey(v.mount_point) === '/' || isSystemMount(v.mount_point)) continue
     add({ name: volumeName(v), path: v.mount_point, kind: isShareFs(v.fs_type) ? 'share' : 'volume' })
   }
   return out
