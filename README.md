@@ -75,7 +75,8 @@ crates/keepnet-hub      hub binary (HTTP API, agent connections, file relay)
 web/                    React + TypeScript UI (pnpm, Vite), built to static files the hub serves
 deploy/                 hub and agent container images, Compose examples, service templates
 docs/                   self-hosting guide, configuration reference, previews, protocol notes, security model
-scripts/                dev.sh (local hub + two agents), check.sh (every check), check-previews.sh (tool tests in a container)
+scripts/                dev.sh (local hub + two agents), check.sh (every check), check-previews.sh (tool tests in a container),
+                        check-containers.sh (container smoke test), release.sh (release builds)
 ```
 
 ## Development
@@ -124,8 +125,9 @@ generated configs), so the search palette (Cmd/Ctrl+K) finds the fixtures rather
 than your home folder.
 
 Run every check (format, lints, Rust and web tests, the preview tool tests in a
-container, agent cross builds, the TypeScript type freshness check, the 300 KB
-initial-JS budget, and the Playwright end-to-end proofs):
+container, the container smoke test, agent cross builds, the TypeScript type
+freshness check, the 300 KB initial-JS budget, and the Playwright end-to-end
+proofs):
 
 ```sh
 scripts/check.sh          # everything
@@ -136,6 +138,19 @@ The Playwright run starts its own hub on port 47440; set `KEEPNET_E2E_PORT` to u
 another one, for example when two checkouts run their checks at the same time.
 Every step has a time limit, and a step that hangs is stopped and reported as
 failed (`KEEPNET_CHECK_STEP_TIMEOUT=<seconds>` overrides the limits).
+
+`scripts/check-containers.sh` is the container smoke test that `check.sh` runs when
+Docker is available (without Docker it skips cleanly). It builds the hub and agent
+images, runs them against each other on a private network with the hub serving its
+own TLS from a throwaway certificate, enrolls the agent from environment variables,
+checks that the node comes online and a mounted folder lists, and removes everything
+it created. Run it on its own when you change anything under `deploy/`.
+
+`scripts/release.sh` builds the release binaries into `dist/` with a `SHA256SUMS`
+file: the agent for Linux (x86_64 and aarch64) and Windows, the hub for Linux, the
+built web UI and the `deploy/` folder as a tarball. It needs `zig`,
+`cargo-zigbuild` and pnpm, and leaves the macOS binaries and the container images to
+CI. `scripts/release.sh --version 0.2.0` names the files for another version.
 
 Two measurements are kept out of the checks because they take minutes and gigabytes:
 

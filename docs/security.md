@@ -16,8 +16,14 @@ read-only in the agent config, and keep the hub off the public internet.
   needs `--user <name>` and runs as that user; and `install` refuses to set up an
   agent that would run as root or Administrator unless you pass `--allow-root`.
   `keepnet-agent doctor` flags an agent running as root or Administrator
-  (check `user`). On Windows service mode, use a dedicated account that has access
-  only to the folders you want to share.
+  (check `user`; on Linux it looks at the running agent's own process). On
+  Windows service mode, use a dedicated account that has access only to the
+  folders you want to share. `install --service` hands the config's folder to that
+  account (full control for it and the Administrators group, and removes the
+  installing account's own entry), so the credential stays private to it; put the binary somewhere every account can
+  read but only administrators can write, such as `C:\Program Files\keepnet\`,
+  so a less-trusted account can't swap it. For the same reason, a Linux system
+  unit's binary belongs in `/usr/local/bin`, not in a home folder.
 - **Mark irreplaceable paths read-only** with `read_only_paths` in the agent
   config. The agent enforces this itself: it refuses to write, rename, move or
   delete anything under those paths, so even a compromised hub can't change them.
@@ -47,6 +53,10 @@ carry `Secure`. [self-hosting.md](self-hosting.md#https) covers the options.
 - Sessions are random tokens stored hashed, in `HttpOnly`, `Secure`,
   `SameSite=Strict` cookies that last 30 days and renew with use. "Sign out
   everywhere" ends all of them.
+- `trust_forwarded_for` is off by default. Turn it on only when a reverse proxy
+  you control is the only way to reach the hub: otherwise a client can send its own
+  `X-Forwarded-For` and pick the address the login rate limiter and audit log see.
+  Don't set it when the hub serves its own TLS.
 - Every request that changes something needs a custom header, which browsers won't
   send cross-site without a CORS preflight the hub never grants.
 - Each agent has its own credential, stored hashed on the hub, which can be revoked
@@ -67,7 +77,8 @@ carry `Secure`. [self-hosting.md](self-hosting.md#https) covers the options.
   owner-only: mode 0600 in a 0700 folder on Linux and macOS, and on Windows an
   access list that grants only the owner's account. The status file
   (`agent-status.json`) is private the same way. `keepnet-agent doctor` checks the
-  permissions (`config_permissions`) and prints the exact command to fix them. If
+  permissions (`config_permissions`; it checks the config's folder too when that
+  folder is named `keepnet`) and prints the exact command to fix them. If
   you suspect a credential leaked, revoke the node in the admin page and enroll
   it again.
 - **`doctor` doesn't disturb a running agent.** Its credential check asks the hub
@@ -77,4 +88,6 @@ carry `Secure`. [self-hosting.md](self-hosting.md#https) covers the options.
   running only an agent.
 - **Enrollment is single-use.** A join token is valid for an hour and works once.
   In a container, `KEEPNET_JOIN_TOKEN` is used only when there's no config file;
-  once the agent is enrolled the variable is ignored, and you should remove it.
+  once the agent is enrolled the variable is ignored, and you should remove it. The
+  agent checks that it can write its config folder before it spends the token, so a
+  folder with the wrong owner fails without using it up.

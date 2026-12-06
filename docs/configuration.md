@@ -15,7 +15,7 @@ The hub reads a TOML file (`keepnet-hub serve --config hub.toml`, or the path in
 | `trash_days` | `KEEPNET_TRASH_DAYS` | `30` | Days trash is kept (used once trash exists). |
 | `dev_mode` | `KEEPNET_DEV_MODE` | `false` | Enables development-only endpoints. Never enable it in a real deployment. |
 | `insecure_cookies` | `KEEPNET_INSECURE_COOKIES` | `false` | Drops the `Secure` cookie flag. Happens automatically when `public_url` is plain HTTP on a loopback address. |
-| `trust_forwarded_for` | `KEEPNET_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for the client IP (login rate limiting, audit log) when behind a reverse proxy. The hub uses the last entry, the one your proxy appends. |
+| `trust_forwarded_for` | `KEEPNET_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for the client IP (login rate limiting, audit log) when behind a reverse proxy. The hub uses the last entry, the one your proxy appends. Leave it off without a proxy (including with the hub's own `[tls]`), or clients can spoof their address. |
 | `[tls]` `cert` | `KEEPNET_TLS_CERT` | unset | PEM certificate chain (leaf first). Set with `key` to make the hub serve HTTPS itself. See [HTTPS](#https). |
 | `[tls]` `key` | `KEEPNET_TLS_KEY` | unset | PEM private key (PKCS#8, PKCS#1 or SEC1) for `cert`. |
 
@@ -52,6 +52,8 @@ key  = "/etc/keepnet/hub.key"
   connections get the new certificate; open ones keep the old one.
 - The TLS handshake has a 10-second limit, and a slow or failing client can't
   hold up others. The hub offers HTTP/1.1 only, which is what WebSockets need.
+- Don't set `trust_forwarded_for` for a hub serving TLS itself: with no proxy,
+  `X-Forwarded-For` comes from the client and would let it pick its own address.
 - Agents trust the system's certificate store plus the CA certificate given with
   `keepnet-agent join --ca-cert`, so a certificate from a private CA needs that
   option (see [self-hosting.md](self-hosting.md#a-private-ca)).
@@ -141,9 +143,9 @@ The agent is one binary, `keepnet-agent`. Its commands:
 | --- | --- |
 | `join <hub-url> --token <token>` | Enroll this machine and write the config file. Flags: `--ca-cert <pem>` (trust this CA for the hub), `--allow-insecure-http` (plain `http://` to a loopback hub, for development). The token can also come from `KEEPNET_JOIN_TOKEN`. |
 | `run` | Connect to the hub and serve files until stopped. `--log-file <path>` appends the log to a file instead of standard error (the file is rotated to `<path>.old` at start when it's over 10 MB). Without a config file, and with `KEEPNET_HUB_URL` and `KEEPNET_JOIN_TOKEN` set, it enrolls first (see [Containers](#containers)). |
-| `install` | Set the agent up to start at login or boot: a systemd unit on Linux, a LaunchAgent on macOS, a startup task on Windows. Flags: `--dry-run`, `--system` and `--user <name>` (Linux system unit), `--service` and `--service-account <account>` (Windows service), `--allow-root`, `--binary <path>`, `--no-start`. |
-| `uninstall` | Stop the agent and remove what `install` set up; the config file stays. Flags: `--dry-run`, `--system`, `--user <name>`, `--service`. |
-| `doctor` | Check the setup and say how to fix each problem. `--json` prints the report as JSON; `--timeout <secs>` is the limit for each network step (default 10). Exits 1 if a check failed. |
+| `install` | Set the agent up to start at login or boot: a systemd unit on Linux (enabled, then restarted, so running it again after an upgrade restarts the agent), a LaunchAgent on macOS, a startup task on Windows. The service account or `--user` must be able to read the binary (use `/usr/local/bin` or `C:\Program Files\keepnet\` for those installs). A Linux system unit refuses a config owned by someone other than `--user`. The Windows service mode hands the config's folder to the service account with `icacls` and leaves the service stopped until you set its password; see [self-hosting.md](self-hosting.md#windows). Flags: `--dry-run`, `--system` and `--user <name>` (Linux system unit), `--service` and `--service-account <account>` (Windows service), `--allow-root`, `--binary <path>`, `--no-start`. |
+| `uninstall` | Stop the agent and remove what `install` set up; the config folder (config, `index-state.json`, `agent-status.json`) stays, so delete it yourself for a full cleanup. Flags: `--dry-run`, `--system`, `--user <name>`, `--service`. |
+| `doctor` | Check the setup and say how to fix each problem. `--json` prints the report as JSON; `--timeout <secs>` is the limit for each network step (default 10). Exits 1 if a check failed. For a Windows service, run it as the service account. See [Troubleshooting](self-hosting.md#troubleshooting) for the checks. |
 | `healthcheck` | Exit 0 when the running agent is connected or reconnecting, 1 otherwise. Reads the status file (below). Used by the container health check. |
 | `version` | Print the agent and protocol versions. |
 
@@ -164,7 +166,9 @@ Default location:
 On Windows the file, and its folder when the agent creates it, get an
 owner-only access list that grants just your account, so other users on the
 machine can't read the credential. `doctor` checks that the file is still private
-(it accepts access for the system and for Administrators too).
+(it accepts access for the system and for Administrators too), and checks the
+folder as well when it's named `keepnet`, as in the default locations and the
+container image.
 
 | Key | Meaning |
 | --- | --- |
@@ -200,7 +204,11 @@ another user. It sets `KEEPNET_AGENT_CONFIG=/config/keepnet/agent.toml` and
 `HOME=/config`; `/config` is a volume, and the agent creates `/config/keepnet`
 as a private folder. Mount the folders to serve under `/data/<name>`. On first
 start, `KEEPNET_HUB_URL` and `KEEPNET_JOIN_TOKEN` enroll the agent; after that
-the config in `/config` is used and the token is ignored. The image's health
+the config in `/config` is used and the token is ignored. Before it uses the
+token, the agent checks that its uid can write `/config/keepnet`; if not (or if
+an existing config can't be looked at), it stops with a message and the token is
+unspent. Fix it by running the container as the folder's owner or changing the
+host folder or volume's owner to the container's uid. The image's health
 check runs `keepnet-agent healthcheck`. See
 [self-hosting.md](self-hosting.md#storage-appliances-and-other-container-hosts)
 for a full walkthrough.
@@ -209,13 +217,13 @@ for a full walkthrough.
 
 While it runs, the agent writes `agent-status.json` next to its config file (so
 `/config/keepnet/agent-status.json` in the image). It holds the connection state
-(`starting`, `connected`, `disconnected`, `rejected` or `incompatible`), when that
+(`starting`, `connected`, `disconnected`, `rejected`, `incompatible` or `stopped`, the last word of an agent that shut down on purpose), when that
 state began, the last error, the agent's version and process ID, an indexing
 summary, and, on macOS, whether Full Disk Access was granted. It's rewritten on
 every change and once a minute. `keepnet-agent healthcheck` and `doctor` read it:
 a file that hasn't been updated for three minutes means the agent has stopped or
 hung, and an agent that has been disconnected or starting for over five minutes,
-or that was rejected or is incompatible, is unhealthy. The file is owner-only
+or that was rejected, is incompatible or has stopped, is unhealthy. The file is owner-only
 and is safe to delete; the agent writes a new one.
 
 ### Indexing and watching
@@ -238,6 +246,9 @@ On Linux, each watched folder uses one inotify watch. If the kernel limit
 (`/proc/sys/fs/inotify/max_user_watches`) is reached, the admin page says so and
 the remaining folders are rescanned on a schedule; raise the limit with
 `sysctl fs.inotify.max_user_watches=524288` (and persist it in `/etc/sysctl.d/`)
-for real-time updates everywhere. `keepnet-agent doctor` shows the current limit.
+for real-time updates everywhere. If the agent's own `max_watches` cap was what
+ran out, raise that instead. `keepnet-agent doctor` shows the current limit, and
+suggests a higher kernel limit only when the kernel's was the one hit, and a
+higher `max_watches` when the agent's cap was.
 
 Log verbosity follows `RUST_LOG` (default `info`).

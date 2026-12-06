@@ -72,7 +72,9 @@ TLS you'll pick the port yourself, for example 7340 or 443.
 ## Run the hub with Docker Compose
 
 The repository's [`deploy/compose.example.yaml`](../deploy/compose.example.yaml)
-is the starting point. Copy it, then change what the comments in it point out.
+is the starting point. Copy it, then change what the comments in it point out. If
+you don't have a checkout, each release has the same files in
+`keepnet-deploy-<version>.tar.gz` (unpack it and look in the `deploy/` folder).
 
 **Pick an image.** Each release publishes two hub images to the GitHub container
 registry, for x86_64 and aarch64 (the repository's own path, in lowercase, comes
@@ -97,7 +99,7 @@ services:
     restart: unless-stopped
     environment:
       KEEPNET_PUBLIC_URL: https://hub.example.lan
-      KEEPNET_TRUST_FORWARDED_FOR: "true"   # only behind a reverse proxy
+      # KEEPNET_TRUST_FORWARDED_FOR: "true"   # only behind a reverse proxy (see HTTPS)
     ports:
       - "127.0.0.1:7340:7340"
     volumes:
@@ -157,7 +159,13 @@ pdfium). Preview tools (`ffmpeg`, `vips`, `magick`, `soffice`)
 are found on `PATH`; whichever you don't install just turns off the previews that
 need it.
 
+The systemd unit and the Compose files aren't separate downloads: they're in the
+release's `keepnet-deploy-<version>.tar.gz`, which unpacks to a `deploy/` folder
+(a repository checkout has the same folder). The commands below run from the folder
+that holds both that `deploy/` folder and the downloaded files.
+
 ```sh
+tar -xzf keepnet-deploy-<version>.tar.gz                                 # creates deploy/
 sudo useradd --system --home-dir /var/lib/keepnet --shell /usr/sbin/nologin keepnet
 sudo install -m 0755 keepnet-hub-<version>-linux-x86_64 /usr/local/bin/keepnet-hub
 sudo mkdir -p /usr/local/share/keepnet /etc/keepnet
@@ -167,7 +175,7 @@ listen = "127.0.0.1:7340"
 public_url = "https://hub.example.lan"
 data_dir = "/var/lib/keepnet"
 ui_dir = "/usr/local/share/keepnet/web"
-trust_forwarded_for = true
+# trust_forwarded_for = true   # only when a reverse proxy is in front (see HTTPS)
 EOF
 sudo install -m 0644 deploy/systemd/keepnet-hub.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -210,7 +218,8 @@ forwards to the hub on `127.0.0.1:7340`. In every case:
 - **No request size limit.** Uploads can be as large as your files.
 - **Client addresses.** Set `KEEPNET_TRUST_FORWARDED_FOR=true` (or
   `trust_forwarded_for = true`) so the hub's login rate limiter and audit log see
-  the real client address instead of the proxy's. The hub uses the last
+  the real client address instead of the proxy's. It is off by default, and
+  should stay off without a proxy. The hub uses the last
   `X-Forwarded-For` entry, which is the one your proxy appends, so only enable
   this when the proxy is the only way to reach the hub, and bind the hub to
   loopback as the examples do.
@@ -326,12 +335,25 @@ In Compose, mount the files read-only and set the variables:
 
 The certificate and key must be readable by the container user (uid 10001).
 
+Leave `trust_forwarded_for` / `KEEPNET_TRUST_FORWARDED_FOR` **off** here. With
+no proxy in front, nothing trustworthy sets `X-Forwarded-For`, so turning it on
+would let any client claim any address and dodge the login rate limiter and
+skew the audit log.
+
 **Renewing.** The hub reloads the certificate and key without restarting when it
-receives `SIGHUP` (`docker kill --signal=HUP keepnet-hub`, or
-`systemctl reload keepnet-hub` with the unit file from the repository) and also
-notices on its own when either file changes (it checks every 30 seconds). A failed reload keeps the old
-certificate and logs an error, so a half-written renewal can't take the hub
-down. Connections already open keep the certificate they started with.
+receives `SIGHUP` and also notices on its own when either file changes (it checks
+every 30 seconds). To send the signal:
+
+- Under Compose: `docker compose kill -s HUP keepnet-hub` (the example has no
+  `container_name`, so name the service, not a container).
+- For a container you started with `docker run --name keepnet-hub`:
+  `docker kill -s HUP keepnet-hub`.
+- With the systemd unit from the release's `deploy/` folder:
+  `systemctl reload keepnet-hub`.
+
+A failed reload keeps the old certificate and logs an error, so a half-written
+renewal can't take the hub down. Connections already open keep the certificate
+they started with.
 
 The container image's health check, and `keepnet-hub healthcheck` when you run
 it yourself, work with TLS on: they connect on loopback and don't verify the
@@ -401,13 +423,24 @@ For each machine:
    ```
 
    On Windows, `Get-FileHash .\keepnet-agent-<version>-windows-x86_64.exe` and
-   compare it with the line in `SHA256SUMS`. Put the binary somewhere permanent
-   (for example `~/.local/bin/keepnet-agent` on Linux, `/usr/local/bin` on
-   macOS, `%LOCALAPPDATA%\keepnet\` on Windows), rename it to `keepnet-agent`
-   (`keepnet-agent.exe` on Windows) and make it executable on Unix
-   (`chmod +x`). The service you install in step 3 runs the binary from where it
-   is, and `install` warns if it sits in a temporary-looking place such as
-   `/tmp` or a Downloads folder. The names of the files for each platform are in
+   compare it with the line in `SHA256SUMS`. Put the binary somewhere permanent,
+   rename it to `keepnet-agent` (`keepnet-agent.exe` on Windows) and make it
+   executable on Unix (`chmod +x`). Good places:
+
+   | Install | Put the binary in |
+   | --- | --- |
+   | Linux or macOS, as your own user | `~/.local/bin/keepnet-agent` (`mkdir -p ~/.local/bin` first) |
+   | Linux system unit running as another user | `/usr/local/bin/keepnet-agent` |
+   | Windows startup task | `%LOCALAPPDATA%\keepnet\keepnet-agent.exe` |
+   | Windows service | `C:\Program Files\keepnet\keepnet-agent.exe` |
+
+   The service you install in step 3 runs the binary from where it is, so the
+   account the agent runs as must be able to read it: a service account can't
+   read the profile folder of the administrator who installed it, and a Linux
+   system unit's `--user` can't read a binary in someone else's home folder.
+   That's why those two rows are folders every account can read. `install`
+   warns if the binary sits in a temporary-looking place such as `/tmp` or a
+   Downloads folder. The names of the files for each platform are in
    [Requirements](#requirements).
 2. **Join the hub** with the command from the admin page:
 
@@ -427,8 +460,10 @@ For each machine:
    It needs the config file from step 2, so join first. Add `--dry-run` to see
    exactly which files it would write and which commands it would run, without
    changing anything. If you used `--config <path>` (or `KEEPNET_AGENT_CONFIG`) to
-   put the config somewhere else, pass the same to `install`. The sections below
-   say what it does on each OS.
+   put the config somewhere else, pass the same to `install`. It's safe to run
+   again after an upgrade: it rewrites the service definition and restarts the
+   agent so the new binary runs (Windows service mode is the exception; see
+   below). The sections below say what it does on each OS.
 4. **Check it:**
 
    ```sh
@@ -446,8 +481,10 @@ terminal.
 ### Linux desktops and servers
 
 `keepnet-agent install` sets up a **systemd user unit**
-(`~/.config/systemd/user/keepnet-agent.service`) for the current user, enables
-it and starts it. A user unit runs only while that user is logged in unless
+(`~/.config/systemd/user/keepnet-agent.service`) for the current user, runs
+`systemctl --user enable` and then `restart` on it (so running `install` again
+after an upgrade restarts the agent on the new binary). A user unit runs only
+while that user is logged in unless
 *lingering* is on, so on a machine you don't log in to (a server, a Raspberry
 Pi), enable it once:
 
@@ -465,6 +502,12 @@ sudo keepnet-agent install --system --user alice
 
 Enroll as that user first (run `join` as `alice`), because the unit uses
 `alice`'s config. If you leave `--user` out, it runs as the user who ran `sudo`.
+`install` refuses a config file owned by anyone other than that user (the file is
+private to its owner, so the service couldn't read it); the fix is to run `join`
+as that user, or to `chown -R alice` the config folder, as the message says. The
+binary must be readable by that user too, so install it in `/usr/local/bin`
+rather than in another user's home folder. Like the user unit, a system unit is
+enabled and then restarted, so running `install` again picks up a new binary.
 Uninstall with `keepnet-agent uninstall` for a user unit and
 `sudo keepnet-agent uninstall --system --user alice` for a system unit. Both keep
 the config file.
@@ -475,16 +518,19 @@ shouldn't. A unit installed by `install` runs
 `keepnet-agent run --config <your config>` with `Restart=always`.
 
 **Watch limits.** On Linux each watched folder uses one inotify watch, and the
-kernel default can be low for big trees. `doctor` reports the limit. If the
-admin page says some folders aren't watched, raise it:
+kernel default can be low for big trees. `doctor` reports the limit. If it (or the
+admin page) says the kernel's limit was reached, raise it:
 
 ```sh
 echo 'fs.inotify.max_user_watches = 524288' | sudo tee /etc/sysctl.d/90-keepnet.conf
 sudo sysctl --system
 ```
 
-Folders that can't be watched are rescanned on a schedule, so nothing is lost,
-only delayed.
+`doctor` prints this command with a value sized for your folders, always higher
+than the current limit, and only when the kernel limit is what was hit. When the
+agent's own cap was hit instead, it tells you to raise `max_watches` under
+`[index]` in the agent's config. Folders that can't be watched are rescanned on a
+schedule, so nothing is lost, only delayed.
 
 **Raspberry Pi and other aarch64 machines.** Use the `linux-aarch64` build, which is
 the same static binary family as x86_64, on 64-bit Raspberry Pi OS or any
@@ -503,6 +549,20 @@ user, not with `sudo`: the agent has to run in your login session to use your
 Full Disk Access grant. Its log is `~/Library/Logs/keepnet-agent.log`.
 `keepnet-agent uninstall` unloads and removes it.
 
+**Where the binary lives.** The steps below use `~/.local/bin/keepnet-agent`,
+a place your user can write to without `sudo`, so use the same path throughout
+(Gatekeeper, `install`, Full Disk Access, upgrades):
+
+```sh
+mkdir -p ~/.local/bin
+mv ~/Downloads/keepnet-agent-<version>-macos-aarch64 ~/.local/bin/keepnet-agent
+chmod +x ~/.local/bin/keepnet-agent
+```
+
+`~/.local/bin` isn't on macOS's default `PATH`, so run it as
+`~/.local/bin/keepnet-agent ...` (or add the folder to your `PATH`). The
+LaunchAgent records the full path, so it doesn't depend on `PATH`.
+
 **Gatekeeper.** A binary you downloaded in a browser carries a quarantine flag
 that makes macOS refuse to run it. Clear it before the first run:
 
@@ -519,8 +579,9 @@ Keepnet. To grant it:
 
 1. Open **System Settings → Privacy & Security → Full Disk Access**.
 2. Click **+**, press Cmd+Shift+G in the file picker, paste the full path of the
-   `keepnet-agent` binary the LaunchAgent runs (`keepnet-agent install` prints it),
-   and click **Open**.
+   `keepnet-agent` binary the LaunchAgent runs (`~/.local/bin/keepnet-agent` if you
+   followed the steps above; `keepnet-agent install` prints the path), and click
+   **Open**.
 3. Make sure the switch next to `keepnet-agent` is on, then restart the agent:
    `launchctl kickstart -k gui/$(id -u)/keepnet.agent`.
 
@@ -548,28 +609,77 @@ with an access list that grants only your account, so other users on the machine
 can't read the credential, and `doctor` flags it if that changes.
 
 **Service mode.** For a machine where nobody logs in, install a Windows service
-instead. Run an **Administrator** prompt and name a dedicated, unprivileged
-account, and give the config file's full path, because the service's account has
-a profile folder `install` can't look up:
+instead. You need:
+
+- a dedicated, unprivileged local account (a normal user; call it `keepnet-agent`
+  here) that has read access, and write access if you want changes, to the
+  folders you want to share. `install` refuses LocalSystem and administrator
+  accounts unless you pass `--allow-root`.
+- the binary in a folder every account can read, such as
+  `C:\Program Files\keepnet\keepnet-agent.exe`. Don't leave it in an
+  administrator's `%LOCALAPPDATA%` or Downloads folder: the service account can't
+  read another user's profile, so the service would fail to start.
+- the config file's full path, in a folder named `keepnet` that holds only the
+  agent's files. `install` can't pick the path for you; outside any user profile
+  is simplest, for example `C:\ProgramData\keepnet\agent.toml`.
+
+Enroll first so the config file exists. Run `join` from an Administrator prompt
+(or as the service account) with the same `--config` path:
 
 ```powershell
-keepnet-agent --config C:\Users\keepnet-agent\AppData\Roaming\keepnet\agent.toml install --service --service-account .\keepnet-agent
+keepnet-agent --config C:\ProgramData\keepnet\agent.toml join https://hub.example.lan --token kjt_...
 ```
 
-Create that account first (a normal local user), enroll the agent as that user so
-the config file exists (`keepnet-agent --config <that path> join ...` works from
-any account that can write there), and give the account read (and, if you want
-changes, write) access to the folders you want to share. `install` refuses
-LocalSystem and administrator accounts unless you pass `--allow-root`.
+Then, from an **Administrator** prompt:
+
+```powershell
+& "C:\Program Files\keepnet\keepnet-agent.exe" --config C:\ProgramData\keepnet\agent.toml install --service --service-account .\keepnet-agent
+```
+
+`join` leaves the config folder private to whoever ran it, so `install` hands the
+whole folder (call it *C*) to the service account. With `A` for the service
+account and `I` for the account running `install`, it runs, in this order:
+
+1. `sc.exe stop keepnet-agent`, only when the service already exists (a failure
+   is ignored).
+2. `icacls.exe C /grant:r "A:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T`: full
+   control for `A` and for the Administrators group (so a later `install` from an
+   Administrator prompt can still reach the folder).
+3. `icacls.exe C /remove:g I /T`, only when `A` and `I` differ: `I` loses its
+   own access entry, so the credential stays private to `A` (and administrators).
+4. `sc.exe create keepnet-agent binPath= "<binary> service --config <config> --log-file C\agent.log" start= auto obj= A DisplayName= "Keepnet Agent"`.
+   If the service already exists, `sc.exe config` with the same arguments
+   instead.
+5. `sc.exe description ...` and
+   `sc.exe failure keepnet-agent reset= 86400 actions= restart/5000/restart/5000/restart/60000`
+   (restart after 5 seconds, twice, then after 60 seconds).
+
+Add `--dry-run` to see the exact commands first.
+
+Because the folder is handed over whole, `install` refuses a config whose folder
+isn't named `keepnet` (a profile folder, a drive or share root, or any other
+shared folder would otherwise be handed over too).
 
 The service, named `keepnet-agent` (display name "Keepnet Agent"), starts
-automatically at boot and restarts on failure, but it is created *stopped*:
+automatically at boot and restarts on failure, but `install` doesn't start it:
 Windows needs the account's password, and `install` never takes one on a command
 line. Open `services.msc`, double-click **Keepnet Agent**, go to the **Log On**
-tab, enter the account's password and apply it, then start the service from
-there or with `sc.exe start keepnet-agent`. The log is `agent.log` in the same
-folder as the config file. Remove the service with
+tab, enter the account's password and apply it (that also grants the account the
+right to log on as a service), then start the service from there or with
+`sc.exe start keepnet-agent`. The log is `agent.log` in the config file's folder.
+
+To upgrade, replace the binary and run the same `install --service` command
+again: it stops the service and reconfigures it. Reconfiguring clears the stored
+password, so enter it again in **Log On** before starting the service
+(`sc.exe start keepnet-agent`). Remove the service with
 `keepnet-agent uninstall --service` (from an Administrator prompt).
+
+Run `keepnet-agent doctor` as the service account, not as yourself: once `install`
+has run, only that account (and administrators) can read the config. For example:
+
+```powershell
+runas /user:.\keepnet-agent "\"C:\Program Files\keepnet\keepnet-agent.exe\" doctor --config \"C:\ProgramData\keepnet\agent.toml\""
+```
 
 If Windows SmartScreen warns about a downloaded binary, choose **More info → Run
 anyway**, or unblock it first with `Unblock-File .\keepnet-agent.exe`.
@@ -678,6 +788,24 @@ Whatever the platform, the result must match the Compose file: the image, one
 user, the environment variables, the `/config` storage and one `/data/<name>`
 storage per folder.
 
+**If the first start fails on the config folder.** Before the agent spends the
+join token it checks that it can use `/config/keepnet`, and it stops with a
+message instead of enrolling when it can't:
+
+- `cannot write to the config folder /config/keepnet: ... Nothing was enrolled and
+  the join token is unused.` The folder isn't writable by the container's uid
+  (typically a host folder owned by someone else). Your token is still good, so
+  fix the owner and start again: `chown -R 1000:1000 /srv/keepnet/agent-config`
+  (use the uid and gid from `user:`; a named volume needs nothing).
+- `cannot look for the config file /config/keepnet/agent.toml: ... The config
+  folder belongs to another user.` The folder holds a config that this uid can't
+  even look at, so the agent can't tell "already enrolled" from "not enrolled
+  yet", and doesn't guess (that could spend a token on a node that's already
+  enrolled). Run the container as the uid that owns the folder, or `chown` the
+  folder or volume to that uid.
+
+Neither message means the credential or the token is bad.
+
 ## Protecting your data
 
 **Whoever controls the hub can read and write everything the agents' users can.
@@ -726,13 +854,42 @@ directory:
 | `index.db` | the file index (search and offline browsing) | no; agents send it again |
 | `previews/` | the preview cache | no; rebuilt on demand |
 
-A plain copy of a running SQLite database can be inconsistent, so take it with
-the hub stopped (`docker compose stop keepnet-hub`, copy, start it again), or
-make a consistent copy while it runs:
+`keepnet.db` is a SQLite database in WAL mode, so next to it there may be
+`keepnet.db-wal` and `keepnet.db-shm` files that hold recent changes. Copying
+just `keepnet.db` while the hub runs, or without those files, can lose recent
+changes or give you an inconsistent copy. The safe way is to **stop the hub, copy
+`keepnet.db*` (every file whose name starts with `keepnet.db`, whichever of
+`-wal` and `-shm` exist), and start it again.**
+
+For a binary install with the data directory at `/var/lib/keepnet`:
 
 ```sh
-sqlite3 /path/to/data/keepnet.db ".backup '/backups/keepnet.db'"
+sudo systemctl stop keepnet-hub
+sudo sh -c 'cp -p /var/lib/keepnet/keepnet.db* /backups/'
+sudo systemctl start keepnet-hub
 ```
+
+For Docker Compose with a named volume, stop the hub, tar the files out through
+a throwaway container, and start it again. Compose prefixes the volume's name
+with the project's, so ask Docker for the real name instead of guessing it:
+
+```sh
+docker compose stop keepnet-hub
+vol=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' \
+  "$(docker compose ps -aq keepnet-hub)")
+docker run --rm -v "$vol":/data:ro -v "$PWD":/backup alpine \
+  sh -c 'cd /data && tar czf /backup/keepnet-data.tgz keepnet.db*'
+docker compose start keepnet-hub
+```
+
+The `keepnet.db*` pattern matches `keepnet.db` and its `-wal` and `-shm` files
+if they exist, and leaves out `index.db` and `previews/`. For a bind mount, stop
+the hub and copy `keepnet.db*` from the host folder. To restore, stop the hub,
+put the files back in an empty data folder, make them owned by uid 10001 for the
+container (or by the `keepnet` user for the unit), and start it. (`sqlite3`
+isn't in the hub image. If you have it on the host of a binary install, `sqlite3
+/var/lib/keepnet/keepnet.db ".backup '/backups/keepnet.db'"` also makes a consistent copy
+while the hub runs.)
 
 Each agent's config file (`agent.toml`) holds its credential. You don't need to
 back it up (an agent that lost its config enrolls again from a new join command),
@@ -742,11 +899,15 @@ but if you copy configs around, keep them private.
 
 - **The hub:** pull or build the new image and recreate the container, or replace
   the binary and restart the service. The hub upgrades its database itself.
-- **Agents:** replace the binary and restart the agent: `systemctl --user restart
-  keepnet-agent` on Linux, `launchctl kickstart -k gui/$(id -u)/keepnet.agent` on
-  macOS (and grant Full Disk Access again if needed), restart the task or service
-  on Windows, or pull the new image and recreate the container. The config file
-  stays as it is.
+- **Agents:** replace the binary, then restart the agent. Running
+  `keepnet-agent install` again does it on Linux (it enables the unit and
+  restarts it), macOS (it reloads the LaunchAgent) and for a Windows startup
+  task; or restart it yourself with `systemctl --user restart keepnet-agent`
+  (`systemctl restart keepnet-agent` for a system unit) or
+  `launchctl kickstart -k gui/$(id -u)/keepnet.agent`. On macOS grant Full Disk
+  Access again if needed. A Windows service needs `install --service` again, then
+  its password re-entered and a start (see [Windows](#windows)). For a
+  container, pull the new image and recreate it. The config file stays as it is.
 - **Compatibility:** the hub accepts agents whose protocol version is between its
   minimum supported version and its own. An agent outside that range is refused
   and its status says *incompatible* (`doctor` reports it as `agent_status`);
@@ -757,9 +918,16 @@ but if you copy configs around, keep them private.
 
 On each machine, `keepnet-agent uninstall` stops the agent and removes its
 startup entry (`--system --user <name>` for a Linux system unit, `--service` for a
-Windows service; add `--dry-run` to see what it would do). It leaves the config
-file, so delete that too, and the binary. In a container, remove the container and
-its `/config` volume. Delete the node in **Admin** if you don't want it listed.
+Windows service; add `--dry-run` to see what it would do). It leaves the agent's
+config folder alone, so delete that too: the whole folder, not just `agent.toml`,
+which also holds `index-state.json` and `agent-status.json`. The default folders
+are in [configuration.md](configuration.md#agent) (`~/.config/keepnet` on Linux,
+`~/Library/Application Support/keepnet` on macOS, `%APPDATA%\keepnet` on Windows;
+for a Windows service, the folder you gave with `--config`, which also holds
+`agent.log`). Logs live elsewhere in two cases: `~/Library/Logs/keepnet-agent.log`
+on macOS and `%LOCALAPPDATA%\keepnet\agent.log` for a Windows startup task.
+Then delete the binary. In a container, remove the container and its `/config`
+volume. Delete the node in **Admin** if you don't want it listed.
 
 Nothing on your disks changes apart from `.keepnet-trash` folders, which hold
 deleted items until they're purged. Delete them yourself if you want the space
@@ -788,15 +956,15 @@ are stable:
 | Check | What it looks at | Common fixes |
 | --- | --- | --- |
 | `config` | the config file exists and parses | run `keepnet-agent join` (or pass `--config` to name the file) |
-| `config_permissions` | the config file and its folder are readable only by you | run the `chmod`, `chown` or `icacls` command it prints |
-| `user` | the agent isn't running as root or Administrator (a warning if it is) | install and run it as an ordinary user |
+| `config_permissions` | the config file is readable only by its owner, and so is its folder when the folder is named `keepnet` (the default layout and the container's) | run the `chmod`, `chown` or `icacls` command it prints |
+| `user` | the agent isn't running as root or Administrator (a warning if it is). On Linux it looks at the running agent's own process; when none is running it says it is describing `doctor`'s user instead | install and run it as an ordinary user |
 | `read_only_paths` | the read-only paths in the config exist | correct a typo, since a path that doesn't exist protects nothing |
 | `hub_dns` | the hub's name resolves | fix DNS or the VPN, or the URL in the config |
 | `hub_tcp` | a connection to the hub's port opens | firewall, wrong port, hub down, VPN not up |
 | `hub_tls` | the hub's certificate is trusted and covers the name | install the hub's CA or re-join with `--ca-cert`; check the certificate's name and dates, and this machine's clock |
 | `hub_auth` | the hub accepts the agent's credential, over a real WebSocket upgrade | re-enroll if the node was revoked; a 404 or a missing upgrade means a reverse proxy isn't forwarding `/api/agent/v1/connect` or isn't passing WebSockets |
-| `agent_status` | the running agent is connected (it reads the status file) | start or restart it and read its log; *rejected* means re-enroll; *incompatible* means update the agent or the hub |
-| `inotify` (Linux) | the kernel's watch limit against the folders the agent needs | raise `fs.inotify.max_user_watches` (and `max_watches` under `[index]` if it says so) |
+| `agent_status` | the running agent is connected (it reads the status file). An agent that shut down on purpose, or whose status file has gone stale, reads as not running | start or restart it and read its log; *rejected* means re-enroll (Admin → Add a node, then `keepnet-agent join` again); *incompatible* means update the agent or the hub |
+| `inotify` (Linux) | whether every folder the agent needs has a live watch | when the kernel's limit was hit, raise `fs.inotify.max_user_watches` (to the higher value it prints); when the agent's own cap was hit, raise `max_watches` under `[index]`; otherwise it points at folders the user can't read or network mounts |
 | `full_disk_access` (macOS) | the running agent can read protected folders | grant Full Disk Access to the binary |
 | `windows_startup` (Windows) | the startup task or the service is installed | run `keepnet-agent install` |
 
@@ -838,7 +1006,8 @@ detail; the default is `info`.
   or timeout limit. Turn off buffering and raise the limits as shown above.
 - **Everyone appears to be one client, or you're rate-limited as a group.** The hub
   sees the proxy's address. Set `trust_forwarded_for` and have the proxy send
-  `X-Forwarded-For`.
+  `X-Forwarded-For`. (Only with a proxy in front; with the hub's own TLS leave it
+  off.)
 - **`certificate verify failed` or `unknown issuer`.** The certificate comes from a
   CA this machine doesn't trust. Install the CA certificate in the machine's trust
   store, or re-join with `--ca-cert`. Check the certificate also lists the exact
@@ -849,10 +1018,20 @@ detail; the default is `info`.
   granted to the binary the LaunchAgent runs. See [macOS](#macos).
 - **The agent doesn't start after you log out (Linux).** A user unit stops with
   the last session unless lingering is on: `sudo loginctl enable-linger <user>`.
-- **Nothing starts on Windows.** Check `%LOCALAPPDATA%\keepnet\agent.log`, then
-  run `keepnet-agent doctor`. For a service, make sure its Log On password is set
-  and that the account can read the folders you want to share.
+- **Nothing starts on Windows.** Check `%LOCALAPPDATA%\keepnet\agent.log`
+  (`agent.log` in the config's folder for a service), then run
+  `keepnet-agent doctor`. For a service, make sure its Log On password is set
+  (reinstalling clears it) and that the account can read the binary, the config
+  folder and the folders you want to share; run `doctor` as that account.
+- **A Linux system unit fails to start, or `install` refuses the config.** The
+  unit's `--user` can't read the config (it must be owned by that user) or the
+  binary (keep it in `/usr/local/bin`, not in another user's home folder).
 - **A container's agent can't see or write a folder.** The container's uid and
   groups don't have access on the host. Compare `id` for the user you chose with
   the folder's owner and mode, and add a supplementary group if needed. Remember
   that `:ro` and `KEEPNET_READ_ONLY_PATHS` deliberately refuse writes.
+- **A new container exits at first start with `cannot write to the config folder`
+  or `cannot look for the config file`.** The `/config` folder isn't owned by the
+  container's uid. The join token wasn't spent; see
+  [the fix](#storage-appliances-and-other-container-hosts) under *If the first
+  start fails on the config folder*.
