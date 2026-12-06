@@ -525,9 +525,10 @@ For each machine:
    exactly which files it would write and which commands it would run, without
    changing anything. If you used `--config <path>` (or `KEEPNET_AGENT_CONFIG`) to
    put the config somewhere else, pass the same to `install`. It's safe to run
-   again after an upgrade: it rewrites the service definition and restarts the
-   agent so the new binary runs (Windows service mode is the exception; see
-   below). The sections below say what it does on each OS.
+   again: it stops the running agent, rewrites the service definition and starts
+   the agent again. To move to a new version, use `keepnet-agent upgrade`
+   instead ([Upgrading](#upgrading)). The sections below say what `install` does
+   on each OS.
 4. **Check it:**
 
    ```sh
@@ -611,11 +612,24 @@ that the agent trusts its certificate.
 it, so the agent starts at login and restarts if it stops. Run it as your normal
 user, not with `sudo`: the agent has to run in your login session to use your
 Full Disk Access grant. Its log is `~/Library/Logs/keepnet-agent.log`.
-`keepnet-agent uninstall` unloads and removes it.
+`keepnet-agent uninstall` unloads and removes it, and the launcher below.
+
+**The launcher.** The LaunchAgent doesn't run `keepnet-agent` directly. `install`
+copies the binary once to
+`~/Library/Application Support/keepnet/keepnet-agent-launcher`, and the
+LaunchAgent runs that copy, which starts the real agent as its child and passes
+on stop signals. macOS ties a Full Disk Access grant to the exact program it was
+given to, and it counts what a child process opens against the program that
+launchd started. So the grant belongs to the launcher, and replacing
+`keepnet-agent` on an upgrade keeps it. `install` and `upgrade` replace the
+launcher only when a new release changes the launcher itself (it has its own
+version number), and only then does Full Disk Access have to be granted again.
+They say so when they do, and `doctor` warns when the installed launcher is
+older than the one the agent ships.
 
 **Where the binary lives.** The steps below use `~/.local/bin/keepnet-agent`,
 a place your user can write to without `sudo`, so use the same path throughout
-(Gatekeeper, `install`, Full Disk Access, upgrades):
+(Gatekeeper, `install`):
 
 ```sh
 mkdir -p ~/.local/bin
@@ -649,11 +663,10 @@ grant it:
 1. Open **System Settings → Privacy & Security → Full Disk Access** (from a
    terminal:
    `open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"`).
-2. Click **+**, press Cmd+Shift+G in the file picker, paste the full path of the
-   `keepnet-agent` binary the LaunchAgent runs (`~/.local/bin/keepnet-agent` if you
-   followed the steps above; `keepnet-agent install` prints the path), and click
-   **Open**.
-3. Make sure the switch next to `keepnet-agent` is on.
+2. Click **+**, press Cmd+Shift+G in the file picker, paste the launcher's path,
+   `~/Library/Application Support/keepnet/keepnet-agent-launcher`
+   (`keepnet-agent install` prints it), and click **Open**.
+3. Make sure the switch next to `keepnet-agent-launcher` is on.
 
 You don't need to restart the agent: it looks again every minute, and once the
 grant is there it indexes those folders and opens them on request. (If it still
@@ -663,9 +676,17 @@ the agent stops touching those places and clears them from the index.
 `install` never opens System Settings itself, since it often runs over SSH; it
 only prints these steps.
 
-Grant it to the binary the LaunchAgent runs. macOS ties the grant to the
-file, so **after an upgrade replaces the binary, grant it again** if the access
-stops working: remove the old entry and add the new file.
+Grant it to the launcher, not to `~/.local/bin/keepnet-agent`: upgrades replace
+the agent binary but keep the launcher, so the grant stays. An install from
+before the launcher existed ran the agent directly and lost the grant at every
+upgrade. Moving it to the launcher takes one more grant: run
+`keepnet-agent upgrade` (or `install`), grant Full Disk Access to the launcher
+as above, and remove the old `keepnet-agent` entry from the list.
+`keepnet-agent doctor` reports the old setup as `fda_holder`.
+
+Signing with a Developer ID certificate and notarizing the binary would make the
+grant follow the publisher instead of the file, with no launcher. That needs a
+paid Apple Developer account, so the releases don't do it yet.
 
 `keepnet-agent doctor` reports Full Disk Access as `full_disk_access`. The
 running agent checks every minute by trying to open a few places that only Full
@@ -673,6 +694,9 @@ Disk Access can open (the system privacy database, `~/Library/Safari`,
 `~/Library/Mail`, `~/Library/Messages`; macOS refuses those silently and never
 asks) and writes the answer where `doctor` reads it, because a `doctor` run from
 Terminal would otherwise report Terminal's own grant instead of the agent's.
+`fda_holder` checks that the grant holder and the running agent line up: the
+LaunchAgent runs the launcher, the launcher is current, and the running agent is
+the launcher's child.
 
 ### Windows
 
@@ -749,10 +773,12 @@ tab, enter the account's password and apply it (that also grants the account the
 right to log on as a service), then start the service from there or with
 `sc.exe start keepnet-agent`. The log is `agent.log` in the config file's folder.
 
-To upgrade, replace the binary and run the same `install --service` command
-again: it stops the service and reconfigures it. Reconfiguring clears the stored
-password, so enter it again in **Log On** before starting the service
-(`sc.exe start keepnet-agent`). Remove the service with
+To upgrade, run the new binary with `upgrade --service` from an Administrator
+prompt (see [Upgrading](#upgrading)): it stops the service, waits for the agent
+to exit, puts the new binary in place of the one the service runs and starts the
+service again. It doesn't reconfigure the service, so the stored password stays.
+(Running `install --service` again also works, but reconfiguring clears the
+password, so you'd enter it again in **Log On**.) Remove the service with
 `keepnet-agent uninstall --service` (from an Administrator prompt).
 
 Run `keepnet-agent doctor` as the service account, not as yourself: once `install`
@@ -993,15 +1019,35 @@ above) or `docker stop --time 40`.
 
 - **The hub:** pull or build the new image and recreate the container, or replace
   the binary and restart the service. The hub upgrades its database itself.
-- **Agents:** replace the binary, then restart the agent. Running
-  `keepnet-agent install` again does it on Linux (it enables the unit and
-  restarts it), macOS (it reloads the LaunchAgent) and for a Windows startup
-  task; or restart it yourself with `systemctl --user restart keepnet-agent`
-  (`systemctl restart keepnet-agent` for a system unit) or
-  `launchctl kickstart -k gui/$(id -u)/keepnet.agent`. On macOS grant Full Disk
-  Access again if needed. A Windows service needs `install --service` again, then
-  its password re-entered and a start (see [Windows](#windows)). For a
-  container, pull the new image and recreate it. The config file stays as it is.
+- **Agents:** download the new binary and run its `upgrade` command. It finds
+  the existing install, puts itself in place of the installed binary and
+  restarts the agent on it. (On Windows, which can't replace a running program,
+  it stops the agent and waits for it to exit first.) The config
+  file stays as it is. Add `--dry-run` to see each step first.
+
+  - **Linux:** `chmod +x keepnet-agent-<version>-linux-x86_64 && ./keepnet-agent-<version>-linux-x86_64 upgrade`
+    (for a system unit, `sudo ./keepnet-agent-<version>-linux-x86_64 upgrade`; it keeps
+    the user the unit runs as).
+  - **macOS:** `chmod +x ~/Downloads/keepnet-agent-<version>-macos-aarch64`, then
+    `xattr -d com.apple.quarantine ~/Downloads/keepnet-agent-<version>-macos-aarch64`
+    if you downloaded it in a browser, then
+    `~/Downloads/keepnet-agent-<version>-macos-aarch64 upgrade`. Full Disk Access
+    stays granted (it belongs to the [launcher](#macos)); if a release changes
+    the launcher, `upgrade` says so and you grant it once more.
+  - **Windows (startup task):** in a normal PowerShell,
+    `.\keepnet-agent-<version>-windows-x86_64.exe upgrade`. Windows can't
+    overwrite a running program, so it ends the task, stops every agent the task
+    started, moves the old binary aside to `keepnet-agent.exe.old` (deleted on
+    the next upgrade) and puts the new one in its place.
+  - **Windows (service):** the same from an Administrator prompt with
+    `upgrade --service`. The service keeps its stored password.
+
+  The binary you run can stay in your downloads folder: the installed copy is
+  what keeps running. Restarting without a new binary is
+  `systemctl --user restart keepnet-agent` (`systemctl restart keepnet-agent` for
+  a system unit), `launchctl kickstart -k gui/$(id -u)/keepnet.agent`, or
+  `keepnet-agent install` again. For a container, pull the new image and
+  recreate it.
 - **Compatibility:** the hub accepts agents whose protocol version is between its
   minimum supported version and its own. An agent outside that range is refused
   and its status says *incompatible* (`doctor` reports it as `agent_status`);
@@ -1059,8 +1105,9 @@ are stable:
 | `hub_auth` | the hub accepts the agent's credential, over a real WebSocket upgrade | re-enroll if the node was revoked; a 404 or a missing upgrade means a reverse proxy isn't forwarding `/api/agent/v1/connect` or isn't passing WebSockets |
 | `agent_status` | the running agent is connected (it reads the status file). An agent that shut down on purpose, or whose status file has gone stale, reads as not running | start or restart it and read its log; *rejected* means re-enroll (Admin → Add a node, then `keepnet-agent join` again); *incompatible* means update the agent or the hub |
 | `inotify` (Linux) | whether every folder the agent needs has a live watch | when the kernel's limit was hit, raise `fs.inotify.max_user_watches` (to the higher value it prints); when the agent's own cap was hit, raise `max_watches` under `[index]`; otherwise it points at network mounts and file systems that can't report changes. Folders the agent's user may not read (such as `/root`) have nothing to watch and are not counted |
-| `full_disk_access` (macOS) | whether the running agent has Full Disk Access. Without it the agent skips protected folders (Desktop, Documents, Downloads, iCloud Drive, other apps' data, network volumes) without asking, and browsing one says to grant it | grant Full Disk Access to the binary; the running agent notices within about a minute, with no restart needed |
-| `windows_startup` (Windows) | the startup task or the service is installed | run `keepnet-agent install` |
+| `full_disk_access` (macOS) | whether the running agent has Full Disk Access. Without it the agent skips protected folders (Desktop, Documents, Downloads, iCloud Drive, other apps' data, network volumes) without asking, and browsing one says to grant it | grant Full Disk Access to the launcher (`~/Library/Application Support/keepnet/keepnet-agent-launcher`); the running agent notices within about a minute, with no restart needed |
+| `fda_holder` (macOS) | the Full Disk Access holder and the running agent line up: the LaunchAgent runs the [launcher](#macos), the launcher is the version this agent ships, and the running agent is the launcher's child | run `keepnet-agent install` (or `upgrade`) to move an older install to the launcher, then grant Full Disk Access to the launcher once; restart the agent if it still runs outside the launcher |
+| `startup` | the agent starts by itself: the systemd unit is enabled and active (Linux, user or system unit), the LaunchAgent is loaded, enabled and running (macOS), or the startup task or the service is installed (Windows). A Linux user unit without lingering gets a warning, since it stops when you log out. Skipped in a container and on Linux without systemd | run `keepnet-agent install`, or the `systemctl` or `launchctl` command it prints |
 
 The credential check opens the same WebSocket the agent does and closes it
 without sending the agent's greeting, so the hub never registers a second
@@ -1110,9 +1157,14 @@ detail; the default is `info`.
   [Linux](#linux-desktops-and-servers).
 - **Desktop, Documents, Downloads, iCloud Drive or a network volume are missing
   from the index, or opening one says "Full Disk Access isn't granted" (macOS).**
-  Full Disk Access isn't granted to the binary the LaunchAgent runs, so the agent
-  keeps away from those places on purpose. Grant it (see [macOS](#macos)); the
-  agent notices within a minute and no restart is needed.
+  Full Disk Access isn't granted to the launcher the LaunchAgent runs, so the
+  agent keeps away from those places on purpose. Grant it (see [macOS](#macos));
+  the agent notices within a minute and no restart is needed.
+- **Two agents replace each other's connection every few seconds (Windows).**
+  An agent from before an upgrade is still running. Versions before `upgrade`
+  existed ended only the task's console host, not the agent. Run
+  `keepnet-agent upgrade` (or `install`) again: it stops every agent the task
+  runs before starting the new one.
 - **The agent doesn't start after you log out (Linux).** A user unit stops with
   the last session unless lingering is on: `sudo loginctl enable-linger <user>`.
 - **Nothing starts on Windows.** Check `%LOCALAPPDATA%\keepnet\agent.log`

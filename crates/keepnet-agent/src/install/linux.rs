@@ -3,8 +3,8 @@
 
 use super::common::{join, parent, path_str, systemd_word, valid_unix_user};
 use super::{
-    Context, InstallRequest, Plan, PlannedCommand, PlannedFile, Platform, UninstallRequest,
-    enroll_first, quote_arg,
+    Context, InstallRequest, Plan, PlannedCommand, PlannedCopy, PlannedFile, Platform,
+    UninstallRequest, enroll_first, quote_arg,
 };
 use anyhow::{Result, bail};
 use std::path::PathBuf;
@@ -414,5 +414,262 @@ fn keep_config_note(ctx: &Context, plan: &mut Plan, target: Option<&Target>) {
              agent's config and data as well, delete that keepnet folder."
                 .to_string(),
         ),
+    }
+}
+
+/// Splits a systemd command line into words: whitespace separates words,
+/// double quotes group, a backslash escapes the next character, and `%%` and
+/// `$$` stand for `%` and `$`. The inverse of [`systemd_word`] for the words
+/// `install` writes.
+fn split_exec_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                    started = true;
+                }
+            }
+            '%' | '$' if chars.peek() == Some(&c) => {
+                chars.next();
+                cur.push(c);
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    words.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(cur);
+    }
+    words
+}
+
+/// What an installed unit runs: the binary and the `--config` path from its
+/// `ExecStart=` line, and its `User=`. `None` when there is no `ExecStart=`
+/// of the form `install` writes (`<binary> run [--config <path>]`).
+struct InstalledUnit {
+    binary: String,
+    config: Option<String>,
+    user: Option<String>,
+}
+
+fn parse_unit(text: &str) -> Option<InstalledUnit> {
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(key).map(str::trim))
+    };
+    let words = split_exec_words(value("ExecStart=")?);
+    let [binary, run, rest @ ..] = words.as_slice() else {
+        return None;
+    };
+    if run != "run" || binary.is_empty() {
+        return None;
+    }
+    let config = rest
+        .iter()
+        .position(|w| w == "--config")
+        .and_then(|i| rest.get(i + 1).cloned());
+    Some(InstalledUnit {
+        binary: binary.clone(),
+        config,
+        user: value("User=").map(str::to_string),
+    })
+}
+
+/// Where the user unit of whoever ran `sudo` would be (or of root itself when
+/// there is no sudo user): what a root `upgrade` checks when there is no
+/// system unit.
+fn sudo_users_unit(ctx: &Context) -> Option<String> {
+    let name = ctx.sudo_user.as_deref().unwrap_or(&ctx.user);
+    let target = if name == ctx.user {
+        invoking_target(ctx).ok()?
+    } else {
+        let info = (ctx.lookup_user)(name)?;
+        Target {
+            name: name.to_string(),
+            uid: Some(info.uid),
+            home: path_str(&info.home).ok()?,
+            own_env: false,
+        }
+    };
+    Some(join(
+        Platform::Linux,
+        &target.config_dir(ctx),
+        &["systemd", "user", UNIT_NAME],
+    ))
+}
+
+/// `keepnet-agent upgrade` (see [`super::plan_upgrade`]): reads the unit
+/// `install` wrote, then plans what `install` would plan for the binary and
+/// config that unit names, plus putting this binary in the installed one's
+/// place.
+pub(crate) fn plan_upgrade(
+    ctx: &Context,
+    req: &super::UpgradeRequest,
+    binary: &str,
+) -> Result<Plan> {
+    let system = req.system || ctx.is_elevated;
+    if system && !ctx.is_elevated {
+        bail!(
+            "--system needs root: sudo keepnet-agent upgrade --system{}",
+            req.user
+                .as_deref()
+                .map(|u| format!(" --user {u}"))
+                .unwrap_or_default()
+        );
+    }
+    if !system
+        && let Some(u) = &req.user
+        && u != &ctx.user
+    {
+        bail!("--user only works with --system (needs root)");
+    }
+    let system_unit = join(Platform::Linux, SYSTEM_UNIT_DIR, &[UNIT_NAME]);
+    let unit_path = if system {
+        system_unit.clone()
+    } else {
+        join(
+            Platform::Linux,
+            &invoking_target(ctx)?.config_dir(ctx),
+            &["systemd", "user", UNIT_NAME],
+        )
+    };
+    let Some(text) = (ctx.read_text)(std::path::Path::new(&unit_path)) else {
+        // The agent may be installed in the other scope; sending people to
+        // `install` then would make a second, duplicate agent.
+        if system {
+            if let Some(other) = sudo_users_unit(ctx)
+                && (ctx.read_text)(std::path::Path::new(&other)).is_some()
+            {
+                bail!(
+                    "the agent is installed as a user unit ({other}), not a system unit: run \
+                     `keepnet-agent upgrade` without sudo"
+                );
+            }
+        } else if (ctx.read_text)(std::path::Path::new(&system_unit)).is_some() {
+            bail!(
+                "the agent is installed as a system unit ({system_unit}), not a user unit: run \
+                 `sudo keepnet-agent upgrade`"
+            );
+        }
+        bail!(
+            "no systemd unit from `keepnet-agent install` was found at {unit_path}; run \
+             `keepnet-agent install`"
+        );
+    };
+    let Some(unit) = parse_unit(&text) else {
+        bail!(
+            "the unit at {unit_path} doesn't run `<binary> run --config <path>` the way \
+             `keepnet-agent install` writes it; run `keepnet-agent install`"
+        );
+    };
+
+    // The unit says who it runs as (a unit without `User=` runs as root), and
+    // an upgrade keeps that.
+    let runs_as = unit.user.clone().unwrap_or_else(|| "root".to_string());
+    if system
+        && let Some(u) = &req.user
+        && u != &runs_as
+    {
+        bail!(
+            "the unit runs as {runs_as}; `upgrade` doesn't change who it runs as; use \
+             `sudo keepnet-agent install --system --user {u}` for that"
+        );
+    }
+    let install_req = InstallRequest {
+        binary: PathBuf::from(&unit.binary),
+        config_path: unit.config.as_deref().map(PathBuf::from),
+        system,
+        user: system.then(|| runs_as.clone()),
+        allow_root: system && runs_as == "root",
+        start: req.start,
+        ..InstallRequest::default()
+    };
+    let mut plan = plan_install(ctx, &install_req, &unit.binary, unit.config.as_deref())?;
+    plan.summary = plan.summary.replacen(
+        "Installed the Keepnet agent",
+        "Upgraded the Keepnet agent",
+        1,
+    );
+    if !super::same_path(Platform::Linux, binary, &unit.binary) {
+        plan.copies.push(PlannedCopy {
+            from: PathBuf::from(binary),
+            to: PathBuf::from(&unit.binary),
+            mode: Some(0o755),
+        });
+    }
+    if !req.start {
+        let user = if system { "" } else { " --user" };
+        plan.notes.push(format!(
+            "The running agent keeps its old version until it restarts; restart it with: \
+             systemctl{user} restart {UNIT_NAME}"
+        ));
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_words_undo_systemd_word() {
+        for s in [
+            "/usr/local/bin/keepnet-agent",
+            "/home/a b/bin/keepnet-agent",
+            "/opt/100%/x$y/\"q\"\\z",
+            "",
+        ] {
+            let line = format!(
+                "{} run --config {}",
+                systemd_word("/b").unwrap(),
+                systemd_word(s).unwrap()
+            );
+            assert_eq!(
+                split_exec_words(&line),
+                ["/b", "run", "--config", s],
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn units_give_their_binary_config_and_user() {
+        let unit = |exec: &str| format!("[Service]\nUser=bob\nExecStart={exec}\nRestart=always\n");
+        let u = parse_unit(&unit(
+            "\"/home/b ob/bin/keepnet-agent\" run --config \"/home/b ob/100%%/agent.toml\"",
+        ))
+        .unwrap();
+        assert_eq!(u.binary, "/home/b ob/bin/keepnet-agent");
+        assert_eq!(u.config.as_deref(), Some("/home/b ob/100%/agent.toml"));
+        assert_eq!(u.user.as_deref(), Some("bob"));
+
+        let u = parse_unit("[Service]\nExecStart=/x/keepnet-agent run\n").unwrap();
+        assert_eq!(
+            (u.binary.as_str(), u.config, u.user),
+            ("/x/keepnet-agent", None, None)
+        );
+
+        assert!(parse_unit("[Service]\nRestart=always\n").is_none());
+        assert!(parse_unit(&unit("/bin/sleep 100")).is_none());
+        assert!(parse_unit(&unit("")).is_none());
     }
 }

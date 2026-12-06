@@ -93,7 +93,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # --no-fail-fast: one failing test binary doesn't hide the others.
+      # KEEPNET_TEST_LAUNCHD runs the launcher test that bootstraps a
+      # throwaway LaunchAgent (its own test label) in the runner's login
+      # session, to prove Full Disk Access responsibility passes from the
+      # launchd-started launcher to the agent it runs.
       - run: cargo test --locked --no-fail-fast -p keepnet-agent
+        env:
+          KEEPNET_TEST_LAUNCHD: "1"
+
+  windows:
+    name: Agent on Windows (install, upgrade, stopping agents)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The library's unit tests don't build on Windows yet, so this runs the
+      # integration tests that cover the Windows install paths: the planned
+      # tasks and services, and stopping running agents for real.
+      - run: cargo test --locked --no-fail-fast -p keepnet-agent --test install --test stop
+        env:
+          KEEPNET_TEST_WINDOWS_TASK: "1"
 
   containers:
     name: Container checks (images, preview tools, hub and agent smoke test)

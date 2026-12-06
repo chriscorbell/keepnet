@@ -26,6 +26,7 @@
 //!   (read by `doctor` and `healthcheck`).
 //! - [`container`]: first-start enrollment from `KEEPNET_HUB_URL`/`KEEPNET_JOIN_TOKEN`.
 //! - [`private`], [`sysuser`]: owner-only files, and who the agent runs as.
+//! - [`launcher`]: the macOS launcher that holds the Full Disk Access grant across upgrades.
 //! - [`tcc`]: macOS privacy-protected locations the agent keeps away from until Full Disk
 //!   Access is granted.
 
@@ -39,6 +40,7 @@ pub mod enroll;
 pub mod index;
 pub mod inflight;
 pub mod install;
+pub mod launcher;
 pub mod ops;
 pub mod paths;
 pub mod private;

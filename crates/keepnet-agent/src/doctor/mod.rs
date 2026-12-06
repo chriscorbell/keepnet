@@ -39,9 +39,10 @@ pub struct DoctorEnv {
     pub in_container: bool,
     /// This executable, for the Full Disk Access instructions.
     pub current_exe: Option<PathBuf>,
-    /// Windows: which startup mechanisms exist (`"scheduled task"`,
-    /// `"service"`). `None` asks the system when the check runs.
-    pub windows_startup: Option<Vec<String>>,
+    /// What the "Start at login" check found about how the agent starts by
+    /// itself. `None` asks the system when the check runs (read-only queries to
+    /// `systemctl`, `launchctl`, `schtasks` and `sc.exe`); tests inject facts.
+    pub startup: Option<StartupFacts>,
     /// Linux: where `/proc` is, to read the running agent's user from.
     pub proc_root: PathBuf,
     /// Windows: who the running agent (this pid) is, read from its process
@@ -52,6 +53,74 @@ pub struct DoctorEnv {
     /// can't be read or isn't a keepnet process. The real probe reads the
     /// process table.
     pub process_uid: fn(u32) -> Option<u32>,
+    /// macOS: reads the LaunchAgent plist (`install::read_text_file`).
+    pub read_text: fn(&Path) -> Option<String>,
+    /// macOS: the version of the launcher installed at a path
+    /// ([`crate::launcher::installed_launcher_version`]).
+    pub launcher_version: fn(&Path) -> Option<u32>,
+    /// macOS: the pid of the process TCC holds responsible for a pid
+    /// ([`crate::launcher::responsible_pid`]).
+    pub responsible_pid: fn(u32) -> Option<u32>,
+    /// macOS: the executable path of a pid ([`crate::launcher::pid_path`]).
+    pub pid_path: fn(u32) -> Option<PathBuf>,
+    /// macOS: whose `gui/<uid>` launchd domain the agent's LaunchAgent lives
+    /// in. `None` asks about the effective user ID.
+    /// [`DoctorEnv::detect`] fills in the user who ran `sudo`, if any, so
+    /// `sudo keepnet-agent doctor` doesn't ask about root's domain.
+    pub launchd_uid: Option<u32>,
+}
+
+/// How the agent starts by itself, as one OS tells it. The pure verdicts in
+/// `local.rs` judge these facts, so tests on any system can inject them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupFacts {
+    /// Windows: which startup mechanisms exist (`"scheduled task"`,
+    /// `"service"`).
+    Windows(Vec<String>),
+    Systemd(SystemdFacts),
+    Launchd(LaunchdFacts),
+}
+
+/// Linux: what systemd says about the agent's unit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemdFacts {
+    /// `/etc/systemd/system/keepnet-agent.service` exists.
+    pub system_unit: bool,
+    /// The user unit (`~/.config/systemd/user/keepnet-agent.service`, or under
+    /// `XDG_CONFIG_HOME`) exists.
+    pub user_unit: bool,
+    /// What `systemctl [--user] is-enabled` and `is-active` said about the unit
+    /// doctor looks at (the system unit when it exists, else the user unit);
+    /// `Err` is why systemd couldn't be asked. `None` when neither unit exists.
+    pub state: Option<Result<UnitState, String>>,
+    /// `/var/lib/systemd/linger/<user>` exists (the user's services survive
+    /// logout). Only asked for a user unit.
+    pub linger: Option<bool>,
+    /// This system doesn't run systemd (no `/run/systemd/system`), so no unit
+    /// could start the agent and the check has nothing to say.
+    pub no_systemd: bool,
+}
+
+/// The first line `systemctl is-enabled` and `systemctl is-active` print
+/// (`enabled`, `disabled`, `masked`, ...; `active`, `inactive`, `failed`,
+/// `activating`, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitState {
+    pub enabled: String,
+    pub active: String,
+}
+
+/// macOS: what launchd says about the agent's LaunchAgent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchdFacts {
+    /// `~/Library/LaunchAgents/keepnet.agent.plist` exists.
+    pub plist_exists: bool,
+    /// The output of `launchctl print gui/<uid>/keepnet.agent`; `None` when the
+    /// command failed (the job isn't loaded).
+    pub print: Option<String>,
+    /// The output of `launchctl print-disabled gui/<uid>`; `None` when the
+    /// command failed.
+    pub print_disabled: Option<String>,
 }
 
 impl DoctorEnv {
@@ -68,10 +137,15 @@ impl DoctorEnv {
                 .unwrap_or(0),
             in_container: detect_container(),
             current_exe: std::env::current_exe().ok(),
-            windows_startup: None,
+            startup: None,
             proc_root: PathBuf::from("/proc"),
             process_user: crate::sysuser::process_user,
             process_uid: local::agent_uid_macos,
+            read_text: crate::install::read_text_file,
+            launcher_version: crate::launcher::installed_launcher_version,
+            responsible_pid: crate::launcher::responsible_pid,
+            pid_path: crate::launcher::pid_path,
+            launchd_uid: local::detect_launchd_uid(),
         }
     }
 }
@@ -198,7 +272,8 @@ pub(crate) const HUB_AUTH: (&str, &str) = ("hub_auth", "Hub credential");
 pub(crate) const AGENT_STATUS: (&str, &str) = ("agent_status", "Running agent");
 pub(crate) const INOTIFY: (&str, &str) = ("inotify", "File watch limit");
 pub(crate) const FULL_DISK_ACCESS: (&str, &str) = ("full_disk_access", "Full Disk Access");
-pub(crate) const WINDOWS_STARTUP: (&str, &str) = ("windows_startup", "Start at login");
+pub(crate) const FDA_HOLDER: (&str, &str) = ("fda_holder", "Full Disk Access holder");
+pub(crate) const STARTUP: (&str, &str) = ("startup", "Start at login");
 
 /// Runs every check. Never fails: a problem is a [`Check`] with a status.
 pub async fn run(opts: &DoctorOptions) -> Report {
@@ -215,7 +290,8 @@ pub async fn run(opts: &DoctorOptions) -> Report {
     checks.push(local::agent_status(opts, status.as_ref()));
     checks.push(local::inotify(opts, cfg, status.as_ref()));
     checks.push(local::full_disk_access(opts, status.as_ref()));
-    checks.push(local::windows_startup(opts));
+    checks.push(local::fda_holder(opts, status.as_ref()));
+    checks.push(local::startup(opts));
 
     Report {
         agent_version: keepnet_proto::VERSION.into(),

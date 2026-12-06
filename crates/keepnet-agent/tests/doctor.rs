@@ -7,11 +7,14 @@ mod support;
 use axum::Router;
 use axum::response::Redirect;
 use keepnet_agent::AgentConfig;
-use keepnet_agent::doctor::{self, Check, DoctorEnv, DoctorOptions, Report, Status};
+use keepnet_agent::doctor::{
+    self, Check, DoctorEnv, DoctorOptions, LaunchdFacts, Report, StartupFacts, Status,
+    SystemdFacts, UnitState,
+};
 use keepnet_agent::status::{self, AgentStatus, ConnState};
 use keepnet_agent::sysuser::ProcessUser;
 use keepnet_proto::agent::index::AgentIndexStatus;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use support::{FakeHub, Sandbox, self_signed, self_signed_for, within};
 
@@ -32,10 +35,30 @@ fn env(sb: &Sandbox) -> DoctorEnv {
         now_ms: NOW_MS,
         in_container: false,
         current_exe: Some("/usr/local/bin/keepnet-agent".into()),
-        windows_startup: Some(Vec::new()),
+        startup: Some(StartupFacts::Systemd(user_unit_facts("enabled", "active"))),
         proc_root: sb.dir.path().join("proc"),
         process_user: |_| None,
         process_uid: |_| None,
+        read_text: keepnet_agent::install::read_text_file,
+        launcher_version: |_| None,
+        responsible_pid: |_| None,
+        pid_path: |_| None,
+        launchd_uid: None,
+    }
+}
+
+/// A user unit that systemd says is `enabled`/`active` (or whatever is given),
+/// with lingering on.
+fn user_unit_facts(enabled: &str, active: &str) -> SystemdFacts {
+    SystemdFacts {
+        system_unit: false,
+        user_unit: true,
+        state: Some(Ok(UnitState {
+            enabled: enabled.into(),
+            active: active.into(),
+        })),
+        linger: Some(true),
+        ..SystemdFacts::default()
     }
 }
 
@@ -148,12 +171,14 @@ async fn the_checks_come_in_the_documented_order() {
             "agent_status",
             "inotify",
             "full_disk_access",
-            "windows_startup",
+            "fda_holder",
+            "startup",
         ]
     );
     // Other OSes' checks are skipped, not run.
     assert_eq!(check(&report, "full_disk_access").status, Status::Skip);
-    assert_eq!(check(&report, "windows_startup").status, Status::Skip);
+    assert_eq!(check(&report, "fda_holder").status, Status::Skip);
+    assert_eq!(check(&report, "startup").status, Status::Ok);
 }
 
 #[tokio::test]
@@ -1139,16 +1164,16 @@ async fn windows_wants_a_scheduled_task_or_a_service() {
     cfg.save(&sb.config_path()).unwrap();
     let mut e = env(&sb);
     e.os = "windows";
-    e.windows_startup = Some(vec![]);
+    e.startup = Some(StartupFacts::Windows(vec![]));
     let report = within(60, "doctor", doctor::run(&options(&sb, e.clone()))).await;
-    let c = check(&report, "windows_startup");
+    let c = check(&report, "startup");
     assert_eq!(c.status, Status::Warn, "{c:?}");
-    assert_eq!(fix(&report, "windows_startup"), "keepnet-agent install");
+    assert_eq!(fix(&report, "startup"), "keepnet-agent install");
     assert!(fix(&report, "agent_status").contains("schtasks /Query /TN \"Keepnet Agent\""));
 
-    e.windows_startup = Some(vec!["scheduled task".into()]);
+    e.startup = Some(StartupFacts::Windows(vec!["scheduled task".into()]));
     let report = within(60, "doctor", doctor::run(&options(&sb, e))).await;
-    assert_eq!(check(&report, "windows_startup").status, Status::Ok);
+    assert_eq!(check(&report, "startup").status, Status::Ok);
 }
 
 #[tokio::test]
@@ -1214,4 +1239,548 @@ fn detect_describes_this_machine() {
     assert_eq!(e.os, std::env::consts::OS);
     assert!(e.now_ms > 1_700_000_000_000);
     let _: &Path = &e.inotify_limit_path;
+}
+
+// --- Start at login ---
+
+/// Doctor against a sandbox whose config exists, on `e`.
+async fn run_on(sb: &Sandbox, e: DoctorEnv) -> Report {
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+    within(60, "doctor", doctor::run(&options(sb, e))).await
+}
+
+async fn startup_on(sb: &Sandbox, os: &'static str, facts: StartupFacts) -> Report {
+    let mut e = env(sb);
+    e.os = os;
+    e.startup = Some(facts);
+    run_on(sb, e).await
+}
+
+fn system_unit_facts(enabled: &str, active: &str) -> SystemdFacts {
+    SystemdFacts {
+        system_unit: true,
+        user_unit: false,
+        state: Some(Ok(UnitState {
+            enabled: enabled.into(),
+            active: active.into(),
+        })),
+        linger: None,
+        ..SystemdFacts::default()
+    }
+}
+
+#[tokio::test]
+async fn linux_startup_ok_for_an_enabled_running_unit() {
+    let sb = Sandbox::new();
+    let report = startup_on(
+        &sb,
+        "linux",
+        StartupFacts::Systemd(system_unit_facts("enabled", "active")),
+    )
+    .await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(
+        c.detail.contains("system unit enabled and running"),
+        "{c:?}"
+    );
+
+    let report = startup_on(
+        &sb,
+        "linux",
+        StartupFacts::Systemd(user_unit_facts("enabled", "active")),
+    )
+    .await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(c.detail.contains("user unit enabled and running"), "{c:?}");
+}
+
+#[tokio::test]
+async fn linux_startup_without_a_unit_says_to_install() {
+    let sb = Sandbox::new();
+    let facts = SystemdFacts::default();
+    let report = startup_on(&sb, "linux", StartupFacts::Systemd(facts)).await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("isn't installed as a service"), "{c:?}");
+    assert_eq!(fix(&report, "startup"), "keepnet-agent install");
+}
+
+#[tokio::test]
+async fn linux_startup_counts_only_units_that_come_back_after_a_reboot() {
+    let sb = Sandbox::new();
+    // `enabled-runtime` lives in /run and is gone after a reboot.
+    for (scope, facts) in [
+        (
+            "sudo systemctl",
+            system_unit_facts("enabled-runtime", "active"),
+        ),
+        (
+            "systemctl --user",
+            user_unit_facts("enabled-runtime", "active"),
+        ),
+    ] {
+        let report = startup_on(&sb, "linux", StartupFacts::Systemd(facts)).await;
+        let c = check(&report, "startup");
+        assert_eq!(c.status, Status::Warn, "{scope}: {c:?}");
+        assert!(c.detail.contains("only until the next reboot"), "{c:?}");
+        assert_eq!(
+            fix(&report, "startup"),
+            format!("{scope} enable --now keepnet-agent")
+        );
+    }
+    for enabled in ["static", "linked", "linked-runtime"] {
+        let report = startup_on(
+            &sb,
+            "linux",
+            StartupFacts::Systemd(system_unit_facts(enabled, "active")),
+        )
+        .await;
+        assert_eq!(check(&report, "startup").status, Status::Warn, "{enabled}");
+    }
+    for enabled in ["enabled", "alias", "indirect", "generated"] {
+        let report = startup_on(
+            &sb,
+            "linux",
+            StartupFacts::Systemd(system_unit_facts(enabled, "active")),
+        )
+        .await;
+        assert_eq!(check(&report, "startup").status, Status::Ok, "{enabled}");
+    }
+}
+
+#[tokio::test]
+async fn linux_startup_is_skipped_without_systemd() {
+    let sb = Sandbox::new();
+    let facts = SystemdFacts {
+        no_systemd: true,
+        ..SystemdFacts::default()
+    };
+    let report = startup_on(&sb, "linux", StartupFacts::Systemd(facts)).await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Skip, "{c:?}");
+    assert_eq!(c.detail, "skipped: this system doesn't run systemd");
+    assert!(c.fix.is_none(), "{c:?}");
+}
+
+#[tokio::test]
+async fn linux_startup_enabled_but_not_running_says_to_restart() {
+    let sb = Sandbox::new();
+    for active in ["inactive", "failed", "activating"] {
+        let report = startup_on(
+            &sb,
+            "linux",
+            StartupFacts::Systemd(user_unit_facts("enabled", active)),
+        )
+        .await;
+        let c = check(&report, "startup");
+        assert_eq!(c.status, Status::Warn, "{active}: {c:?}");
+        assert!(c.detail.contains(active), "{c:?}");
+        let f = fix(&report, "startup");
+        assert!(f.contains("systemctl --user restart keepnet-agent"), "{f}");
+        assert!(f.contains("journalctl --user -u keepnet-agent"), "{f}");
+    }
+    let report = startup_on(
+        &sb,
+        "linux",
+        StartupFacts::Systemd(system_unit_facts("enabled", "failed")),
+    )
+    .await;
+    let f = fix(&report, "startup");
+    assert!(f.contains("sudo systemctl restart keepnet-agent"), "{f}");
+    assert!(f.contains("journalctl -u keepnet-agent"), "{f}");
+    assert!(!f.contains("--user"), "{f}");
+}
+
+#[tokio::test]
+async fn linux_startup_disabled_or_masked_says_to_enable() {
+    let sb = Sandbox::new();
+    let report = startup_on(
+        &sb,
+        "linux",
+        StartupFacts::Systemd(user_unit_facts("disabled", "inactive")),
+    )
+    .await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("disabled"), "{c:?}");
+    assert_eq!(
+        fix(&report, "startup"),
+        "systemctl --user enable --now keepnet-agent"
+    );
+
+    let report = startup_on(
+        &sb,
+        "linux",
+        StartupFacts::Systemd(system_unit_facts("masked", "inactive")),
+    )
+    .await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    let f = fix(&report, "startup");
+    assert!(f.starts_with("sudo systemctl unmask keepnet-agent"), "{f}");
+    assert!(
+        f.contains("sudo systemctl enable --now keepnet-agent"),
+        "{f}"
+    );
+}
+
+#[tokio::test]
+async fn linux_startup_without_a_user_bus_says_so() {
+    let sb = Sandbox::new();
+    let mut facts = user_unit_facts("enabled", "active");
+    facts.state = Some(Err(
+        "Failed to connect to user scope bus via local transport".into(),
+    ));
+    let report = startup_on(&sb, "linux", StartupFacts::Systemd(facts)).await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("couldn't ask systemd"), "{c:?}");
+    assert!(c.detail.contains("Failed to connect"), "{c:?}");
+    assert!(
+        fix(&report, "startup").contains("as the agent's user in a login session"),
+        "{c:?}"
+    );
+}
+
+#[tokio::test]
+async fn linux_user_unit_without_lingering_warns_only_when_otherwise_fine() {
+    let sb = Sandbox::new();
+    let mut facts = user_unit_facts("enabled", "active");
+    facts.linger = Some(false);
+    let report = startup_on(&sb, "linux", StartupFacts::Systemd(facts.clone())).await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("lingering is off for alice"), "{c:?}");
+    assert_eq!(fix(&report, "startup"), "sudo loginctl enable-linger alice");
+
+    // A problem with the unit itself is reported first.
+    facts.state = Some(Ok(UnitState {
+        enabled: "enabled".into(),
+        active: "failed".into(),
+    }));
+    let report = startup_on(&sb, "linux", StartupFacts::Systemd(facts)).await;
+    assert!(
+        fix(&report, "startup").contains("restart keepnet-agent"),
+        "{report:?}"
+    );
+
+    // A system unit doesn't depend on lingering.
+    let mut facts = system_unit_facts("enabled", "active");
+    facts.linger = Some(false);
+    let report = startup_on(&sb, "linux", StartupFacts::Systemd(facts)).await;
+    assert_eq!(check(&report, "startup").status, Status::Ok);
+}
+
+#[tokio::test]
+async fn containers_skip_the_startup_check() {
+    let sb = Sandbox::new();
+    for os in ["linux", "macos", "windows"] {
+        let mut e = env(&sb);
+        e.os = os;
+        e.in_container = true;
+        e.startup = Some(StartupFacts::Systemd(SystemdFacts::default()));
+        let report = run_on(&sb, e).await;
+        let c = check(&report, "startup");
+        assert_eq!(c.status, Status::Skip, "{os}: {c:?}");
+        assert!(c.detail.contains("restart policy"), "{c:?}");
+    }
+}
+
+const PRINT_RUNNING: &str = "gui/501/keepnet.agent = {\n\tactive count = 1\n\tpath = /Users/alice/Library/LaunchAgents/keepnet.agent.plist\n\tstate = running\n\n\tprogram = /x\n\tpid = 4242\n}\n";
+const PRINT_WAITING: &str =
+    "gui/501/keepnet.agent = {\n\tactive count = 0\n\tstate = waiting\n\tlast exit code = 1\n}\n";
+
+fn launchd(print: Option<&str>, disabled: Option<&str>) -> StartupFacts {
+    StartupFacts::Launchd(LaunchdFacts {
+        plist_exists: true,
+        print: print.map(str::to_string),
+        print_disabled: disabled.map(str::to_string),
+    })
+}
+
+#[tokio::test]
+async fn macos_startup_verdicts() {
+    let sb = Sandbox::new();
+    const ENABLED: &str = "disabled services = {\n\t\"com.example.other\" => disabled\n\t\"keepnet.agent\" => enabled\n}\n";
+
+    // Loaded, enabled and running.
+    let report = startup_on(&sb, "macos", launchd(Some(PRINT_RUNNING), Some(ENABLED))).await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(c.detail.contains("pid 4242"), "{c:?}");
+
+    // No plist.
+    let facts = StartupFacts::Launchd(LaunchdFacts::default());
+    let report = startup_on(&sb, "macos", facts).await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("isn't installed"), "{c:?}");
+    assert_eq!(fix(&report, "startup"), "keepnet-agent install");
+
+    // Installed but not loaded.
+    let report = startup_on(&sb, "macos", launchd(None, Some(ENABLED))).await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("installed but not loaded"), "{c:?}");
+    let f = fix(&report, "startup");
+    assert!(
+        f.contains("launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/keepnet.agent.plist"),
+        "{f}"
+    );
+    assert!(f.contains("keepnet-agent install"), "{f}");
+
+    // Disabled, in the new (macOS 13+) and the old format.
+    for disabled in [
+        "disabled services = {\n\t\"keepnet.agent\" => disabled\n}\n",
+        "disabled services = {\n\t\"keepnet.agent\" => true\n}\n",
+    ] {
+        let report = startup_on(&sb, "macos", launchd(None, Some(disabled))).await;
+        let c = check(&report, "startup");
+        assert_eq!(c.status, Status::Warn, "{c:?}");
+        assert!(c.detail.contains("disabled"), "{c:?}");
+        let f = fix(&report, "startup");
+        assert!(
+            f.contains("launchctl enable gui/$(id -u)/keepnet.agent"),
+            "{f}"
+        );
+        assert!(f.contains("launchctl bootstrap"), "{f}");
+    }
+    // Another job being disabled, or this one explicitly not, is fine.
+    let not_ours = "disabled services = {\n\t\"keepnet.agent.other\" => disabled\n\t\"keepnet.agent\" => false\n}\n";
+    let report = startup_on(&sb, "macos", launchd(Some(PRINT_RUNNING), Some(not_ours))).await;
+    assert_eq!(check(&report, "startup").status, Status::Ok);
+
+    // Loaded but not running.
+    let report = startup_on(&sb, "macos", launchd(Some(PRINT_WAITING), Some(ENABLED))).await;
+    let c = check(&report, "startup");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("loaded but not running"), "{c:?}");
+    let f = fix(&report, "startup");
+    assert!(f.contains("~/Library/Logs/keepnet-agent.log"), "{f}");
+    assert!(
+        f.contains("launchctl kickstart -k gui/$(id -u)/keepnet.agent"),
+        "{f}"
+    );
+}
+
+// --- Full Disk Access holder ---
+
+const LAUNCHER: &str = "/Users/alice/Library/Application Support/keepnet/keepnet-agent-launcher";
+const AGENT: &str = "/Users/alice/.local/bin/keepnet-agent";
+
+fn plist(args: &[&str]) -> String {
+    let strings: String = args
+        .iter()
+        .map(|a| format!("<string>{a}</string>"))
+        .collect();
+    format!(
+        "<plist><dict><key>Label</key><string>keepnet.agent</string>\
+         <key>ProgramArguments</key><array>{strings}</array></dict></plist>"
+    )
+}
+
+fn launcher_plist() -> String {
+    plist(&[
+        LAUNCHER,
+        "launch",
+        "--agent",
+        AGENT,
+        "--",
+        "run",
+        "--config",
+        "/Users/alice/c.toml",
+    ])
+}
+
+/// A macOS machine whose LaunchAgent plist says `plist` (none: no plist), with
+/// the running agent (pid 4242) recorded in the status file.
+async fn holder_on(
+    sb: &Sandbox,
+    plist: Option<String>,
+    tweak: impl FnOnce(&mut DoctorEnv),
+) -> Report {
+    let mut e = env(sb);
+    e.os = "macos";
+    e.launcher_version = |_| Some(keepnet_agent::launcher::LAUNCHER_VERSION);
+    // The agent (pid 4242) is under the launcher (pid 777).
+    e.responsible_pid = |pid| (pid == 4242).then_some(777);
+    e.pid_path = |pid| (pid == 777).then(|| PathBuf::from(LAUNCHER));
+    tweak(&mut e);
+    if let Some(text) = plist {
+        let dir = sb.dir.path().join("Library").join("LaunchAgents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keepnet.agent.plist"), text).unwrap();
+    }
+    write_status(sb, &status_at(ConnState::Connected, None));
+    run_on(sb, e).await
+}
+
+#[tokio::test]
+async fn fda_holder_is_skipped_off_macos_and_without_a_launch_agent() {
+    let sb = Sandbox::new();
+    let report = run(&sb, &config(&dead_url(), "kac_node-1.secret-one")).await;
+    let c = check(&report, "fda_holder");
+    assert_eq!(c.status, Status::Skip, "{c:?}");
+    assert!(c.detail.contains("only applies to macOS"), "{c:?}");
+
+    let report = holder_on(&sb, None, |_| {}).await;
+    let c = check(&report, "fda_holder");
+    assert_eq!(c.status, Status::Skip, "{c:?}");
+    assert!(c.detail.contains("no LaunchAgent installed"), "{c:?}");
+}
+
+#[tokio::test]
+async fn fda_holder_warns_about_a_launch_agent_that_runs_the_agent_directly() {
+    let sb = Sandbox::new();
+    let direct = plist(&[AGENT, "run", "--config", "/Users/alice/c.toml"]);
+    let report = holder_on(&sb, Some(direct), |_| {}).await;
+    let c = check(&report, "fda_holder");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(
+        c.detail.contains(&format!("runs {AGENT} directly"))
+            && c.detail.contains("lost at every upgrade"),
+        "{c:?}"
+    );
+    let f = fix(&report, "fda_holder");
+    assert!(
+        f.contains("keepnet-agent install") && f.contains("launcher"),
+        "{f}"
+    );
+    // The Full Disk Access fix keeps naming this binary: there is no launcher yet.
+    assert!(
+        !fix_or_empty(&report, "full_disk_access").contains("keepnet-agent-launcher"),
+        "{report:?}"
+    );
+}
+
+fn fix_or_empty(report: &Report, id: &str) -> String {
+    check(report, id).fix.clone().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn fda_holder_ok_when_the_agent_runs_under_the_launcher() {
+    let sb = Sandbox::new();
+    let report = holder_on(&sb, Some(launcher_plist()), |_| {}).await;
+    let c = check(&report, "fda_holder");
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(
+        c.detail
+            .contains("the running agent (pid 4242) runs under the launcher (pid 777)")
+            && c.detail.contains(LAUNCHER),
+        "{c:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_full_disk_access_fix_names_the_launcher_when_there_is_one() {
+    let sb = Sandbox::new();
+    let mut st = status_at(ConnState::Connected, None);
+    st.full_disk_access = Some(false);
+    let mut e = env(&sb);
+    e.os = "macos";
+    let dir = sb.dir.path().join("Library").join("LaunchAgents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("keepnet.agent.plist"), launcher_plist()).unwrap();
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+    write_status(&sb, &st);
+    let report = within(60, "doctor", doctor::run(&options(&sb, e))).await;
+    let f = fix(&report, "full_disk_access");
+    assert!(f.contains(LAUNCHER), "{f}");
+    assert!(!f.contains("/usr/local/bin/keepnet-agent"), "{f}");
+    assert!(f.contains("survives agent upgrades"), "{f}");
+}
+
+#[tokio::test]
+async fn fda_holder_fails_when_the_launcher_is_missing() {
+    let sb = Sandbox::new();
+    let report = holder_on(&sb, Some(launcher_plist()), |e| {
+        e.launcher_version = |_| None
+    })
+    .await;
+    let c = check(&report, "fda_holder");
+    assert_eq!(c.status, Status::Fail, "{c:?}");
+    assert!(c.detail.contains("missing or doesn't answer"), "{c:?}");
+    assert_eq!(fix(&report, "fda_holder"), "keepnet-agent install");
+}
+
+#[tokio::test]
+async fn fda_holder_warns_about_an_outdated_launcher() {
+    let sb = Sandbox::new();
+    let report = holder_on(&sb, Some(launcher_plist()), |e| {
+        e.launcher_version = |_| Some(0)
+    })
+    .await;
+    let c = check(&report, "fda_holder");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    let want = keepnet_agent::launcher::LAUNCHER_VERSION;
+    assert!(
+        c.detail.contains(&format!(
+            "ships launcher version {want}, the installed one is 0"
+        )) && c.detail.contains("must then be granted again")
+            && c.detail.contains(LAUNCHER),
+        "{c:?}"
+    );
+}
+
+#[tokio::test]
+async fn fda_holder_warns_when_the_agent_is_not_under_the_launcher() {
+    let sb = Sandbox::new();
+    // macOS holds the agent itself responsible (it started before the move).
+    let report = holder_on(&sb, Some(launcher_plist()), |e| {
+        e.responsible_pid = |pid| Some(pid);
+        e.pid_path = |_| Some(PathBuf::from(AGENT));
+    })
+    .await;
+    let c = check(&report, "fda_holder");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("isn't under the launcher"), "{c:?}");
+    assert_eq!(
+        fix(&report, "fda_holder"),
+        "restart it under the launcher: launchctl kickstart -k gui/$(id -u)/keepnet.agent"
+    );
+}
+
+#[tokio::test]
+async fn fda_holder_warns_when_macos_wont_say_who_holds_the_running_agent() {
+    let sb = Sandbox::new();
+    // The agent runs, but macOS can't say who is responsible for it.
+    let report = holder_on(&sb, Some(launcher_plist()), |e| {
+        e.responsible_pid = |_| None
+    })
+    .await;
+    let c = check(&report, "fda_holder");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(
+        c.detail
+            .contains("couldn't verify which process holds the running agent's Full Disk Access"),
+        "{c:?}"
+    );
+    assert!(!c.detail.contains("which holds the grant"), "{c:?}");
+    assert!(fix(&report, "fda_holder").contains("launchctl kickstart"));
+
+    // Same when the responsible process has no readable path.
+    let sb = Sandbox::new();
+    let report = holder_on(&sb, Some(launcher_plist()), |e| e.pid_path = |_| None).await;
+    assert_eq!(check(&report, "fda_holder").status, Status::Warn);
+}
+
+#[tokio::test]
+async fn fda_holder_judges_the_plist_alone_when_the_agent_isnt_running() {
+    let sb = Sandbox::new();
+    let mut e = env(&sb);
+    e.os = "macos";
+    e.launcher_version = |_| Some(keepnet_agent::launcher::LAUNCHER_VERSION);
+    let dir = sb.dir.path().join("Library").join("LaunchAgents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("keepnet.agent.plist"), launcher_plist()).unwrap();
+    let report = run_on(&sb, e).await;
+    let c = check(&report, "fda_holder");
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(c.detail.contains("isn't running"), "{c:?}");
 }

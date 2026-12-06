@@ -3,12 +3,14 @@
 //! start-at-login.
 
 use super::{
-    AGENT_STATUS, CONFIG, CONFIG_PERMISSIONS, Check, DoctorOptions, FULL_DISK_ACCESS, INOTIFY,
-    LoadedConfig, NEW_TOKEN, READ_ONLY_PATHS, USER, WINDOWS_STARTUP, join_command, quote_path,
+    AGENT_STATUS, CONFIG, CONFIG_PERMISSIONS, Check, DoctorOptions, FDA_HOLDER, FULL_DISK_ACCESS,
+    INOTIFY, LaunchdFacts, LoadedConfig, NEW_TOKEN, READ_ONLY_PATHS, STARTUP, StartupFacts,
+    SystemdFacts, USER, UnitState, join_command, quote_path,
 };
 use crate::config::AgentConfig;
+use crate::launcher::LaunchScheme;
 use crate::status::{self, AgentStatus, ConnState, Health};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Detail for checks that can't run without a usable config.
 pub(super) const NO_CONFIG: &str = "skipped: no usable config";
@@ -769,23 +771,41 @@ pub(super) fn full_disk_access(opts: &DoctorOptions, st: Option<&AgentStatus>) -
         .home
         .as_deref()
         .and_then(status::probe_full_disk_access);
-    fda_verdict(opts, agent, here)
+    let launcher = match read_launch_scheme(opts) {
+        Some(Some(LaunchScheme::Launcher { launcher, .. })) => Some(launcher),
+        _ => None,
+    };
+    fda_verdict(opts, agent, here, launcher.as_deref())
 }
 
 /// The Full Disk Access verdict from what the running agent recorded and what
-/// this process can read.
-fn fda_verdict(opts: &DoctorOptions, agent: Option<bool>, here: Option<bool>) -> Check {
+/// this process can read. `launcher` is the launcher the LaunchAgent runs, when
+/// it uses one: the grant belongs to it, so the fix names it, not this binary.
+fn fda_verdict(
+    opts: &DoctorOptions,
+    agent: Option<bool>,
+    here: Option<bool>,
+    launcher: Option<&str>,
+) -> Check {
     let (id, title) = FULL_DISK_ACCESS;
-    let exe = opts
-        .env
-        .current_exe
-        .as_ref()
-        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "<path of the keepnet-agent binary>".into());
+    let exe = match launcher {
+        Some(l) => l.to_string(),
+        None => opts
+            .env
+            .current_exe
+            .as_ref()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<path of the keepnet-agent binary>".into()),
+    };
+    let which = if launcher.is_some() {
+        "\nthe grant belongs to the launcher (not the agent binary), so it survives agent upgrades"
+    } else {
+        ""
+    };
     let fix = format!(
         "System Settings > Privacy & Security > Full Disk Access > \"+\" > press Cmd+Shift+G and \
-         paste {exe} > Open > switch it on\n\
+         paste {exe} > Open > switch it on{which}\n\
          the running agent notices the grant within about a minute and then indexes the \
          protected folders: no restart needed. To pick it up at once: \
          launchctl kickstart -k gui/$(id -u)/keepnet.agent"
@@ -822,38 +842,351 @@ fn fda_verdict(opts: &DoctorOptions, agent: Option<bool>, here: Option<bool>) ->
     }
 }
 
-/// Asks Windows which startup mechanisms are installed.
-fn probe_windows_startup() -> Vec<String> {
-    let succeeds = |program: &str, args: &[&str]| {
-        std::process::Command::new(program)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    let mut found = Vec::new();
-    if succeeds("schtasks", &["/Query", "/TN", "Keepnet Agent"]) {
-        found.push("scheduled task".to_string());
-    }
-    if succeeds("sc.exe", &["query", "keepnet-agent"]) {
-        found.push("service".to_string());
-    }
-    found
+/// Where the LaunchAgent plist is.
+fn launch_agent_plist(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("LaunchAgents")
+        .join(format!("{}.plist", crate::install::LAUNCH_AGENT_LABEL))
 }
 
-/// `windows_startup` (Windows): the agent starts by itself.
-pub(super) fn windows_startup(opts: &DoctorOptions) -> Check {
-    let (id, title) = WINDOWS_STARTUP;
-    if opts.env.os != "windows" {
-        return Check::skip(id, title, "skipped: only applies to Windows");
+/// What the LaunchAgent plist runs: `None` when there is no plist, `Some(None)`
+/// when it doesn't look like one `keepnet-agent install` wrote.
+fn read_launch_scheme(opts: &DoctorOptions) -> Option<Option<LaunchScheme>> {
+    let home = opts.env.home.as_deref()?;
+    let text = (opts.env.read_text)(&launch_agent_plist(home))?;
+    Some(
+        crate::launcher::plist_program_arguments(&text)
+            .and_then(|args| crate::launcher::parse_scheme(&args)),
+    )
+}
+
+/// Whether two paths name the same file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
+/// `fda_holder` (macOS): which program holds the Full Disk Access grant, and
+/// that it is the one the running agent runs under.
+pub(super) fn fda_holder(opts: &DoctorOptions, st: Option<&AgentStatus>) -> Check {
+    let (id, title) = FDA_HOLDER;
+    if opts.env.os != "macos" {
+        return Check::skip(id, title, "skipped: only applies to macOS");
     }
-    let found = opts
+    let Some(scheme) = read_launch_scheme(opts) else {
+        return Check::skip(id, title, "skipped: no LaunchAgent installed");
+    };
+    let install = "keepnet-agent install";
+    let (launcher, agent) = match scheme {
+        None => {
+            return Check::warn(
+                id,
+                title,
+                "the LaunchAgent's command line isn't one `keepnet-agent install` writes, so \
+                 doctor can't tell which program holds Full Disk Access",
+                install,
+            );
+        }
+        Some(LaunchScheme::Direct { agent, .. }) => {
+            return Check::warn(
+                id,
+                title,
+                format!(
+                    "the LaunchAgent runs {agent} directly, so Full Disk Access is tied to that \
+                     file and is lost at every upgrade"
+                ),
+                format!(
+                    "run `{install}` to move to the launcher, then grant Full Disk Access once \
+                     to the launcher (`keepnet-agent doctor` shows its path)"
+                ),
+            );
+        }
+        Some(LaunchScheme::Launcher {
+            launcher, agent, ..
+        }) => (launcher, agent),
+    };
+    let launcher_path = Path::new(&launcher);
+    let Some(have) = (opts.env.launcher_version)(launcher_path) else {
+        return Check::fail(
+            id,
+            title,
+            format!(
+                "the launcher {launcher} (which the LaunchAgent runs, and which holds Full Disk \
+                 Access) is missing or doesn't answer; the agent {agent} can't start without it"
+            ),
+            install,
+        );
+    };
+
+    // Is the running agent under the launcher?
+    let running = st.filter(|s| {
+        s.state != ConnState::Stopped
+            && opts.env.now_ms - s.updated_ms <= status::STALE_AFTER.as_millis() as i64
+    });
+    let holder = running.and_then(|s| {
+        let responsible = (opts.env.responsible_pid)(s.pid)?;
+        let path = (opts.env.pid_path)(responsible)?;
+        Some((s.pid, responsible, path))
+    });
+    let under = holder
+        .as_ref()
+        .map(|(_, _, path)| same_file(path, launcher_path));
+    let not_under_note = holder
+        .as_ref()
+        .filter(|_| under == Some(false))
+        .map(|(pid, _, path)| {
+            format!(
+                "the running agent (pid {pid}) isn't under the launcher: macOS holds {} \
+                 responsible for it, so Full Disk Access granted to the launcher doesn't \
+                 reach it",
+                path.display()
+            )
+        });
+
+    let want = crate::launcher::LAUNCHER_VERSION;
+    if have < want {
+        let mut detail = format!(
+            "this agent ships launcher version {want}, the installed one is {have}: the next \
+             `keepnet-agent install` or `upgrade` replaces it, and Full Disk Access must then \
+             be granted again to {launcher}"
+        );
+        if let Some(note) = not_under_note {
+            detail.push_str(&format!("; also, {note}"));
+        }
+        return Check::warn(
+            id,
+            title,
+            detail,
+            format!(
+                "nothing is needed now; after the launcher is replaced, add {launcher} under \
+                 System Settings > Privacy & Security > Full Disk Access (the old entry can be \
+                 removed)"
+            ),
+        );
+    }
+    if let Some(note) = not_under_note {
+        return Check::warn(
+            id,
+            title,
+            note,
+            "restart it under the launcher: launchctl kickstart -k gui/$(id -u)/keepnet.agent",
+        );
+    }
+    match holder {
+        Some((pid, responsible, _)) => Check::ok(
+            id,
+            title,
+            format!(
+                "the running agent (pid {pid}) runs under the launcher (pid {responsible}), \
+                 which holds the grant: {launcher}"
+            ),
+        ),
+        // The agent runs but macOS (or the process table) wouldn't say who is
+        // responsible for it, so "the launcher holds the grant" would be a
+        // guess about the very thing this check exists to verify.
+        None if running.is_some() => Check::warn(
+            id,
+            title,
+            format!(
+                "couldn't verify which process holds the running agent's Full Disk Access \
+                 grant: macOS didn't say which program it holds responsible for the agent. The \
+                 LaunchAgent runs the agent under the launcher ({launcher}), which should hold \
+                 the grant"
+            ),
+            "restart it under the launcher so the grant applies, then run doctor again: \
+             launchctl kickstart -k gui/$(id -u)/keepnet.agent",
+        ),
+        None => Check::ok(
+            id,
+            title,
+            format!(
+                "the LaunchAgent runs the agent under the launcher, which holds the grant: \
+                 {launcher} (the agent isn't running, so its parentage couldn't be checked)"
+            ),
+        ),
+    }
+}
+
+/// Runs a read-only query and returns what it printed. Err: why it couldn't
+/// be asked, or that it printed nothing (with the first line of its error).
+fn query(program: &str, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("couldn't run {program}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !stdout.is_empty() {
+        return Ok(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let why = stderr.lines().next().unwrap_or("").trim();
+    Err(if why.is_empty() {
+        format!("{program} printed nothing")
+    } else {
+        why.to_string()
+    })
+}
+
+/// Whether a command succeeds.
+fn succeeds(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Asks the system how the agent starts by itself (read-only).
+fn probe_startup(opts: &DoctorOptions) -> Option<StartupFacts> {
+    match opts.env.os {
+        "windows" => {
+            let mut found = Vec::new();
+            if succeeds("schtasks", &["/Query", "/TN", "Keepnet Agent"]) {
+                found.push("scheduled task".to_string());
+            }
+            if succeeds("sc.exe", &["query", "keepnet-agent"]) {
+                found.push("service".to_string());
+            }
+            Some(StartupFacts::Windows(found))
+        }
+        "linux" => Some(StartupFacts::Systemd(probe_systemd(opts))),
+        "macos" => Some(StartupFacts::Launchd(probe_launchd(opts))),
+        _ => None,
+    }
+}
+
+/// Where a Linux user's config folder is: `XDG_CONFIG_HOME` when it is an
+/// absolute path, else `~/.config`.
+fn user_config_dir(home: Option<&Path>) -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| h.join(".config")))
+}
+
+fn probe_systemd(opts: &DoctorOptions) -> SystemdFacts {
+    if !Path::new("/run/systemd/system").is_dir() {
+        return SystemdFacts {
+            no_systemd: true,
+            ..SystemdFacts::default()
+        };
+    }
+    let unit = crate::install::UNIT_NAME;
+    let system_unit = Path::new("/etc/systemd/system").join(unit).exists();
+    let user_unit = user_config_dir(opts.env.home.as_deref())
+        .is_some_and(|d| d.join("systemd").join("user").join(unit).exists());
+    let state = (system_unit || user_unit).then(|| {
+        let scope: &[&str] = if system_unit { &[] } else { &["--user"] };
+        let ask = |verb: &str| {
+            let mut args: Vec<&str> = scope.to_vec();
+            args.extend([verb, unit]);
+            query("systemctl", &args)
+        };
+        let enabled = ask("is-enabled")?;
+        let active = ask("is-active")?;
+        Ok(UnitState {
+            enabled: first_word(&enabled),
+            active: first_word(&active),
+        })
+    });
+    let linger = (!system_unit && user_unit)
+        .then(|| {
+            opts.env
+                .user_name
+                .as_deref()
+                .map(|u| Path::new("/var/lib/systemd/linger").join(u).exists())
+        })
+        .flatten();
+    SystemdFacts {
+        system_unit,
+        user_unit,
+        state,
+        linger,
+        no_systemd: false,
+    }
+}
+
+fn first_word(text: &str) -> String {
+    text.split_whitespace().next().unwrap_or("").to_string()
+}
+
+/// Whose `gui/<uid>` launchd domain holds the agent's LaunchAgent: the user who
+/// ran `sudo` when this runs as root under sudo (root has no login session of
+/// its own), else the owner of the home folder, else the effective user.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn launchd_uid(euid: u32, sudo_uid: Option<u32>, home_owner: Option<u32>) -> u32 {
+    match sudo_uid {
+        Some(uid) if euid == 0 => uid,
+        _ => home_owner.unwrap_or(euid),
+    }
+}
+
+/// [`launchd_uid`] for the real process; `None` where there are no user IDs.
+pub(super) fn detect_launchd_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let sudo_uid = std::env::var("SUDO_UID").ok().and_then(|v| v.parse().ok());
+        let home_owner = crate::sysuser::home_dir()
+            .and_then(|h| std::fs::metadata(h).ok())
+            .map(|m| m.uid());
+        Some(launchd_uid(crate::sysuser::euid(), sudo_uid, home_owner))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn probe_launchd(opts: &DoctorOptions) -> LaunchdFacts {
+    let label = crate::install::LAUNCH_AGENT_LABEL;
+    let plist_exists = opts
         .env
-        .windows_startup
-        .clone()
-        .unwrap_or_else(probe_windows_startup);
+        .home
+        .as_deref()
+        .is_some_and(|h| launch_agent_plist(h).exists());
+    #[cfg(unix)]
+    let uid = opts.env.launchd_uid.unwrap_or_else(crate::sysuser::euid);
+    #[cfg(not(unix))]
+    let uid = opts.env.launchd_uid.unwrap_or(0);
+    let domain = format!("gui/{uid}");
+    LaunchdFacts {
+        plist_exists,
+        print: query("launchctl", &["print", &format!("{domain}/{label}")]).ok(),
+        print_disabled: query("launchctl", &["print-disabled", &domain]).ok(),
+    }
+}
+
+/// `startup`: the agent starts by itself after a restart or sign-in, on every
+/// OS: the Windows scheduled task or service, the systemd unit, the LaunchAgent.
+pub(super) fn startup(opts: &DoctorOptions) -> Check {
+    let (id, title) = STARTUP;
+    if opts.env.in_container {
+        return Check::skip(
+            id,
+            title,
+            "skipped: containers start through their runtime's restart policy",
+        );
+    }
+    let Some(facts) = opts.env.startup.clone().or_else(|| probe_startup(opts)) else {
+        return Check::skip(id, title, "skipped: not supported on this OS");
+    };
+    match (opts.env.os, facts) {
+        ("windows", StartupFacts::Windows(found)) => windows_startup_verdict(&found),
+        ("linux", StartupFacts::Systemd(f)) => systemd_startup_verdict(opts, &f),
+        ("macos", StartupFacts::Launchd(f)) => launchd_startup_verdict(&f),
+        _ => Check::skip(id, title, "skipped: no startup facts for this OS"),
+    }
+}
+
+fn windows_startup_verdict(found: &[String]) -> Check {
+    let (id, title) = STARTUP;
     if found.is_empty() {
         return Check::warn(
             id,
@@ -867,6 +1200,206 @@ pub(super) fn windows_startup(opts: &DoctorOptions) -> Check {
         id,
         title,
         format!("installed as a {}", found.join(" and a ")),
+    )
+}
+
+fn systemd_startup_verdict(opts: &DoctorOptions, f: &SystemdFacts) -> Check {
+    let (id, title) = STARTUP;
+    let unit = crate::install::UNIT_NAME;
+    let user_scope = !f.system_unit;
+    if f.no_systemd {
+        // `keepnet-agent install` writes a systemd unit, so it couldn't fix
+        // anything here and a warning would be noise.
+        return Check::skip(id, title, "skipped: this system doesn't run systemd");
+    }
+    if !f.system_unit && !f.user_unit {
+        return Check::warn(
+            id,
+            title,
+            format!(
+                "the agent isn't installed as a service (no {unit} in /etc/systemd/system or in \
+                 the user's systemd folder): it won't start after a restart or log in"
+            ),
+            "keepnet-agent install",
+        );
+    }
+    let (kind, ctl, sudo, journal) = if user_scope {
+        (
+            "user unit",
+            "systemctl --user",
+            "",
+            "journalctl --user -u keepnet-agent -e",
+        )
+    } else {
+        (
+            "system unit",
+            "systemctl",
+            "sudo ",
+            "journalctl -u keepnet-agent -e",
+        )
+    };
+    let state = match &f.state {
+        Some(Ok(state)) => state,
+        Some(Err(why)) => {
+            let fix = if user_scope {
+                "run doctor as the agent's user in a login session: `systemctl --user` needs that \
+                 user's session bus, which isn't there under sudo, su or a bare ssh command"
+                    .to_string()
+            } else {
+                "check it yourself: systemctl status keepnet-agent".to_string()
+            };
+            return Check::warn(
+                id,
+                title,
+                format!("couldn't ask systemd about the {kind} ({unit}): {why}"),
+                fix,
+            );
+        }
+        None => {
+            return Check::warn(
+                id,
+                title,
+                format!("couldn't ask systemd about the {kind} ({unit})"),
+                "check it yourself: systemctl status keepnet-agent",
+            );
+        }
+    };
+    let when = if user_scope {
+        "after a restart or log in"
+    } else {
+        "after a restart"
+    };
+    // Only these come back after a reboot. `enabled-runtime` (enabled in
+    // /run) doesn't; `static`, `linked` and the like have no [Install] link
+    // that starts the unit by itself.
+    let enabled = matches!(
+        state.enabled.as_str(),
+        "enabled" | "alias" | "indirect" | "generated"
+    );
+    let active = matches!(state.active.as_str(), "active" | "reloading");
+    if !enabled {
+        let enable = format!("{sudo}{ctl} enable --now keepnet-agent");
+        let fix = if state.enabled == "masked" {
+            format!("{sudo}{ctl} unmask keepnet-agent\n{enable}")
+        } else {
+            enable
+        };
+        let why = if state.enabled == "enabled-runtime" {
+            "enabled-runtime (only until the next reboot)".to_string()
+        } else {
+            state.enabled.clone()
+        };
+        return Check::warn(
+            id,
+            title,
+            format!(
+                "the {kind} ({unit}) is {why} and {}: the agent won't start {when}",
+                state.active
+            ),
+            fix,
+        );
+    }
+    if !active {
+        return Check::warn(
+            id,
+            title,
+            format!(
+                "the {kind} ({unit}) is enabled but {}: the agent isn't running",
+                state.active
+            ),
+            format!("{sudo}{ctl} restart keepnet-agent\nwhy it stopped: {journal}"),
+        );
+    }
+    if user_scope && f.linger == Some(false) {
+        let who = opts.env.user_name.as_deref().unwrap_or("<user>");
+        return Check::warn(
+            id,
+            title,
+            format!(
+                "the {kind} ({unit}) is enabled and running, but lingering is off for {who}: the \
+                 agent stops when you log out and doesn't start at boot until you log in"
+            ),
+            format!("sudo loginctl enable-linger {who}"),
+        );
+    }
+    Check::ok(id, title, format!("{kind} enabled and running ({unit})"))
+}
+
+/// The value after `key = ` in a `launchctl print` line.
+fn launchctl_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix(key)
+            .and_then(|r| r.trim_start().strip_prefix('='))
+            .map(str::trim)
+    })
+}
+
+/// Whether `launchctl print-disabled` lists the agent as disabled: `"label" =>
+/// disabled` (macOS 13 and later) or `=> true` (older).
+fn launchd_disabled(print_disabled: &str) -> bool {
+    let quoted = format!("\"{}\"", crate::install::LAUNCH_AGENT_LABEL);
+    print_disabled.lines().any(|l| {
+        let l = l.trim();
+        l.starts_with(&quoted)
+            && l.split_once("=>")
+                .is_some_and(|(_, v)| matches!(v.trim().trim_end_matches(';'), "disabled" | "true"))
+    })
+}
+
+fn launchd_startup_verdict(f: &LaunchdFacts) -> Check {
+    let (id, title) = STARTUP;
+    let label = crate::install::LAUNCH_AGENT_LABEL;
+    let plist = format!("~/Library/LaunchAgents/{label}.plist");
+    if !f.plist_exists {
+        return Check::warn(
+            id,
+            title,
+            format!("the LaunchAgent isn't installed (no {plist}): the agent won't start at login"),
+            "keepnet-agent install",
+        );
+    }
+    let bootstrap = format!("launchctl bootstrap gui/$(id -u) {plist}");
+    if f.print_disabled.as_deref().is_some_and(launchd_disabled) {
+        return Check::warn(
+            id,
+            title,
+            format!("the LaunchAgent ({label}) is disabled in launchd: it won't load at login"),
+            format!(
+                "launchctl enable gui/$(id -u)/{label}\n\
+                 then load it: {bootstrap} (or `keepnet-agent install`)"
+            ),
+        );
+    }
+    let Some(print) = &f.print else {
+        return Check::warn(
+            id,
+            title,
+            format!("the LaunchAgent ({label}) is installed but not loaded: it isn't running"),
+            format!("{bootstrap}\nor run `keepnet-agent install`"),
+        );
+    };
+    let pid = launchctl_value(print, "pid").and_then(|p| p.parse::<u32>().ok());
+    let running = launchctl_value(print, "state") == Some("running") || pid.is_some();
+    if !running {
+        let state = launchctl_value(print, "state").unwrap_or("unknown");
+        return Check::warn(
+            id,
+            title,
+            format!("the LaunchAgent ({label}) is loaded but not running (state: {state})"),
+            format!(
+                "see why it stopped: ~/Library/Logs/keepnet-agent.log\n\
+                 then start it: launchctl kickstart -k gui/$(id -u)/{label}"
+            ),
+        );
+    }
+    Check::ok(
+        id,
+        title,
+        match pid {
+            Some(pid) => format!("LaunchAgent {label} loaded and running (pid {pid})"),
+            None => format!("LaunchAgent {label} loaded and running"),
+        },
     )
 }
 
@@ -887,9 +1420,20 @@ mod tests {
     }
 
     #[test]
+    fn launchd_domain_follows_sudo_then_the_home_owner() {
+        // sudo: root's own domain has no login session.
+        assert_eq!(launchd_uid(0, Some(501), Some(0)), 501);
+        // Not root: SUDO_UID is a stale leftover, the home owner wins.
+        assert_eq!(launchd_uid(502, Some(501), Some(502)), 502);
+        assert_eq!(launchd_uid(0, None, Some(501)), 501);
+        assert_eq!(launchd_uid(0, None, None), 0);
+        assert_eq!(launchd_uid(502, None, None), 502);
+    }
+
+    #[test]
     fn full_disk_access_without_the_agents_own_record_follows_this_process() {
         let opts = macos();
-        let denied = fda_verdict(&opts, None, Some(false));
+        let denied = fda_verdict(&opts, None, Some(false), None);
         assert_eq!(denied.status, Status::Warn, "{denied:?}");
         assert!(denied.detail.contains("Terminal"), "{}", denied.detail);
         assert!(
@@ -899,7 +1443,7 @@ mod tests {
                 .is_some_and(|f| f.contains("Full Disk Access"))
         );
 
-        let allowed = fda_verdict(&opts, None, Some(true));
+        let allowed = fda_verdict(&opts, None, Some(true), None);
         assert_eq!(allowed.status, Status::Ok, "{allowed:?}");
         assert!(allowed.detail.contains("Terminal"), "{}", allowed.detail);
 
@@ -907,14 +1451,14 @@ mod tests {
         assert!(fix.contains("no restart needed"), "{fix}");
         assert!(!fix.contains("then restart"), "{fix}");
 
-        assert_eq!(fda_verdict(&opts, None, None).status, Status::Skip);
+        assert_eq!(fda_verdict(&opts, None, None, None).status, Status::Skip);
         // What the agent recorded wins over this process.
         assert_eq!(
-            fda_verdict(&opts, Some(false), Some(true)).status,
+            fda_verdict(&opts, Some(false), Some(true), None).status,
             Status::Fail
         );
         assert_eq!(
-            fda_verdict(&opts, Some(true), Some(false)).status,
+            fda_verdict(&opts, Some(true), Some(false), None).status,
             Status::Ok
         );
     }

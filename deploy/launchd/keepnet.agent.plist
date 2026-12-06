@@ -10,7 +10,11 @@ Reference copy of what `keepnet-agent install` generates for the user alice
     <string>keepnet.agent</string>
     <key>ProgramArguments</key>
     <array>
+        <string>/Users/alice/Library/Application Support/keepnet/keepnet-agent-launcher</string>
+        <string>launch</string>
+        <string>--agent</string>
         <string>/usr/local/bin/keepnet-agent</string>
+        <string>--</string>
         <string>run</string>
         <string>--config</string>
         <string>/Users/alice/Library/Application Support/keepnet/agent.toml</string>

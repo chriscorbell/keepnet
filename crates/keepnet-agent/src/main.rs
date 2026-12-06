@@ -82,6 +82,29 @@ enum Command {
         #[arg(long)]
         no_start: bool,
     },
+    /// Replace the installed agent with this binary and restart it.
+    ///
+    /// Run the new binary (for example straight from the download): it finds
+    /// the existing install, stops the running agent, copies itself over the
+    /// installed binary and starts it again. The config file stays. On macOS
+    /// the Full Disk Access grant stays too.
+    Upgrade {
+        /// Print the files and commands without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Linux: upgrade the system unit (needs root).
+        #[arg(long)]
+        system: bool,
+        /// The user the system unit runs as (Linux).
+        #[arg(long, value_name = "NAME")]
+        user: Option<String>,
+        /// Windows: upgrade the Windows service (needs Administrator).
+        #[arg(long)]
+        service: bool,
+        /// Replace the binary without starting the agent again.
+        #[arg(long)]
+        no_start: bool,
+    },
     /// Stop the agent and remove what `install` set up. The config file stays.
     Uninstall {
         /// Print the files and commands without changing anything.
@@ -119,6 +142,20 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         log_file: Option<PathBuf>,
     },
+    /// macOS launcher: run the agent as a child (the LaunchAgent runs this from
+    /// the launcher copy; see `keepnet_agent::launcher`).
+    #[command(hide = true)]
+    Launch {
+        /// The agent binary to run.
+        #[arg(long, value_name = "PATH")]
+        agent: PathBuf,
+        /// The agent's arguments, after `--`.
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Print the launcher version this binary would install (macOS launcher).
+    #[command(hide = true, name = "launcher-version")]
+    LauncherVersion,
 }
 
 fn main() {
@@ -263,6 +300,29 @@ fn real_main(cli: Cli) -> Result<i32> {
             };
             let plan = install::plan_install(&ctx, &req)?;
             finish_plan(&plan, dry_run)
+        }
+        Command::Upgrade {
+            dry_run,
+            system,
+            user,
+            service,
+            no_start,
+        } => {
+            let ctx = install::Context::detect()?;
+            let req = install::UpgradeRequest {
+                binary: current_binary()?,
+                system,
+                user,
+                service,
+                start: !no_start,
+            };
+            let plan = install::plan_upgrade(&ctx, &req)?;
+            finish_plan(&plan, dry_run)
+        }
+        Command::Launch { agent, args } => keepnet_agent::launcher::launch(&agent, &args),
+        Command::LauncherVersion => {
+            println!("{}", keepnet_agent::launcher::LAUNCHER_VERSION);
+            Ok(0)
         }
         Command::Uninstall {
             dry_run,

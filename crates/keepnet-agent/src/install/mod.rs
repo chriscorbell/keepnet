@@ -10,6 +10,7 @@
 mod common;
 mod linux;
 mod macos;
+mod stop;
 mod win;
 #[cfg(windows)]
 mod winservice;
@@ -20,6 +21,9 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 pub use winservice::run_windows_service;
 
+pub use linux::UNIT_NAME;
+pub use macos::LABEL as LAUNCH_AGENT_LABEL;
+pub use stop::{StopAgents, stop_agents};
 pub use win::{SERVICE_NAME, TASK_NAME};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +90,50 @@ pub struct Context {
     /// Whether the Windows service `keepnet-agent` already exists (`sc.exe
     /// create` fails on an existing one, so a reinstall reconfigures it).
     pub service_installed: bool,
+    /// The existing Windows service's command line (`BINARY_PATH_NAME` from
+    /// `sc.exe qc keepnet-agent`), when it exists. `upgrade` and the stop step
+    /// read the binary and config from it.
+    pub service_command_line: Option<String>,
+    /// Reads a text file an earlier `install` wrote (the task XML, the
+    /// LaunchAgent plist, the systemd unit): UTF-8, or UTF-16 LE with a byte
+    /// order mark. `None` when it is missing or unreadable. Plans use it to find
+    /// the binary and config an existing install runs.
+    pub read_text: fn(&Path) -> Option<String>,
+    /// macOS: the version of the launcher installed at a path (it is asked with
+    /// `<path> launcher-version`), `None` when there is none or it doesn't
+    /// answer. See [`crate::launcher`].
+    pub launcher_version: fn(&Path) -> Option<u32>,
+}
+
+/// Reads a text file: UTF-8, or UTF-16 LE when it starts with a byte order
+/// mark (Windows task XML).
+pub fn read_text_file(p: &Path) -> Option<String> {
+    let bytes = std::fs::read(p).ok()?;
+    Some(decode_text(&bytes))
+}
+
+/// UTF-16 LE with a byte order mark, or else UTF-8 (lossy; a UTF-8 byte
+/// order mark is dropped).
+pub fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn no_text(_: &Path) -> Option<String> {
+    None
+}
+
+fn no_launcher(_: &Path) -> Option<u32> {
+    None
 }
 
 fn real_exists(p: &Path) -> bool {
@@ -138,6 +186,9 @@ impl Context {
             lookup_user: no_lookup,
             file_owner: no_owner,
             service_installed: false,
+            service_command_line: None,
+            read_text: no_text,
+            launcher_version: no_launcher,
         }
     }
 
@@ -163,6 +214,8 @@ impl Context {
             .context("cannot tell which user this is")?;
         let mut ctx = Context::new(Platform::current(), home, user);
         ctx.is_elevated = crate::sysuser::is_elevated();
+        ctx.read_text = read_text_file;
+        ctx.launcher_version = crate::launcher::installed_launcher_version;
         #[cfg(unix)]
         {
             // SAFETY: geteuid has no preconditions and cannot fail.
@@ -178,6 +231,7 @@ impl Context {
             ctx.app_data = abs_env("APPDATA");
             ctx.user_domain = account.domain;
             ctx.service_installed = windows_service_installed();
+            ctx.service_command_line = win::query_service_command_line();
         }
         #[cfg(not(any(unix, windows)))]
         let _ = abs_env;
@@ -236,6 +290,21 @@ pub struct InstallRequest {
     pub start: bool,
 }
 
+/// `keepnet-agent upgrade`: put this binary where the existing install's
+/// binary is and restart the agent on it.
+#[derive(Debug, Clone, Default)]
+pub struct UpgradeRequest {
+    /// The new binary (this one).
+    pub binary: PathBuf,
+    /// Linux: upgrade the system unit (needs root).
+    pub system: bool,
+    /// Linux: the user the system unit runs as.
+    pub user: Option<String>,
+    /// Windows: upgrade the Windows service (needs Administrator).
+    pub service: bool,
+    pub start: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UninstallRequest {
     pub system: bool,
@@ -282,8 +351,22 @@ impl PlannedCommand {
     }
 }
 
-/// What an install or uninstall does. [`apply`] runs it in this order:
-/// `before` commands, `files`, `remove`, `commands`.
+/// A binary put in place: `from` is copied to `to` so that nothing ever
+/// sees a half-written file. Unix: a temporary file next to `to`, then a
+/// rename over it (a running copy keeps the old file). Windows: `to.old` is
+/// deleted if it can be, a `to` that exists is renamed to `to.old` (Windows
+/// allows renaming a running program, not overwriting it), then `from` is
+/// copied to `to`. Nothing happens when `from` and `to` are the same file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedCopy {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    /// Unix permission bits for `to`.
+    pub mode: Option<u32>,
+}
+
+/// What an install, upgrade or uninstall does. [`apply`] runs it in this
+/// order: `before` commands, `stop`, `copies`, `files`, `remove`, `commands`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     pub summary: String,
@@ -292,6 +375,11 @@ pub struct Plan {
     /// Commands that run before any file changes (stopping a service before
     /// its definition is removed).
     pub before: Vec<PlannedCommand>,
+    /// Running agents to stop (and wait for) after `before` and before any
+    /// file changes. See [`stop_agents`].
+    pub stop: Option<StopAgents>,
+    /// Binaries to put in place after `stop`.
+    pub copies: Vec<PlannedCopy>,
     pub commands: Vec<PlannedCommand>,
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
@@ -357,6 +445,48 @@ pub fn plan_install(ctx: &Context, req: &InstallRequest) -> Result<Plan> {
     Ok(plan)
 }
 
+/// `keepnet-agent upgrade`: finds the existing install (the service
+/// definition an earlier `install` wrote), stops the agent, puts
+/// `req.binary` where the installed binary is (unless it already is that
+/// file) and restarts the agent. Fails when there is no existing install.
+pub fn plan_upgrade(ctx: &Context, req: &UpgradeRequest) -> Result<Plan> {
+    if req.service && ctx.platform != Platform::Windows {
+        bail!("--service upgrades a Windows service; use it on Windows only");
+    }
+    if req.user.is_some() && ctx.platform != Platform::Linux {
+        bail!("--user only applies to a Linux system unit (--system)");
+    }
+    if req.system && ctx.platform != Platform::Linux {
+        bail!("--system is Linux only");
+    }
+    let binary = common::platform_path(ctx.platform, &req.binary)?;
+    if !common::is_abs(ctx.platform, &binary) {
+        bail!("the agent binary path must be absolute: {binary}");
+    }
+    let mut plan = match ctx.platform {
+        Platform::Linux => linux::plan_upgrade(ctx, req, &binary)?,
+        Platform::MacOs => macos::plan_upgrade(ctx, req, &binary)?,
+        Platform::Windows => win::plan_upgrade(ctx, req, &binary)?,
+    };
+    if !(ctx.exists)(&req.binary) {
+        plan.blockers
+            .push(format!("the agent binary {binary} doesn't exist"));
+    }
+    Ok(plan)
+}
+
+/// Whether two paths name the same file, by text: on Windows ignoring case
+/// and slash style, elsewhere exactly.
+pub(crate) fn same_path(platform: Platform, a: &str, b: &str) -> bool {
+    match platform {
+        Platform::Windows => {
+            let norm = |s: &str| common::strip_verbatim(s).replace('/', "\\").to_lowercase();
+            norm(a) == norm(b)
+        }
+        _ => a == b,
+    }
+}
+
 pub fn plan_uninstall(ctx: &Context, req: &UninstallRequest) -> Result<Plan> {
     if req.service && ctx.platform != Platform::Windows {
         bail!("--service removes a Windows service; use it on Windows only");
@@ -387,6 +517,12 @@ pub fn apply(plan: &Plan) -> Result<()> {
     }
     for cmd in &plan.before {
         run_command(cmd)?;
+    }
+    if let Some(stop) = &plan.stop {
+        stop_agents(stop)?;
+    }
+    for copy in &plan.copies {
+        copy_binary(copy)?;
     }
     for file in &plan.files {
         write_file(file)?;
@@ -439,6 +575,146 @@ fn write_file(file: &PlannedFile) -> Result<()> {
             .with_context(|| format!("cannot set the mode of {}", file.path.display()))?;
     }
     Ok(())
+}
+
+/// Puts a binary in place; see [`PlannedCopy`].
+pub fn copy_binary(copy: &PlannedCopy) -> Result<()> {
+    let (from, to) = (&copy.from, &copy.to);
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(from), std::fs::canonicalize(to))
+        && a == b
+    {
+        return Ok(());
+    }
+    if let Some(dir) = to.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    #[cfg(windows)]
+    windows_replace(from, to)?;
+    #[cfg(not(windows))]
+    {
+        let name = to
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = to.with_file_name(format!(".{name}.new-{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let result = std::fs::copy(from, &tmp)
+            .with_context(|| format!("cannot copy {} to {}", from.display(), tmp.display()))
+            .and_then(|_| {
+                #[cfg(unix)]
+                if let Some(mode) = copy.mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+                        .with_context(|| format!("cannot set the mode of {}", tmp.display()))?;
+                }
+                std::fs::rename(&tmp, to)
+                    .with_context(|| format!("cannot move {} to {}", tmp.display(), to.display()))
+            });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result?;
+    }
+    Ok(())
+}
+
+/// Windows allows renaming a running program but not overwriting it. Moves
+/// `to` aside and copies `from` into its place. The steps are tried a few times:
+/// antivirus and indexing services briefly hold files they have just seen
+/// (sharing violations).
+#[cfg(windows)]
+fn windows_replace(from: &Path, to: &Path) -> Result<()> {
+    use std::time::Duration;
+    const TRIES: usize = 5;
+    const PAUSE: Duration = Duration::from_millis(200);
+    fn retry<T>(mut step: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+        let mut tries = 1;
+        loop {
+            match step() {
+                Err(_) if tries < TRIES => {
+                    tries += 1;
+                    std::thread::sleep(PAUSE);
+                }
+                result => return result,
+            }
+        }
+    }
+    let aside = |suffix: &str| {
+        let mut name = to.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    // `.old` may still be running (an agent that outlived an earlier
+    // upgrade); then it can't be deleted, so use another name.
+    let mut old = aside(".old");
+    if old.exists() && retry(|| std::fs::remove_file(&old)).is_err() {
+        old = aside(&format!(".old-{}", std::process::id()));
+    }
+    // The agent was stopped before this; say how to get it running again when
+    // the binary can't be put in place.
+    let stopped = |to_is_back: bool| {
+        let binary = if to_is_back {
+            format!("the old binary is at {}", to.display())
+        } else {
+            format!(
+                "put a working binary at {} (the old one is {})",
+                to.display(),
+                old.display()
+            )
+        };
+        format!(
+            "the agent was stopped and is not running: {binary}, then run `keepnet-agent install` \
+             to start it again (or `schtasks /Run /TN \"{TASK_NAME}\"` / `sc.exe start \
+             {SERVICE_NAME}`)"
+        )
+    };
+    let moved = to.exists();
+    if moved {
+        retry(|| std::fs::rename(to, &old)).with_context(|| {
+            format!(
+                "cannot move {} aside to {}; {}",
+                to.display(),
+                old.display(),
+                stopped(true)
+            )
+        })?;
+    }
+    if let Err(e) = retry(|| std::fs::copy(from, to)) {
+        // Put the old binary back so the agent still has one.
+        let restored = moved && std::fs::rename(&old, to).is_ok();
+        return Err(e).with_context(|| {
+            format!(
+                "cannot copy {} to {}; {}",
+                from.display(),
+                to.display(),
+                stopped(restored)
+            )
+        });
+    }
+    remove_old_leftovers(to, &old);
+    Ok(())
+}
+
+/// Deletes the `<to>.old-<pid>` files earlier upgrades left behind (apart from
+/// `keep`, the one just made), as far as they aren't running any more.
+#[cfg(windows)]
+fn remove_old_leftovers(to: &Path, keep: &Path) {
+    let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.old-", name.to_string_lossy()).to_lowercase();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().to_lowercase();
+        let leftover = file
+            .strip_prefix(&prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if leftover && entry.path() != keep {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn run_command(cmd: &PlannedCommand) -> Result<()> {
@@ -510,6 +786,18 @@ pub fn render(plan: &Plan, dry_run: bool) -> String {
     let run_verb = if dry_run { would_run } else { ran };
     for cmd in &plan.before {
         out.push_str(&format!("{run_verb} {}\n", command_line(cmd)));
+    }
+    if let Some(stop) = &plan.stop {
+        let verb = if dry_run { "Would stop" } else { "Stopped" };
+        out.push_str(&format!("{verb} {}\n", stop.describe()));
+    }
+    for copy in &plan.copies {
+        let verb = if dry_run { "Would copy" } else { "Copied" };
+        out.push_str(&format!(
+            "{verb} {} to {}\n",
+            copy.from.display(),
+            copy.to.display()
+        ));
     }
     for file in &plan.files {
         if dry_run {
