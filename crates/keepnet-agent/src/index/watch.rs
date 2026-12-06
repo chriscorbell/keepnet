@@ -1214,7 +1214,8 @@ mod tests {
             pending.add(r.join(format!("scratch{i}.tmp")), MODIFIED);
         }
         pending.add(r.join("kept.txt"), CREATED);
-        pending.add(PathBuf::from("/elsewhere/x"), CREATED);
+        let other = tempfile::tempdir().unwrap();
+        pending.add(other.path().join("x"), CREATED);
         let g = pending.inner.lock().unwrap();
         assert!(!g.overflow && g.overflow_within.is_none());
         assert_eq!(g.paths.keys().collect::<Vec<_>>(), [&r.join("kept.txt")]);
@@ -1347,7 +1348,8 @@ mod tests {
         // Above the root: just the roots below it.
         assert_eq!(overflow_targets(&sc, r.parent().unwrap()), [w(r)]);
         // Elsewhere: nothing.
-        assert!(overflow_targets(&sc, Path::new("/definitely/elsewhere")).is_empty());
+        let other = tempfile::tempdir().unwrap();
+        assert!(overflow_targets(&sc, &other.path().join("elsewhere")).is_empty());
     }
 
     #[cfg(target_os = "linux")]

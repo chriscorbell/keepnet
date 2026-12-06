@@ -823,7 +823,7 @@ mod tests {
                 "node_modules/",
                 "*.tmp",
                 ".DS_Store",
-                &format!("{}/photos/skip", r.display()),
+                &format!("{}/photos/skip", w(r)),
             ],
             &[],
         );
@@ -931,6 +931,9 @@ mod tests {
         );
     }
 
+    // Unix only: the macOS protection reads a link's own text, and its
+    // link reader takes a wire path as a native one, which only Unix has.
+    #[cfg(unix)]
     #[test]
     fn a_root_that_leads_into_a_protected_place_is_not_opened() {
         let (t, home) = mac_home();
@@ -1216,7 +1219,7 @@ mod tests {
         let paths: BTreeSet<_> = stamps.iter().map(|s| s.path.clone()).collect();
         let expect: BTreeSet<_> = ["", "/docs", "/docs/2024", "/photos"]
             .iter()
-            .map(|p| format!("{}{p}", r.display()))
+            .map(|p| format!("{}{p}", w(r)))
             .collect();
         assert_eq!(paths, expect);
         assert!(

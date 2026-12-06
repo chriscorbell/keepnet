@@ -180,6 +180,8 @@ mod tests {
         );
     }
 
+    // Unix only: the file is made 0600; on Windows it keeps the ACL of the
+    // folder it is saved in, and there is no mode to check.
     #[cfg(unix)]
     #[test]
     fn the_file_is_owner_only() {

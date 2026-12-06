@@ -1197,6 +1197,9 @@ garbage line
         assert!(!sc.left_out(docs));
     }
 
+    // Unix only: the macOS protection reads a link's own text, and its
+    // link reader takes a wire path as a native one, which only Unix has.
+    #[cfg(unix)]
     #[test]
     fn a_configured_root_that_is_a_link_into_a_protected_place_is_not_walked() {
         let dir = tempfile::tempdir().unwrap();
