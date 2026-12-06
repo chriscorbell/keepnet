@@ -1,6 +1,6 @@
 import { Clock } from 'lucide-react'
 import { describeError } from '../../api/client'
-import { browseHref } from '../../api/urls'
+import { openFileHref } from '../../api/urls'
 import { formatDate, formatRelative } from '../../app/format'
 import { parentPath } from '../../app/paths'
 import type { RecentAction } from '../../proto/generated'
@@ -50,7 +50,7 @@ export default function RecentPage() {
             <li key={`${r.node}\n${r.path}`} className="lib-row">
               <span className="lib-main">
                 <CategoryIcon category={r.category} size={18} />
-                <Link href={browseHref(r.node, dir)} title={`${r.node}:${r.path}`}>
+                <Link href={openFileHref(r.node, r.path)} title={`${r.node}:${r.path}`}>
                   {r.name}
                 </Link>
                 <span className="lib-sub">

@@ -1,10 +1,9 @@
 import { Activity, ChevronRight, Folder, Settings2, Sun, Moon, Trash2, Layers, X } from 'lucide-react'
 import { useCallback, useId, useState } from 'react'
-import { browseHref } from '../../api/urls'
+import { browseHref, openFileHref } from '../../api/urls'
 import { usePrefs } from '../../app/prefs'
 import { useTheme } from '../../app/theme'
 import { formatRelative } from '../../app/format'
-import { parentPath } from '../../app/paths'
 import type { Route } from '../../app/router'
 import type { NodeSummary, Pin } from '../../proto/generated'
 import { Link } from '../../ui/Link'
@@ -231,7 +230,7 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
             <ul className="side-items" data-testid="sidebar-recent">
               {recent.items.map((r) => (
                 <li key={`${r.node}\n${r.path}`}>
-                  <Link href={browseHref(r.node, parentPath(r.path))} className="side-link" title={`${r.node}:${r.path}`}>
+                  <Link href={openFileHref(r.node, r.path)} className="side-link" title={`${r.node}:${r.path}`}>
                     <CategoryIcon category={r.category} size={16} />
                     <span className="side-link-name">{r.name}</span>
                     <span className="side-link-node">{r.node}</span>

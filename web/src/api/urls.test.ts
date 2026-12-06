@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { absoluteUrl, decodePath, encodeSegment, listHref, rawHref, zipHref } from './urls'
+import { absoluteUrl, decodePath, encodeSegment, listHref, openFileHref, rawHref, zipHref } from './urls'
 
 describe('rawHref', () => {
   it('has no leading slash after raw/ and encodes per segment', () => {
@@ -50,5 +50,12 @@ describe('listHref', () => {
 describe('absoluteUrl', () => {
   it('resolves against the given origin', () => {
     expect(absoluteUrl('/api/v1/x?y=1', 'http://127.0.0.1:1234')).toBe('http://127.0.0.1:1234/api/v1/x?y=1')
+  })
+})
+
+describe('openFileHref', () => {
+  it('opens the file in its folder', () => {
+    expect(openFileHref('node-a', '/docs/a b.txt')).toBe('/n/node-a/docs?open=%2Fdocs%2Fa%20b.txt')
+    expect(openFileHref('node-a', '/top.txt')).toBe('/n/node-a/?open=%2Ftop.txt')
   })
 })

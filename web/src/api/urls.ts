@@ -1,3 +1,4 @@
+import { parentPath } from '../app/paths'
 import { ROUTES } from '../proto/generated'
 
 /** Sub-delimiters that are safe (and much easier to read) unescaped inside a path segment. */
@@ -46,6 +47,11 @@ export function decodePath(urlPath: string): string {
 /** App URL for browsing a folder: `/n/<node>/<path>`. */
 export function browseHref(node: string, wirePath: string): string {
   return `/n/${encodeURIComponent(node)}${encodePath(wirePath)}`
+}
+
+/** A file's folder, with the hint (`?open=<path>`) that has the folder view select it and open it in the viewer. */
+export function openFileHref(node: string, filePath: string): string {
+  return `${browseHref(node, parentPath(filePath))}?open=${encodeURIComponent(filePath)}`
 }
 
 function fill(template: string, params: Record<string, string>): string {

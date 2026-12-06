@@ -1,4 +1,4 @@
-import { browseHref } from '../../api/urls'
+import { browseHref, openFileHref } from '../../api/urls'
 import { parentPath } from '../../app/paths'
 import type { SearchHit } from '../../proto/generated'
 
@@ -8,8 +8,8 @@ import type { SearchHit } from '../../proto/generated'
  */
 export function hitHref(hit: SearchHit): string {
   if (hit.entry.kind === 'dir') return browseHref(hit.node, hit.entry.path)
-  const folder = browseHref(hit.node, parentPath(hit.entry.path))
-  return hit.entry.kind === 'file' ? `${folder}?open=${encodeURIComponent(hit.entry.path)}` : folder
+  if (hit.entry.kind === 'file') return openFileHref(hit.node, hit.entry.path)
+  return browseHref(hit.node, parentPath(hit.entry.path))
 }
 
 export const hitKey = (hit: SearchHit) => `${hit.node}\u0000${hit.entry.path}`

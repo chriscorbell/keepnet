@@ -107,11 +107,11 @@ describe('Sidebar library', () => {
     expect(deleted).toEqual(['/api/v1/pins/1'])
   })
 
-  it('shows the last six recent files, each linking to its folder, and a Show all link', async () => {
+  it('shows the last six recent files, each opening the file in its folder, and a Show all link', async () => {
     mountSidebar()
     const list = await screen.findByTestId('sidebar-recent')
     expect(within(list).getAllByRole('link')).toHaveLength(6)
-    expect(within(list).getByRole('link', { name: /f0\.txt/ }).getAttribute('href')).toBe('/n/node-a/docs')
+    expect(within(list).getByRole('link', { name: /f0\.txt/ }).getAttribute('href')).toBe('/n/node-a/docs?open=%2Fdocs%2Ff0.txt')
     expect(screen.getByRole('link', { name: 'Show all' }).getAttribute('href')).toBe('/recent')
   })
 

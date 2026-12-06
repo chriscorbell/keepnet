@@ -201,12 +201,6 @@
   }
 }
 
-/* Full-screen quick look (a phone) covers the panel: the pill would sit on the viewer's own
-   controls. It's back as soon as quick look closes. */
-.app:has(.ql.is-overlay) .transfers {
-  z-index: 85;
-}
-
 /* A phone shows transfers as a sheet along the bottom edge. */
 @media (max-width: 767px) {
   .transfers {
