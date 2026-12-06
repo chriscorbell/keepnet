@@ -31,5 +31,14 @@ export default defineConfig({
     stdout: "ignore",
     stderr: "pipe",
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  projects: [
+    { name: "chromium", use: { ...devices["Desktop Chrome"] }, testIgnore: /mobile.*\.spec\.ts/ },
+    // Phone layout specs run in Chromium with an iPhone 13 and a Pixel 7 profile (touch, small viewport).
+    {
+      name: "mobile-iphone",
+      use: { ...devices["iPhone 13"], browserName: "chromium" },
+      testMatch: /mobile.*\.spec\.ts/,
+    },
+    { name: "mobile-pixel", use: { ...devices["Pixel 7"] }, testMatch: /mobile.*\.spec\.ts/ },
+  ],
 });
