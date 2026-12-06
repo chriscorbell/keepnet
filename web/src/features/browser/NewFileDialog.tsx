@@ -47,13 +47,20 @@ export default function NewFileDialog({ node, dir, existing, onCreated, onClose 
     }
   }
 
+  // Once the request is out the file will exist: the dialog stays until it answers.
+  const close = () => {
+    if (!busy) onClose()
+  }
+
   return (
     <Dialog
       title="New file"
-      onClose={onClose}
+      onClose={close}
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button onClick={close} disabled={busy}>
+            Cancel
+          </Button>
           <Button variant="primary" type="submit" form={formId} disabled={busy} data-testid="new-file-create">
             Create
           </Button>

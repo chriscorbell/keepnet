@@ -312,6 +312,32 @@ describe('the New menu', () => {
   })
 })
 
+describe('New file while it is being made', () => {
+  it('keeps the dialog (Cancel off, Escape ignored) until the hub answers', async () => {
+    let finish: (r: Response) => void = () => undefined
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url.startsWith('/api/v1/nodes?') || url === '/api/v1/nodes') return Promise.resolve(json(200, { nodes: [node()] }))
+        if (url.includes('/list?')) return Promise.resolve(json(200, { node: 'node-a', path: '/data', entries: plain, cached: false }))
+        if (url.includes('upload')) return new Promise<Response>((resolve) => (finish = resolve))
+        return Promise.resolve(json(404, { error: { code: 'not_found', message: 'nope' } }))
+      }),
+    )
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(screen.getByTestId('new-button-toolbar'))
+    fireEvent.click(screen.getByTestId('new-file'))
+    const dialog = await screen.findByRole('dialog', { name: 'New file' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' }).disabled).toBe(true))
+    fireEvent.keyDown(within(dialog).getByRole('textbox', { name: 'Name' }), { key: 'Escape' })
+    expect(screen.getByRole('dialog', { name: 'New file' })).toBeTruthy()
+    finish(json(500, { error: { code: 'internal', message: 'boom' } }))
+    await waitFor(() => expect(within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' }).disabled).toBe(false))
+  })
+})
+
 describe('Go to folder', () => {
   it('opens with Ctrl+Shift+G, starts with the current path selected and navigates on Enter', async () => {
     mockHub()

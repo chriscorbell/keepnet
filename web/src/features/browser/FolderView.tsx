@@ -42,6 +42,7 @@ import { FileGrid } from './FileGrid'
 import { FileList } from './FileList'
 import { setFolderActionTarget, type FolderAction } from './folderActions'
 import { isHidden, visibleEntries } from './hidden'
+import { LoadBoundary } from './LoadBoundary'
 import { newFolderName, validateName } from './newFolder'
 import { clickMode, emptySelection, NAV_KEYS, nextIndex, reduceSelection, type NavKey, type SelectionAction } from './selection'
 import { SelectionBar } from './SelectionBar'
@@ -127,6 +128,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const columns = useRef(1)
   const [rename, setRename] = useState<RenameState | null>(null)
   /** A path to scroll into view as soon as it shows up in the listing (a new folder, a renamed item). */
+  // Quick look's "discard unsaved edits?" check, for the list's own ways of leaving the previewed file.
+  const quickLookGuard = useRef<((action: () => void) => void) | null>(null)
   const scrollPending = useRef<string | null>(null)
   const orderRef = useRef<readonly string[]>([])
   const fileOps = useFileOps()
@@ -236,7 +239,9 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       try {
         const renamed = await fileOps.rename(node, entry, name)
         setRename(null)
-        reveal(renamed.path)
+        if (isHidden(renamed) && !showHidden) {
+          notices.info(`Renamed to ${renamed.name}. Hidden files are off, so it isn't listed. Press ${shortcutLabel('toggleHidden')} to show them.`)
+        } else reveal(renamed.path)
         focusList()
         return true
       } catch (e) {
@@ -244,7 +249,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         return false
       }
     },
-    [entries, fileOps, node, focusList, reveal],
+    [entries, fileOps, node, focusList, reveal, showHidden, notices],
   )
 
   const cancelRename = useCallback(() => {
@@ -420,8 +425,20 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     } else if (action === 'resetStartFolder') {
       setStartFolder(summary.id, null)
       notices.info(`${node} opens at its default folder again`)
-    } else if (action === 'toggleHidden') updatePrefs({ show_hidden: !showHidden })
-    else if (action === 'defaultViewAuto') chooseDefaultView(null)
+    } else if (action === 'toggleHidden') {
+      // Hiding the file open in quick look closes it, through the unsaved-edits check.
+      if (showHidden && quickLook && quickEntry && isHidden(quickEntry)) {
+        const hide = () => {
+          updatePrefs({ show_hidden: false })
+          setQuickLook(false)
+          setFocusEditorPath(null)
+          focusFiles()
+        }
+        const guard = quickLookGuard.current
+        if (guard) guard(hide)
+        else hide()
+      } else updatePrefs({ show_hidden: !showHidden })
+    } else if (action === 'defaultViewAuto') chooseDefaultView(null)
     else if (action === 'defaultViewList') chooseDefaultView('list')
     else if (action === 'defaultViewGrid') chooseDefaultView('grid')
     else if (action === 'goToFolder') setGoToOpen(true)
@@ -534,8 +551,6 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     }
   }
 
-  // Quick look's "discard unsaved edits?" check, for the list's own ways of leaving the previewed file.
-  const quickLookGuard = useRef<((action: () => void) => void) | null>(null)
   const guarded = useCallback(
     (action: () => void) => {
       const guard = quickLook ? quickLookGuard.current : null
@@ -582,6 +597,18 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     },
     [node, guarded, order],
   )
+
+  // The editor takes the keyboard only when the new file first opens: stepping away and back to it
+  // later leaves the keyboard with the list.
+  const focusEditorSeen = useRef(false)
+  useEffect(() => {
+    if (focusEditorPath === null) {
+      focusEditorSeen.current = false
+      return
+    }
+    if (quickEntry?.path === focusEditorPath) focusEditorSeen.current = true
+    else if (focusEditorSeen.current) setFocusEditorPath(null)
+  }, [focusEditorPath, quickEntry?.path])
 
   const closeQuickLook = useCallback(() => {
     setQuickLook(false)
@@ -948,6 +975,12 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         />
       )}
       {newFileOpen && (
+        <LoadBoundary
+          onError={() => {
+            setNewFileOpen(false)
+            notices.error("Couldn't load the New file dialog. Reload the page and try again.")
+          }}
+        >
         <Suspense fallback={null}>
           <NewFileDialog
             node={node}
@@ -960,8 +993,15 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
             }}
           />
         </Suspense>
+        </LoadBoundary>
       )}
       {goToOpen && (
+        <LoadBoundary
+          onError={() => {
+            setGoToOpen(false)
+            notices.error("Couldn't load Go to folder. Reload the page and try again.")
+          }}
+        >
         <Suspense fallback={null}>
           <GoToDialog
             node={node}
@@ -974,6 +1014,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
             }}
           />
         </Suspense>
+        </LoadBoundary>
       )}
       {picker && (
         <DestinationPicker

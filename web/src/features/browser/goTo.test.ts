@@ -16,6 +16,9 @@ describe('normalizeGoToPath', () => {
   it('takes Windows paths', () => {
     expect(normalizeGoToPath('C:\\Users\\alice')).toBe('/C:/Users/alice')
     expect(normalizeGoToPath('/C:/Users/alice/')).toBe('/C:/Users/alice')
+    expect(normalizeGoToPath('c:\\users\\alice')).toBe('/C:/users/alice')
+    expect(normalizeGoToPath('\\\\server\\share\\x')).toBe('/UNC/server/share/x')
+    expect(normalizeGoToPath('/UNC/server/share/')).toBe('/UNC/server/share')
   })
 
   it('expands ~ to the home folder when the machine has one', () => {

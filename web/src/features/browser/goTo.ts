@@ -6,17 +6,23 @@ import type { FileEntry } from '../../proto/generated'
 /**
  * A wire path from what was typed: the leading `/` is optional, `\` counts as `/` (a pasted
  * Windows path), `.` and `..` segments are resolved, doubled and trailing slashes go, and a
- * leading `~` means `home` when the machine reports one. Anything else is taken as typed.
+ * leading `~` means `home` when the machine reports one, a UNC path becomes `/UNC/...` and a drive
+ * letter is upper-cased. Anything else is taken as typed.
  */
 export function normalizeGoToPath(input: string, home?: string | null): string {
   let text = input.trim().replace(/\\/g, '/')
   if (/^~(\/|$)/.test(text) && home) text = `${home}${text.slice(1)}`
+  // A pasted UNC path (`\\server\share\x`) is `/UNC/server/share/x` on the wire. Only with
+  // backslashes: a doubled `/` in a Unix path is just a typo.
+  if (/^\\\\[^\\]/.test(input.trim())) text = `/UNC${text.slice(1)}`
   const out: string[] = []
   for (const segment of text.split('/')) {
     if (segment === '' || segment === '.') continue
     if (segment === '..') out.pop()
     else out.push(segment)
   }
+  // Drive letters are upper case on the wire (`/C:/Users`).
+  if (out[0] && /^[a-z]:$/i.test(out[0])) out[0] = out[0].toUpperCase()
   return '/' + out.join('/')
 }
 
