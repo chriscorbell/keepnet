@@ -196,3 +196,154 @@ pub async fn eventually(secs: u64, what: &str, mut f: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+// --- Index test environment ----------------------------------------------------
+
+use fake_agent::{FakeAgent, FakeOpts, IndexScript};
+use keepnet_hub::index::IndexStore;
+use keepnet_proto::agent::index::IndexSyncMode;
+
+/// A hub with one node (`node-a`) and a fake agent that advertises `index`.
+pub struct IndexEnv {
+    pub hub: Hub,
+    pub cookie: String,
+    pub agent: FakeAgent,
+    pub node_id: String,
+    pub credential: String,
+    pub root: tempfile::TempDir,
+}
+
+impl IndexEnv {
+    /// `mode` is how the fake agent answers `Start`.
+    pub async fn start(mode: IndexSyncMode) -> IndexEnv {
+        let hub = Hub::start().await;
+        let cookie = hub.setup_owner().await;
+        let joined = hub.enroll(&cookie, Some("node-a")).await;
+        let root = tempfile::tempdir().unwrap();
+        let mut opts = FakeOpts::default().with_index();
+        opts.index.mode = mode;
+        let agent = FakeAgent::connect(&hub, &joined.credential, root.path(), opts).await;
+        let env = IndexEnv {
+            hub,
+            cookie,
+            agent,
+            node_id: joined.node_id,
+            credential: joined.credential,
+            root,
+        };
+        env.wait_started(1).await;
+        env
+    }
+
+    pub fn store(&self) -> &IndexStore {
+        &self.hub.hub.state().index
+    }
+
+    /// Waits until the hub has sent `n` `Start` requests to the current agent.
+    pub async fn wait_started(&self, n: usize) {
+        let agent = &self.agent;
+        eventually(5, "the hub to start the indexer", || {
+            agent.starts().len() >= n
+        })
+        .await;
+    }
+
+    /// Waits until the hub has acknowledged batch `seq`.
+    pub async fn wait_ack(&self, seq: u64) {
+        let agent = &self.agent;
+        eventually(5, "the hub to ack a batch", || agent.acks().contains(&seq)).await;
+    }
+
+    /// Drops the agent and connects a fresh one with the same credential.
+    /// `mode` is how it answers `Start`.
+    pub async fn reconnect(&mut self, mode: IndexSyncMode) {
+        self.reconnect_scripted(IndexScript {
+            mode,
+            ..IndexScript::default()
+        })
+        .await;
+    }
+
+    /// Like [`IndexEnv::reconnect`], with the new agent's answers scripted
+    /// from its first request on.
+    pub async fn reconnect_scripted(&mut self, script: IndexScript) {
+        self.agent.kill();
+        let id = self.node_id.clone();
+        eventually(5, "the node to go offline", || {
+            !self.hub.hub.state().agents.is_online(&id)
+        })
+        .await;
+        let mut opts = FakeOpts::default().with_index();
+        opts.index = script;
+        self.agent = FakeAgent::connect(&self.hub, &self.credential, self.root.path(), opts).await;
+        self.wait_started(1).await;
+    }
+
+    /// Every stored path of the node (without the hidden root row), sorted.
+    pub async fn paths(&self) -> Vec<String> {
+        let id = self.node_id.clone();
+        self.store()
+            .read(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT e.parent, e.name FROM entries e JOIN index_nodes n ON n.nkey = e.nkey \
+                     WHERE n.node_id = ?1 AND e.parent != ''",
+                )?;
+                let rows: Vec<(String, String)> = stmt
+                    .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                let mut out: Vec<String> = rows
+                    .iter()
+                    .map(|(p, n)| keepnet_hub::index::store::join_path(p, n))
+                    .collect();
+                out.sort();
+                Ok(out)
+            })
+            .await
+            .unwrap()
+    }
+
+    pub async fn list(&self, node: &str, path: &str) -> reqwest::Response {
+        self.hub
+            .req(
+                Method::GET,
+                &format!("/api/v1/nodes/{node}/list"),
+                Some(&self.cookie),
+            )
+            .query(&[("path", path)])
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub async fn put_json(&self, path: &str, body: Value) -> Response {
+        self.hub
+            .req(Method::PUT, path, Some(&self.cookie))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub async fn index_status(&self) -> keepnet_proto::api::IndexStatusList {
+        self.hub
+            .get(routes::INDEX_STATUS, &self.cookie)
+            .await
+            .json()
+            .await
+            .unwrap()
+    }
+
+    pub async fn audit_actions(&self) -> Vec<(String, String)> {
+        let list: keepnet_proto::api::AuditList = self
+            .hub
+            .get(routes::ADMIN_AUDIT, &self.cookie)
+            .await
+            .json()
+            .await
+            .unwrap();
+        list.entries
+            .into_iter()
+            .map(|e| (e.action, e.target))
+            .collect()
+    }
+}

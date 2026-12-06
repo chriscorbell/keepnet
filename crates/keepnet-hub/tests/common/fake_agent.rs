@@ -3,9 +3,13 @@
 
 use super::Hub;
 use futures_util::{SinkExt, StreamExt};
+use keepnet_proto::agent::index::{
+    AgentIndexStatus, CAP_INDEX, DirStamp, IndexBatch, IndexChange, IndexCursor, IndexEntry,
+    IndexRequest, IndexResponse, IndexSettings, IndexSyncMode,
+};
 use keepnet_proto::agent::{
-    AgentMessage, AgentRequest, AgentResponse, CAP_FS_READ, Hello, HubMessage, ResponseFrame,
-    ResponseResult, Welcome,
+    AgentEvent, AgentMessage, AgentRequest, AgentResponse, CAP_FS_READ, Hello, HubMessage,
+    ResponseFrame, ResponseResult, Welcome,
 };
 use keepnet_proto::{EntryKind, ErrorBody, ErrorCode, FileEntry, Volume, path, routes};
 use std::collections::HashMap;
@@ -30,6 +34,16 @@ pub struct FakeOpts {
     pub hostname: String,
     /// Reads behave as if the file had shrunk to nothing after the stat.
     pub read_as_empty: bool,
+    /// The initial answers to index requests (see [`FakeAgent::script`]).
+    pub index: IndexScript,
+}
+
+impl FakeOpts {
+    /// Advertises the `index` capability.
+    pub fn with_index(mut self) -> Self {
+        self.capabilities.push(CAP_INDEX.to_string());
+        self
+    }
 }
 
 impl Default for FakeOpts {
@@ -42,12 +56,38 @@ impl Default for FakeOpts {
             volumes: vec![],
             hostname: "fake-host".into(),
             read_as_empty: false,
+            index: IndexScript::default(),
+        }
+    }
+}
+
+/// How the fake agent answers index requests (change it at any time).
+#[derive(Clone)]
+pub struct IndexScript {
+    pub mode: IndexSyncMode,
+    pub epoch: String,
+    /// The answer to `DirStamps`.
+    pub stamps: Vec<DirStamp>,
+    /// Stamps per `DirStamps` frame.
+    pub stamps_chunk: usize,
+}
+
+impl Default for IndexScript {
+    fn default() -> Self {
+        IndexScript {
+            mode: IndexSyncMode::Full,
+            epoch: "epoch-1".into(),
+            stamps: vec![],
+            stamps_chunk: 2000,
         }
     }
 }
 
 #[derive(Default)]
 pub struct Shared {
+    pub index: Mutex<IndexScript>,
+    /// `seq` of every `IndexAck` the hub sent, in order.
+    pub acks: Mutex<Vec<u64>>,
     pub requests: Mutex<Vec<AgentRequest>>,
     pub cancels: Mutex<Vec<u64>>,
     pub goodbyes: Mutex<Vec<ErrorBody>>,
@@ -143,7 +183,10 @@ impl FakeAgent {
             }
         };
 
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            index: Mutex::new(opts.index.clone()),
+            ..Shared::default()
+        });
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
         let (close_tx, close_rx) = watch::channel(None);
         let credential = credential.to_string();
@@ -186,7 +229,8 @@ impl FakeAgent {
                                 }
                             }
                             Ok(HubMessage::Goodbye(g)) => sh.goodbyes.lock().unwrap().push(g),
-                            Ok(HubMessage::Welcome(_) | HubMessage::IndexAck { .. }) | Err(_) => {}
+                            Ok(HubMessage::IndexAck { seq }) => sh.acks.lock().unwrap().push(seq),
+                            Ok(HubMessage::Welcome(_)) | Err(_) => {}
                         },
                         Some(Ok(Message::Close(frame))) => {
                             let _ = close_tx.send(Some(frame.map(|f| u16::from(f.code)).unwrap_or(1005)));
@@ -252,6 +296,68 @@ impl FakeAgent {
     /// Drops the connection abruptly (no close frame).
     pub fn kill(&self) {
         self.task.abort();
+    }
+
+    fn send_event(&self, event: AgentEvent) {
+        let m = AgentMessage::Event(event);
+        let _ = self
+            .out
+            .send(Message::text(serde_json::to_string(&m).unwrap()));
+    }
+
+    /// Sends an index change batch.
+    pub fn push_batch(&self, epoch: &str, seq: u64, changes: Vec<IndexChange>) {
+        self.send_event(AgentEvent::IndexBatch(IndexBatch {
+            epoch: epoch.into(),
+            seq,
+            changes,
+        }));
+    }
+
+    pub fn push_index_status(&self, status: AgentIndexStatus) {
+        self.send_event(AgentEvent::IndexStatus { status });
+    }
+
+    /// Changes how index requests are answered.
+    pub fn script(&self, f: impl FnOnce(&mut IndexScript)) {
+        f(&mut self.shared.index.lock().unwrap());
+    }
+
+    pub fn acks(&self) -> Vec<u64> {
+        self.shared.acks.lock().unwrap().clone()
+    }
+
+    /// Every index request the hub sent, in order.
+    pub fn index_requests(&self) -> Vec<IndexRequest> {
+        self.requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                AgentRequest::Index(i) => Some(i),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `(settings, cursor)` of every `Start` the hub sent.
+    pub fn starts(&self) -> Vec<(IndexSettings, Option<IndexCursor>)> {
+        self.index_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                IndexRequest::Start { settings, cursor } => Some((settings, cursor)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Folders the hub asked to rescan, one group per `Rescan` request.
+    pub fn rescans(&self) -> Vec<Vec<String>> {
+        self.index_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                IndexRequest::Rescan { dirs, .. } => Some(dirs),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn requests(&self) -> Vec<AgentRequest> {
@@ -341,6 +447,44 @@ impl Ctx {
         Ok(e)
     }
 
+    fn handle_index(&self, id: u64, req: IndexRequest) {
+        let script = self.shared.index.lock().unwrap().clone();
+        match req {
+            IndexRequest::Start { .. } => self.reply(
+                id,
+                false,
+                Ok(AgentResponse::Index(IndexResponse::Started {
+                    epoch: script.epoch,
+                    mode: script.mode,
+                })),
+            ),
+            IndexRequest::DirStamps => {
+                let chunks: Vec<Vec<DirStamp>> = if script.stamps.is_empty() {
+                    vec![vec![]]
+                } else {
+                    script
+                        .stamps
+                        .chunks(script.stamps_chunk.max(1))
+                        .map(<[_]>::to_vec)
+                        .collect()
+                };
+                let last = chunks.len() - 1;
+                for (i, stamps) in chunks.into_iter().enumerate() {
+                    self.reply(
+                        id,
+                        i != last,
+                        Ok(AgentResponse::Index(IndexResponse::DirStamps { stamps })),
+                    );
+                }
+            }
+            IndexRequest::Settings { .. }
+            | IndexRequest::Rescan { .. }
+            | IndexRequest::FullRescan => {
+                self.reply(id, false, Ok(AgentResponse::Index(IndexResponse::Ack)))
+            }
+        }
+    }
+
     async fn handle(self, id: u64, req: AgentRequest) {
         match req {
             AgentRequest::Volumes => {
@@ -389,11 +533,7 @@ impl Ctx {
                     );
                 }
             }
-            AgentRequest::Index(_) => self.reply(
-                id,
-                false,
-                Err(ErrorBody::new(ErrorCode::Unsupported, "fake agent: no index")),
-            ),
+            AgentRequest::Index(req) => self.handle_index(id, req),
             AgentRequest::ReadRange {
                 transfer_id,
                 path,
@@ -497,5 +637,47 @@ impl Ctx {
             Err(_) => 0,
         };
         self.shared.transfer_statuses.lock().unwrap().push(status);
+    }
+}
+
+// --- Index test helpers ----------------------------------------------------
+
+pub fn ifile(name: &str, size: u64) -> IndexEntry {
+    IndexEntry {
+        name: name.into(),
+        kind: EntryKind::File,
+        size,
+        mtime_ms: Some(1_700_000_000_000),
+        symlink: false,
+        hidden: false,
+    }
+}
+
+pub fn idir(name: &str) -> IndexEntry {
+    IndexEntry {
+        name: name.into(),
+        kind: EntryKind::Dir,
+        size: 0,
+        mtime_ms: Some(1_700_000_000_000),
+        symlink: false,
+        hidden: false,
+    }
+}
+
+/// A complete one-part listing of `dir` with folder mtime `mtime`.
+pub fn ilisting(dir: &str, mtime: i64, entries: Vec<IndexEntry>) -> IndexChange {
+    IndexChange::Listing {
+        dir: dir.into(),
+        dir_mtime_ms: Some(mtime),
+        part: 0,
+        last: true,
+        entries,
+    }
+}
+
+pub fn stamp(path: &str, mtime: Option<i64>) -> DirStamp {
+    DirStamp {
+        path: path.into(),
+        mtime_ms: mtime,
     }
 }

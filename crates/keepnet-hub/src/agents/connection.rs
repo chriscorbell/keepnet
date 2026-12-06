@@ -125,6 +125,7 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
     let conn_id = state.agents.next_conn_id();
+    let out_tx = tx.clone();
     let handle = AgentHandle::new(node.id.clone(), node.name.clone(), conn_id, hello, tx);
     if let Some(old) = state.agents.register(handle.clone()) {
         tracing::info!(node = %node.name, "agent reconnected; closing the older connection");
@@ -208,6 +209,11 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
         writer_handle.cancel.cancel();
     });
 
+    // Index sync (agents with the `index` capability): applies change
+    // batches in order and runs the start/reconcile handshake. It never
+    // touches the connection beyond queueing acks and requests.
+    let sync = crate::index::sync::start(&state, &handle, out_tx);
+
     // Periodic volume refresh and last-seen updates.
     let maint = tokio::spawn(maintenance(state.clone(), handle.clone()));
 
@@ -227,13 +233,14 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
                     break;
                 }
                 Ok(Some(Ok(Message::Close(_)))) => break,
-                Ok(Some(Ok(Message::Text(t)))) => on_text(&state, &handle, &t),
+                Ok(Some(Ok(Message::Text(t)))) => on_text(&state, &handle, sync.as_ref(), &t),
                 Ok(Some(Ok(_))) => {} // ping/pong/binary: traffic is all we need
             }
         }
     }
 
     state.agents.unregister(&node.id, conn_id);
+    state.index_sync.unregister(&node.id, conn_id);
     handle.close_pending();
     handle.cancel.cancel();
     let _ = writer.await;
@@ -262,7 +269,12 @@ async fn send_revoked(sink: &mut SplitSink<WebSocket, Message>) {
         .await;
 }
 
-fn on_text(state: &Shared, handle: &Arc<AgentHandle>, text: &str) {
+fn on_text(
+    state: &Shared,
+    handle: &Arc<AgentHandle>,
+    sync: Option<&crate::index::sync::SyncHandle>,
+    text: &str,
+) {
     match serde_json::from_str::<AgentMessage>(text) {
         Ok(AgentMessage::Response(frame)) => handle.dispatch(frame),
         Ok(AgentMessage::Event(AgentEvent::Volumes { volumes })) => {
@@ -274,8 +286,16 @@ fn on_text(state: &Shared, handle: &Arc<AgentHandle>, text: &str) {
                     .await;
             });
         }
-        // Handled by crate::index once the agent advertises `index`.
-        Ok(AgentMessage::Event(AgentEvent::IndexBatch(_) | AgentEvent::IndexStatus { .. })) => {}
+        // Handled by crate::index::sync, only for agents that advertised `index`.
+        Ok(AgentMessage::Event(AgentEvent::IndexBatch(batch))) => match sync {
+            Some(s) => s.batch(batch),
+            None => tracing::debug!("ignoring an index batch from an agent without `index`"),
+        },
+        Ok(AgentMessage::Event(AgentEvent::IndexStatus { status })) => {
+            if let Some(s) = sync {
+                s.status(status);
+            }
+        }
         Ok(AgentMessage::Hello(_)) => tracing::debug!("ignoring a repeated hello"),
         Err(_) => {
             let (ty, id) = peek_type_and_id(text);

@@ -20,6 +20,10 @@ pub struct AppState {
     pub db: Db,
     /// The file index (`index.db`).
     pub index: IndexStore,
+    /// Per-node entry counts for the index status (see `index::ingest`).
+    pub index_counts: crate::index::ingest::EntryCounts,
+    /// The sync handles of connected index-capable agents.
+    pub index_sync: crate::index::sync::SyncRegistry,
     pub limiter: RateLimiter,
     /// Bounds concurrent Argon2 password verifications.
     pub verify_slots: tokio::sync::Semaphore,
@@ -51,6 +55,8 @@ impl AppState {
             cookie_secure,
             db,
             index,
+            index_counts: crate::index::ingest::EntryCounts::new(),
+            index_sync: crate::index::sync::SyncRegistry::new(),
             limiter: RateLimiter::new(),
             verify_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFIES),
             agents: AgentRegistry::new(),

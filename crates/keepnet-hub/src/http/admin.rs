@@ -237,6 +237,18 @@ async fn delete_node(
         CLOSE_REVOKED,
         "removed",
     );
+    // The node's index goes too, in the background: a big index is removed
+    // in chunks so other writes keep flowing, and the request needn't wait.
+    // (Anything left by an interrupted removal is purged at the next start
+    // of an index-capable agent.)
+    let state2 = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) =
+            crate::index::ingest::remove_node(&state2.index, &state2.index_counts, &id).await
+        {
+            tracing::warn!("removing a deleted node's index failed: {e}");
+        }
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -44,6 +44,14 @@ async fn enroll_and_run(hub: &Hub, cookie: &str, name: &str, dir: &std::path::Pa
     .await
     .expect("agent joins");
     assert_eq!(joined.node_name, name);
+    // Never let a test agent index this machine's disk: its index roots are
+    // the test's own temp folder.
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "\n[index]\nroots = [{:?}]\n",
+        dir.to_str().unwrap()
+    ));
+    std::fs::write(&config, text).unwrap();
     let shutdown = CancellationToken::new();
     let task = tokio::spawn({
         let shutdown = shutdown.clone();
@@ -209,13 +217,28 @@ async fn real_agent_browse_range_zip_and_revoke() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     wait_online(&hub, &cookie, "node-a", false).await;
+    // A folder the index doesn't have can't be listed offline.
     let resp = hub
         .req(Method::GET, "/api/v1/nodes/node-a/list", Some(&cookie))
-        .query(&[("path", "/")])
+        .query(&[("path", "/not-in-the-index")])
         .send()
         .await
         .unwrap();
     assert_eq!(error_code(resp).await, (503, "node_offline".into()));
+    // The index may already hold the test folder (its walk runs in the
+    // background), in which case the listing is served from it, flagged.
+    let resp = hub
+        .req(Method::GET, "/api/v1/nodes/node-a/list", Some(&cookie))
+        .query(&[("path", format!("{files_wire}/album"))])
+        .send()
+        .await
+        .unwrap();
+    if resp.status() == 200 {
+        let cached: ListResponse = resp.json().await.unwrap();
+        assert!(cached.cached);
+    } else {
+        assert_eq!(error_code(resp).await, (503, "node_offline".into()));
+    }
 
     agent.shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), agent.task).await;

@@ -2,6 +2,7 @@
 
 use super::extract::ApiQuery;
 use crate::error::{ApiErr, ApiResult};
+use crate::index;
 use crate::nodes::{self, NodeRow};
 use crate::state::Shared;
 use crate::util::now_ms;
@@ -58,6 +59,16 @@ async fn list_dir(
 ) -> ApiResult<Json<ListResponse>> {
     let row = resolve_node(&state, &node).await?;
     let wire = normalize_query_path(q.path.as_deref())?;
+    if !state.agents.is_online(&row.id) {
+        // Offline: answer from the index, if the folder is in it.
+        let entries = index::browse::list_dir(&state.index, &row.id, &row.name, &wire).await?;
+        return Ok(Json(ListResponse {
+            node: row.name,
+            path: wire,
+            entries,
+            cached: true,
+        }));
+    }
     let entries = state.agents.list_dir(&row.id, &wire).await?;
     Ok(Json(ListResponse {
         node: row.name,
@@ -74,6 +85,14 @@ async fn stat(
 ) -> ApiResult<Json<StatResponse>> {
     let row = resolve_node(&state, &node).await?;
     let wire = normalize_query_path(q.path.as_deref())?;
+    if !state.agents.is_online(&row.id)
+        && let Some(entry) = index::browse::stat(&state.index, &row.id, &wire).await
+    {
+        return Ok(Json(StatResponse {
+            node: row.name,
+            entry,
+        }));
+    }
     let entry = state.agents.stat(&row.id, &wire).await?;
     Ok(Json(StatResponse {
         node: row.name,
