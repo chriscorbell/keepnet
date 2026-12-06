@@ -48,12 +48,12 @@ test("the open machine shows its places; Media navigates and is the current item
 test("other machines expand from their chevron, and what the owner chose is remembered", async ({ page }) => {
   await page.goto(browseUrl("node-a", NODE_A_DIR));
   await expect(placeList(page, "node-b")).toHaveCount(0);
-  await page.getByRole("button", { name: "Expand places on node-b" }).click();
+  await page.getByRole("button", { name: "Places on node-b" }).click();
   await expect(placeList(page, "node-b").getByTestId("place-item").filter({ hasText: "Big folder" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Collapse places on node-b" })).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("button", { name: "Places on node-b" })).toHaveAttribute("aria-expanded", "true");
 
   // Close the open machine's list, reload: both stay as left.
-  await page.getByRole("button", { name: "Collapse places on node-a" }).click();
+  await page.getByRole("button", { name: "Places on node-a" }).click();
   await expect(placeList(page, "node-a")).toHaveCount(0);
   await page.reload();
   await expect(placeList(page, "node-b")).toBeVisible();

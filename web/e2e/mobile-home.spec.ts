@@ -84,7 +84,7 @@ test("the drawer lists a machine's places", async ({ page }) => {
   const media = list.getByTestId("place-item").filter({ hasText: "Media" });
   const box = (await media.boundingBox())!;
   expect(box.height).toBeGreaterThanOrEqual(MIN - 0.5);
-  const chevron = page.getByRole("button", { name: "Collapse places on node-a" });
+  const chevron = page.getByRole("button", { name: "Places on node-a" });
   const cbox = (await chevron.boundingBox())!;
   expect(cbox.width).toBeGreaterThanOrEqual(MIN - 0.5);
   expect(cbox.height).toBeGreaterThanOrEqual(MIN - 0.5);

@@ -334,4 +334,54 @@ describe('Recent files', () => {
     fireEvent.doubleClick(openButton('report.txt'))
     await waitFor(() => expect(screen.getByTestId('ql-entry').textContent).toBe('node-a:report.txt:0'))
   })
+
+  it('asks a machine that failed a stat once more when quick look opens, and not again on every render', async () => {
+    let stats = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/v1/pins') return json(200, { pins })
+        if (url.startsWith('/api/v1/recent')) return json(200, { items: recent })
+        if (url.includes('/stat?')) stats++
+        return json(500, { error: { code: 'permission_denied', message: 'no' } })
+      }),
+    )
+    mount()
+    await screen.findAllByTestId('recent-card')
+    await waitFor(() => expect(stats).toBe(2))
+    fireEvent.doubleClick(openButton('report.txt'))
+    await waitFor(() => expect(screen.getByTestId('ql-entry').textContent).toBe('node-a:report.txt:0'))
+    await new Promise((r) => setTimeout(r, 100))
+    expect(stats).toBe(3)
+  })
+
+  it('stats at most four files at once, each once', async () => {
+    recent = Array.from({ length: 12 }, (_, i) => recentItem('node-a', `/home/alice/f${i}.txt`))
+    const asked: string[] = []
+    let inFlight = 0
+    let most = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/v1/pins') return json(200, { pins })
+        if (url.startsWith('/api/v1/recent')) return json(200, { items: recent })
+        const stat = /\/stat\?path=(.*)$/.exec(url)
+        if (!stat) return json(404, { error: { code: 'not_found', message: 'no' } })
+        const path = decodeURIComponent(stat[1]!)
+        asked.push(path)
+        inFlight++
+        most = Math.max(most, inFlight)
+        await new Promise((r) => setTimeout(r, 5))
+        inFlight--
+        return json(200, { node: 'node-a', entry: { name: path.split('/').pop(), path, kind: 'file', category: 'document', size: 1, mtime_ms: 5 } })
+      }),
+    )
+    mount()
+    await screen.findAllByTestId('recent-card')
+    await waitFor(() => expect(asked.length).toBe(12))
+    await new Promise((r) => setTimeout(r, 50))
+    expect(asked.length).toBe(12)
+    expect(new Set(asked).size).toBe(12)
+    expect(most).toBeLessThanOrEqual(4)
+  })
 })

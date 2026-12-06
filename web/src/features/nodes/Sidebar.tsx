@@ -66,8 +66,9 @@ function NodeItem({ n, openPath, now, expanded, onToggle }: NodeItemProps) {
   const listId = useId()
   const places = placesOf(n)
   const active = openPath !== null
-  // The machine is the current item unless the folder on screen is one of its places.
-  const current = active && (places.length === 0 || !placeAt(places, openPath))
+  // The machine is the current item unless the folder on screen is one of its places and that
+  // place's row is showing.
+  const current = active && (!expanded || places.length === 0 || !placeAt(places, openPath))
   return (
     <li className={n.online ? '' : 'is-offline'}>
       <div className="node-row">
@@ -77,7 +78,7 @@ function NodeItem({ n, openPath, now, expanded, onToggle }: NodeItemProps) {
             className={`node-chevron${expanded ? ' is-open' : ''}`}
             aria-expanded={expanded}
             aria-controls={expanded ? listId : undefined}
-            aria-label={`${expanded ? 'Collapse' : 'Expand'} places on ${n.name}`}
+            aria-label={`Places on ${n.name}`}
             data-testid="node-chevron"
             onClick={() => onToggle(n.name, !expanded)}
           >

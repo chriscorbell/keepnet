@@ -211,6 +211,13 @@ describe('Sidebar machines and places', () => {
     expect(screen.getAllByTestId('node-item')[0]!.getAttribute('aria-current')).toBeNull()
   })
 
+  it('marks the machine as current again when its places are collapsed', () => {
+    mountSidebar({ name: 'browse', node: 'node-a', path: '/home/alice/media' })
+    fireEvent.click(screen.getByRole('button', { name: 'Places on node-a' }))
+    expect(screen.queryByTestId('place-list')).toBeNull()
+    expect(screen.getAllByTestId('node-item')[0]!.getAttribute('aria-current')).toBe('page')
+  })
+
   it('marks the machine as current in a folder that is not one of its places', () => {
     mountSidebar({ name: 'browse', node: 'node-a', path: '/home/alice/files' })
     expect(screen.getAllByTestId('node-item')[0]!.getAttribute('aria-current')).toBe('page')
@@ -221,24 +228,24 @@ describe('Sidebar machines and places', () => {
     const first = mountSidebar({ name: 'browse', node: 'node-a', path: '/' })
     // node-b has nothing to expand.
     expect(screen.getAllByTestId('node-chevron')).toHaveLength(1)
-    const chevron = screen.getByRole('button', { name: 'Collapse places on node-a' })
+    const chevron = screen.getByRole('button', { name: 'Places on node-a' })
     expect(chevron.getAttribute('aria-expanded')).toBe('true')
     fireEvent.click(chevron)
     expect(screen.queryByTestId('place-list')).toBeNull()
-    expect(screen.getByRole('button', { name: 'Expand places on node-a' }).getAttribute('aria-expanded')).toBe('false')
+    expect(screen.getByRole('button', { name: 'Places on node-a' }).getAttribute('aria-expanded')).toBe('false')
     first.unmount()
 
     // A later visit starts the way the owner left it, even on the machine's own page.
     mountSidebar({ name: 'browse', node: 'node-a', path: '/' })
     expect(screen.queryByTestId('place-list')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: 'Expand places on node-a' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Places on node-a' }))
     expect(placeLinks()).toHaveLength(4)
   })
 
   it('shows no places for a machine that is not open', () => {
     mountSidebar({ name: 'home' })
     expect(screen.queryByTestId('place-list')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: 'Expand places on node-a' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Places on node-a' }))
     expect(placeLinks()).toHaveLength(4)
   })
 })

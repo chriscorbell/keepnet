@@ -74,14 +74,28 @@ export function HomePage() {
   const closeQuickLook = useCallback(() => {
     setQuickLook(false)
     // The arrow keys should land on the card again.
-    window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.rc.is-selected .rc-open')?.focus({ preventScroll: true }))
+    window.requestAnimationFrame(() => {
+      const card = document.querySelector<HTMLElement>('.rc.is-selected .rc-open')
+      card?.scrollIntoView?.({ block: 'nearest' })
+      card?.focus({ preventScroll: true })
+    })
   }, [])
-
-  // Quick look needs the file as the machine has it now: ask when it isn't known yet.
-  const selectedOnline = selected ? isOnline(selected.node) : false
-  const known = selected ? entries.entryOf(selected) : null
+  // Stepping through files in quick look keeps the selected card in view beside it.
   useEffect(() => {
-    if (!quickLook || !selected || !selectedOnline || known) return
+    if (quickLook && selectedKey) document.querySelector('.rc.is-selected')?.scrollIntoView?.({ block: 'nearest' })
+  }, [quickLook, selectedKey])
+
+  // Quick look needs the file as the machine has it now: ask when it isn't known yet, once per
+  // opening (a machine that can't answer isn't asked again until the file is chosen again).
+  const selectedOnline = selected ? isOnline(selected.node) : false
+  const isKnown = selected ? entries.entryOf(selected) !== null : false
+  const latest = useRef({ selected, entries, notices })
+  useEffect(() => {
+    latest.current = { selected, entries, notices }
+  })
+  useEffect(() => {
+    const { selected, entries, notices } = latest.current
+    if (!quickLook || !selected || !selectedOnline || isKnown) return
     const key = itemKey(selected)
     let live = true
     void entries.resolve(selected).then((found) => {
@@ -96,7 +110,7 @@ export function HomePage() {
     return () => {
       live = false
     }
-  }, [quickLook, selected, selectedOnline, known, entries, notices])
+  }, [quickLook, selectedKey, selectedOnline, isKnown])
 
   // A file that went away under an open quick look (the list refetched without it): quick look closes.
   if (quickLook && !selected) setQuickLook(false)

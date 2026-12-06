@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isApiError } from '../../api/client'
 import type { FileEntry, RecentItem } from '../../proto/generated'
 import { statFile } from '../preview/saveText'
@@ -61,8 +61,10 @@ export function useRecentEntries(items: readonly RecentItem[], isOnline: (node: 
   const asked = useRef(new Set<string>())
   const stop = useRef<AbortController | null>(null)
   const online = useRef(isOnline)
+  const latest = useRef(items)
   useEffect(() => {
     online.current = isOnline
+    latest.current = items
   })
   // Calls in flight when the page goes away are dropped.
   useEffect(() => {
@@ -70,30 +72,44 @@ export function useRecentEntries(items: readonly RecentItem[], isOnline: (node: 
     stop.current = ac
     return () => ac.abort()
   }, [])
-  // Which of these files are on machines that are online, as a string that only changes when the answer does.
+  // One queue for the whole page and a count of the workers on it, so a re-render never starts more
+  // than CONCURRENCY calls.
+  const queue = useRef<RecentItem[]>([])
+  const running = useRef(0)
+  // Strings that only change when the list or the online machines do (`items` is a new array on
+  // every render).
+  const itemsKey = items.map(itemKey).join('\n')
   const onlineKey = [...new Set(items.map((i) => i.node))].filter(isOnline).sort().join('\n')
 
   useEffect(() => {
     const ac = stop.current
     if (!ac) return
-    const todo = items.filter((i) => !asked.current.has(itemKey(i)) && online.current(i.node))
-    let next = 0
+    // The list as it is now, in order, replaces what was still waiting.
+    queue.current = latest.current.filter((i) => !asked.current.has(itemKey(i)) && online.current(i.node))
     const worker = async () => {
-      while (!ac.signal.aborted) {
-        const item = todo[next++]
-        if (!item) return
-        asked.current.add(itemKey(item))
-        const result = await lookup(item, ac.signal)
-        if (ac.signal.aborted) {
-          // Cut off by leaving the page: asked again on the next visit.
-          asked.current.delete(itemKey(item))
-          return
+      running.current++
+      try {
+        while (!ac.signal.aborted) {
+          const item = queue.current.shift()
+          if (!item) return
+          const key = itemKey(item)
+          if (asked.current.has(key) || !online.current(item.node)) continue
+          asked.current.add(key)
+          const result = await lookup(item, ac.signal)
+          if (ac.signal.aborted) {
+            // Cut off by leaving the page: asked again on the next visit.
+            asked.current.delete(key)
+            return
+          }
+          setFound((prev) => new Map(prev).set(key, result))
         }
-        setFound((prev) => new Map(prev).set(itemKey(item), result))
+      } finally {
+        running.current--
       }
     }
-    for (let i = 0; i < Math.min(CONCURRENCY, todo.length); i++) void worker()
-  }, [items, onlineKey])
+    const spare = Math.min(CONCURRENCY - running.current, queue.current.length)
+    for (let i = 0; i < spare; i++) void worker()
+  }, [itemsKey, onlineKey])
 
   const entryOf = useCallback(
     (item: RecentItem): FileEntry | null => {
@@ -115,5 +131,5 @@ export function useRecentEntries(items: readonly RecentItem[], isOnline: (node: 
     },
     [found],
   )
-  return { entryOf, isGone, resolve }
+  return useMemo(() => ({ entryOf, isGone, resolve }), [entryOf, isGone, resolve])
 }
