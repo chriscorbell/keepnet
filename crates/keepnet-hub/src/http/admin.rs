@@ -240,7 +240,9 @@ async fn delete_node(
     // The node's index goes too, in the background: a big index is removed
     // in chunks so other writes keep flowing, and the request needn't wait.
     // (Anything left by an interrupted removal is purged at the next start
-    // of an index-capable agent.)
+    // of an index-capable agent.) Fence first: batches that are still queued
+    // for the node must not recreate its index while (or after) it is removed.
+    state.index_sync.node_deleted(&id);
     let state2 = state.clone();
     tokio::spawn(async move {
         if let Err(e) =

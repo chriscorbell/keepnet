@@ -7,7 +7,9 @@
 //!   events from a channel and handles them strictly in arrival order: each
 //!   batch is applied in one transaction, then acknowledged. The WebSocket
 //!   reader only pushes into the channel (never waits for the database), and
-//!   the agent's window of unacknowledged batches bounds the queue.
+//!   the agent's window of unacknowledged batches bounds the queue; the queue
+//!   is bounded ([`EVENT_QUEUE`]) and an agent that overflows it (it ignored
+//!   the ack window) is disconnected.
 //! - the **control task** sends `Start` (with the hub's settings and the
 //!   node's change cursor), runs the reconcile when the agent asks for one or
 //!   when a batch gap shows the hub missed changes, and pushes settings
@@ -15,6 +17,14 @@
 //!
 //! Nothing here may disturb the agent connection: failures are logged, and
 //! browse and download requests never wait on any of it.
+//!
+//! # Fencing
+//!
+//! Both tasks stop, and no batch is applied, once the node was deleted or a
+//! newer connection of the same node registered ([`SyncRegistry::is_live`]).
+//! The check also runs inside every index write (see `ingest::Fence`), so a
+//! batch that was already queued can't recreate a deleted node's index or
+//! move the cursor back to an older agent process.
 //!
 //! # Reconcile
 //!
@@ -25,28 +35,37 @@
 //! [`RESCAN_MAX_DIRS`] as the stamps stream in, so memory stays bounded for
 //! any number of folders. The fresh listings arrive as ordinary batches.
 
-use super::ingest::{self, ApplyStatus, ListingState};
+use super::ingest::{self, ApplyStatus, Fence, ListingState};
 use super::settings;
 use super::store::{node_key, split_path};
 use crate::agents::registry::{AgentHandle, Outbound};
 use crate::state::Shared;
-use keepnet_proto::ErrorBody;
 use keepnet_proto::agent::index::{
     AgentIndexStatus, CAP_INDEX, DirStamp, IndexBatch, IndexRequest, IndexResponse, IndexSyncMode,
     RESCAN_MAX_DIRS,
 };
 use keepnet_proto::agent::{AgentRequest, AgentResponse, HubMessage};
+use keepnet_proto::{ErrorBody, ErrorCode};
 use rusqlite::{OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// How many times a failing batch is retried before the hub moves on (the
 /// next batch then shows as a gap and triggers a reconcile).
 const APPLY_RETRIES: u32 = 2;
+
+/// Events (batches and statuses) that may wait for the apply task per
+/// connection. A well-behaved agent has at most `INDEX_WINDOW` batches in
+/// flight, so reaching this means it ignores the ack window.
+pub const EVENT_QUEUE: usize = 64;
+
+/// WebSocket close code for a policy violation.
+const CLOSE_POLICY: u16 = 1008;
 
 enum SyncMsg {
     Batch(IndexBatch),
@@ -64,23 +83,52 @@ enum Ctl {
 #[derive(Clone)]
 pub struct SyncHandle {
     conn_id: u64,
-    events: mpsc::UnboundedSender<SyncMsg>,
+    agent: Arc<AgentHandle>,
+    events: mpsc::Sender<SyncMsg>,
     ctl: mpsc::UnboundedSender<Ctl>,
+    /// Cancelled when the node is deleted or a newer connection replaces
+    /// this one.
+    stop: CancellationToken,
+    overflowed: Arc<AtomicBool>,
 }
 
 impl SyncHandle {
-    /// Queues a batch. Never blocks.
+    /// Queues a batch. Never blocks. An agent that has more batches waiting
+    /// than the queue holds is disconnected (other nodes aren't affected).
     pub fn batch(&self, batch: IndexBatch) {
-        let _ = self.events.send(SyncMsg::Batch(batch));
+        match self.events.try_send(SyncMsg::Batch(batch)) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => self.overflow(),
+        }
     }
 
     pub fn status(&self, status: AgentIndexStatus) {
-        let _ = self.events.send(SyncMsg::Status(status));
+        // Statuses are repeatable: dropping one on a full queue loses nothing.
+        let _ = self.events.try_send(SyncMsg::Status(status));
     }
 
     /// Asks the control task to push the node's settings to its agent.
     pub fn settings_changed(&self) {
         let _ = self.ctl.send(Ctl::Settings);
+    }
+
+    fn overflow(&self) {
+        if self.overflowed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tracing::error!(
+            node = %self.agent.node_name,
+            queued = EVENT_QUEUE,
+            "the agent sent index batches faster than the ack window allows; disconnecting it"
+        );
+        self.agent.close(
+            Some(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                "too many unacknowledged index batches",
+            )),
+            CLOSE_POLICY,
+            "index queue overflow",
+        );
     }
 }
 
@@ -88,6 +136,9 @@ impl SyncHandle {
 #[derive(Default)]
 pub struct SyncRegistry {
     map: Mutex<HashMap<String, SyncHandle>>,
+    /// Nodes deleted while this hub runs (ids are never reused, so this
+    /// never needs pruning): nothing may be written to their index again.
+    deleted: Mutex<HashSet<String>>,
     orphans_checked: AtomicBool,
 }
 
@@ -96,11 +147,17 @@ impl SyncRegistry {
         Self::default()
     }
 
+    /// Registers `h`; the handle it replaces (an older connection of the
+    /// same node) is stopped.
     fn register(&self, node_id: &str, h: SyncHandle) {
-        self.map
+        let old = self
+            .map
             .lock()
             .expect("sync registry poisoned")
             .insert(node_id.to_string(), h);
+        if let Some(old) = old {
+            old.stop.cancel();
+        }
     }
 
     /// Removes the handle, but only if it still belongs to `conn_id`.
@@ -109,6 +166,41 @@ impl SyncRegistry {
         if m.get(node_id).is_some_and(|h| h.conn_id == conn_id) {
             m.remove(node_id);
         }
+    }
+
+    /// The node was deleted: stop its sync tasks and refuse every later
+    /// write to its index. Call before removing its rows.
+    pub fn node_deleted(&self, node_id: &str) {
+        self.deleted
+            .lock()
+            .expect("sync registry poisoned")
+            .insert(node_id.to_string());
+        let old = self
+            .map
+            .lock()
+            .expect("sync registry poisoned")
+            .remove(node_id);
+        if let Some(old) = old {
+            old.stop.cancel();
+        }
+    }
+
+    /// True while connection `conn_id` is the node's current sync connection
+    /// and the node still exists.
+    pub fn is_live(&self, node_id: &str, conn_id: u64) -> bool {
+        if self
+            .deleted
+            .lock()
+            .expect("sync registry poisoned")
+            .contains(node_id)
+        {
+            return false;
+        }
+        self.map
+            .lock()
+            .expect("sync registry poisoned")
+            .get(node_id)
+            .is_some_and(|h| h.conn_id == conn_id)
     }
 
     /// Pushes settings to one node's agent (no-op when it's offline).
@@ -174,51 +266,85 @@ pub fn start(
         let state = state.clone();
         tokio::spawn(async move { purge_orphans(&state).await });
     }
-    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let sync = SyncHandle {
         conn_id: handle.conn_id,
+        agent: handle.clone(),
         events: events_tx,
         ctl: ctl_tx.clone(),
+        stop: CancellationToken::new(),
+        overflowed: Arc::new(AtomicBool::new(false)),
     };
     state.index_sync.register(&handle.node_id, sync.clone());
     tokio::spawn(apply_task(
         state.clone(),
         handle.clone(),
+        sync.stop.clone(),
         out,
         events_rx,
         ctl_tx,
     ));
-    tokio::spawn(control_task(state.clone(), handle.clone(), ctl_rx));
+    tokio::spawn(control_task(
+        state.clone(),
+        handle.clone(),
+        sync.stop.clone(),
+        ctl_rx,
+    ));
     Some(sync)
 }
 
 /// Drops index data of nodes that no longer exist (a node deletion that was
 /// interrupted, or lost a race with a batch).
 async fn purge_orphans(state: &Shared) {
-    match ingest::purge_orphans(&state.index, &state.index_counts, &state.db).await {
-        Ok(0) => {}
-        Ok(n) => tracing::info!("removed the index of {n} deleted node(s)"),
-        Err(e) => tracing::warn!("removing orphaned index data failed: {e}"),
+    let orphans = match ingest::orphans(&state.index, &state.db).await {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!("looking for orphaned index data failed: {e}");
+            return;
+        }
+    };
+    let mut removed = 0;
+    for id in orphans {
+        // Fence first, so a batch that is still queued can't bring it back.
+        state.index_sync.node_deleted(&id);
+        match ingest::remove_node(&state.index, &state.index_counts, &id).await {
+            Ok(()) => removed += 1,
+            Err(e) => tracing::warn!("removing orphaned index data failed: {e}"),
+        }
+    }
+    if removed > 0 {
+        tracing::info!("removed the index of {removed} deleted node(s)");
     }
 }
 
 async fn apply_task(
     state: Shared,
     handle: Arc<AgentHandle>,
+    stop: CancellationToken,
     out: mpsc::UnboundedSender<Outbound>,
-    mut rx: mpsc::UnboundedReceiver<SyncMsg>,
+    mut rx: mpsc::Receiver<SyncMsg>,
     ctl: mpsc::UnboundedSender<Ctl>,
 ) {
+    let fence: Fence = {
+        let (state, id, conn) = (state.clone(), handle.node_id.clone(), handle.conn_id);
+        Arc::new(move || state.index_sync.is_live(&id, conn))
+    };
     let mut listing = ListingState::default();
     loop {
         let msg = tokio::select! {
             _ = handle.cancel.cancelled() => return,
+            _ = stop.cancelled() => return,
             m = rx.recv() => match m {
                 Some(m) => m,
                 None => return,
             },
         };
+        if !fence() {
+            // Deleted node or a newer connection: nothing queued here may
+            // be applied any more.
+            return;
+        }
         match msg {
             SyncMsg::Status(status) => {
                 let id = handle.node_id.clone();
@@ -234,16 +360,18 @@ async fn apply_task(
                 let seq = batch.seq;
                 let mut attempt = 0;
                 loop {
-                    let (l, res) = ingest::apply_batch(
+                    let (l, res) = ingest::apply_fenced(
                         &state.index,
                         &state.index_counts,
                         &handle.node_id,
+                        &fence,
                         listing,
                         batch.clone(),
                     )
                     .await;
                     listing = l;
                     match res {
+                        Ok(applied) if applied.status == ApplyStatus::Fenced => return,
                         Ok(applied) => {
                             if applied.status == ApplyStatus::Gap {
                                 tracing::warn!(
@@ -265,17 +393,21 @@ async fn apply_task(
                             );
                             tokio::select! {
                                 _ = handle.cancel.cancelled() => return,
+                                _ = stop.cancelled() => return,
                                 _ = tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))) => {}
                             }
                         }
                         Err(e) => {
-                            // Not acknowledged: the next batch will show as a
-                            // gap and start a reconcile.
+                            // Not acknowledged. If more batches follow, the
+                            // next one shows as a gap and reconciles; if
+                            // none does, nothing would ever notice, so
+                            // reconcile now.
                             tracing::error!(
                                 node = %handle.node_name,
                                 seq,
-                                "applying index batch failed: {e}"
+                                "applying index batch failed: {e}; reconciling"
                             );
+                            let _ = ctl.send(Ctl::Reconcile);
                             break;
                         }
                     }
@@ -315,12 +447,21 @@ async fn index_request(
 async fn control_task(
     state: Shared,
     handle: Arc<AgentHandle>,
+    stop: CancellationToken,
     mut rx: mpsc::UnboundedReceiver<Ctl>,
 ) {
     let node = handle.node_name.clone();
-    match start_agent(&state, &handle).await {
+    let started = tokio::select! {
+        _ = stop.cancelled() => return,
+        r = start_agent(&state, &handle) => r,
+    };
+    match started {
         Ok(IndexSyncMode::Reconcile) => {
-            if let Err(e) = reconcile(&state, &handle).await {
+            let done = tokio::select! {
+                _ = stop.cancelled() => return,
+                r = reconcile(&state, &handle) => r,
+            };
+            if let Err(e) = done {
                 tracing::warn!(node = %node, "index reconcile failed: {e}");
             }
         }
@@ -334,6 +475,7 @@ async fn control_task(
     loop {
         let ctl = tokio::select! {
             _ = handle.cancel.cancelled() => return,
+            _ = stop.cancelled() => return,
             c = rx.recv() => match c {
                 Some(c) => c,
                 None => return,
@@ -350,7 +492,11 @@ async fn control_task(
             }
             Ctl::Reconcile => {
                 while matches!(rx.try_recv(), Ok(Ctl::Reconcile)) {}
-                if let Err(e) = reconcile(&state, &handle).await {
+                let done = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    r = reconcile(&state, &handle) => r,
+                };
+                if let Err(e) = done {
                     tracing::warn!(node = %node, "index reconcile failed: {e}");
                 }
             }

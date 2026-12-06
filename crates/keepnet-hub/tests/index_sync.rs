@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::fake_agent::{IndexScript, idir, ifile, ilisting, stamp};
+use common::fake_agent::{FakeAgent, FakeOpts, IndexScript, idir, ifile, ilisting, stamp};
 use common::*;
 use keepnet_proto::agent::index::{
     AgentIndexStatus, ExcludedMount, ExclusionReason, IndexCursor, IndexPhase, IndexRequest,
@@ -253,4 +253,139 @@ async fn status_endpoints_need_a_session() {
         .unwrap();
     assert_eq!(resp.status(), 401);
     hub.shutdown().await;
+}
+
+/// Holds the index writer for `ms` milliseconds from a background task.
+fn hold_writer(env: &IndexEnv, ms: u64) -> tokio::task::JoinHandle<()> {
+    let store = env.store().clone();
+    tokio::spawn(async move {
+        store
+            .write(move |_| {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_that_fails_for_good_starts_a_reconcile_even_if_nothing_follows() {
+    let env = IndexEnv::start(IndexSyncMode::Full).await;
+    env.agent
+        .push_batch("e1", 1, vec![ilisting("/", 1, vec![ifile("a", 1)])]);
+    env.wait_ack(1).await;
+    let stamps = |env: &IndexEnv| {
+        env.agent
+            .index_requests()
+            .iter()
+            .filter(|r| matches!(r, IndexRequest::DirStamps))
+            .count()
+    };
+    assert_eq!(stamps(&env), 0);
+    // Make every cursor update fail.
+    env.store()
+        .write(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER boom BEFORE UPDATE ON index_nodes \
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    env.agent.push_batch(
+        "e1",
+        2,
+        vec![ilisting("/", 2, vec![ifile("a", 1), ifile("b", 1)])],
+    );
+    // Three attempts (with backoff), no ack, and then the hub asks for the
+    // folder stamps on its own: no later batch is needed to show the gap.
+    let e = &env;
+    eventually(10, "the reconcile", || stamps(e) >= 1).await;
+    assert!(!env.agent.acks().contains(&2));
+    env.hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_ignores_the_ack_window_is_disconnected_alone() {
+    let env = IndexEnv::start(IndexSyncMode::Full).await;
+    // A second, well-behaved node.
+    let other = env.hub.enroll(&env.cookie, Some("node-b")).await;
+    let root = tempfile::tempdir().unwrap();
+    let agent_b = FakeAgent::connect(
+        &env.hub,
+        &other.credential,
+        root.path(),
+        FakeOpts::default().with_index(),
+    )
+    .await;
+    agent_b.push_batch("b1", 1, vec![ilisting("/", 1, vec![ifile("b", 1)])]);
+    eventually(5, "node-b's first batch", || agent_b.acks() == [1]).await;
+
+    // The writer is busy, and the agent keeps sending anyway.
+    let hold = hold_writer(&env, 1500);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    for seq in 1..=200u64 {
+        env.agent.push_batch("e1", seq, vec![]);
+    }
+    let code = env.agent.closed(5).await;
+    assert_eq!(code, Some(1008), "the hub closes the connection");
+    let goodbyes = env.agent.shared.goodbyes.lock().unwrap().clone();
+    assert!(
+        goodbyes
+            .iter()
+            .any(|g| g.message.contains("unacknowledged")),
+        "{goodbyes:?}"
+    );
+    hold.await.unwrap();
+    // node-b is untouched and keeps working.
+    assert!(env.hub.hub.state().agents.is_online(&other.node_id));
+    agent_b.push_batch("b1", 2, vec![]);
+    eventually(5, "node-b's next batch", || agent_b.acks() == [1, 2]).await;
+    env.hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_connection_cannot_apply_what_it_still_had_queued() {
+    let mut env = IndexEnv::start(IndexSyncMode::Full).await;
+    env.agent
+        .push_batch("e1", 1, vec![ilisting("/", 1, vec![ifile("a", 1)])]);
+    env.wait_ack(1).await;
+    let hold = hold_writer(&env, 1000);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // The old process queues a batch ...
+    env.agent.push_batch(
+        "e1",
+        2,
+        vec![ilisting("/", 2, vec![ifile("a", 1), ifile("stale", 1)])],
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // ... and a newer process of the same node connects (its Start does not
+    // need the busy writer).
+    let mut opts = FakeOpts::default().with_index();
+    opts.index.mode = IndexSyncMode::Full;
+    let newer = FakeAgent::connect(&env.hub, &env.credential, env.root.path(), opts).await;
+    eventually(5, "the new agent's Start", || !newer.starts().is_empty()).await;
+    newer.push_batch("e2", 1, vec![ilisting("/x", 3, vec![ifile("fresh", 1)])]);
+    hold.await.unwrap();
+    eventually(5, "the new agent's batch", || newer.acks() == [1]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        env.paths().await,
+        ["/a", "/x", "/x/fresh"],
+        "the old connection's queued batch was not applied"
+    );
+    let c = keepnet_hub::index::ingest::cursor(env.store(), &env.node_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        c,
+        Some(IndexCursor {
+            epoch: "e2".into(),
+            seq: 1
+        }),
+        "the cursor did not go back to the old epoch"
+    );
+    env.agent = newer;
+    env.hub.shutdown().await;
 }

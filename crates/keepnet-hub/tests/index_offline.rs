@@ -127,8 +127,15 @@ async fn offline_nodes_list_from_the_index() {
     assert!(empty.cached);
     assert!(empty.entries.is_empty());
 
+    // An indexed file isn't a folder, like online.
+    let resp = env.list("node-a", "/srv/data/a.txt").await;
+    let status = resp.status().as_u16();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "not_a_directory");
+
     // Not in the index: 503 with a message that says why.
-    for missing in ["/nope", "/srv/data/a.txt", "/mnt/share"] {
+    for missing in ["/nope", "/mnt/share"] {
         let resp = env.list("node-a", missing).await;
         let status = resp.status().as_u16();
         let body: serde_json::Value = resp.json().await.unwrap();
@@ -299,4 +306,89 @@ async fn index_data_of_vanished_nodes_is_purged() {
             .is_some()
     );
     hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn windows_drive_rows_match_normalized_request_paths() {
+    let env = IndexEnv::start(IndexSyncMode::Full).await;
+    env.agent.push_batch(
+        "e1",
+        1,
+        vec![
+            ilisting("/", 1, vec![idir("c:"), ifile("readme", 1)]),
+            ilisting("/c:", 1, vec![ifile("boot.ini", 3)]),
+        ],
+    );
+    env.wait_ack(1).await;
+    offline(&env).await;
+    // The request path is normalized to "/C:", which must find the rows.
+    let sub: ListResponse = env.list("node-a", "/c:").await.json().await.unwrap();
+    let names: Vec<_> = sub.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(names, ["/C:/boot.ini"]);
+    let top: ListResponse = env.list("node-a", "/").await.json().await.unwrap();
+    let mut names: Vec<_> = top.entries.iter().map(|e| e.path.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["/C:", "/readme"]);
+    env.hub.shutdown().await;
+}
+
+/// Batches that were queued when the node was deleted must not bring its
+/// index back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_batches_of_a_deleted_node_leave_no_rows_behind() {
+    let env = IndexEnv::start(IndexSyncMode::Full).await;
+    env.agent
+        .push_batch("e1", 1, vec![ilisting("/", 1, vec![ifile("a", 1)])]);
+    env.wait_ack(1).await;
+
+    // Keep the index writer busy so batches pile up behind it.
+    let store = env.store().clone();
+    let hold = tokio::spawn(async move {
+        store
+            .write(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    for seq in 2..=6u64 {
+        env.agent.push_batch(
+            "e1",
+            seq,
+            vec![ilisting(
+                "/",
+                seq as i64,
+                vec![ifile(&format!("late{seq}"), 1)],
+            )],
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let resp = env
+        .hub
+        .req(
+            Method::DELETE,
+            &routes::fill(routes::ADMIN_NODE, &[("id", &env.node_id)]),
+            Some(&env.cookie),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    hold.await.unwrap().unwrap();
+
+    // Give the apply task and the background removal time to settle.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let (rows, nodes): (i64, i64) = env
+        .store()
+        .read(|c| {
+            Ok((
+                c.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?,
+                c.query_row("SELECT COUNT(*) FROM index_nodes", [], |r| r.get(0))?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!((rows, nodes), (0, 0), "no ghost rows, no ghost node row");
+    env.hub.shutdown().await;
 }
