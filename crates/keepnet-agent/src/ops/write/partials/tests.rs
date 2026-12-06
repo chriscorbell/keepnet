@@ -12,8 +12,6 @@ use super::*;
 use keepnet_proto::agent::write::{WriteRequest, WriteResponse};
 use keepnet_proto::api::ConflictMode;
 use keepnet_proto::{EntryKind, ErrorBody};
-#[cfg(unix)]
-use std::os::unix::fs::symlink;
 
 const CRED: &str = "kac_test.secret";
 const UP: &str = "upload-0123456789abcdef";
@@ -82,7 +80,6 @@ impl Env {
             .with_file_name(format!(".keepnet-partial-{UP}"))
     }
 
-    #[cfg(unix)]
     fn stage(&self, name: &str) -> PathBuf {
         self.root
             .join(name)
@@ -188,8 +185,6 @@ async fn an_upload_is_journaled_before_it_exists_and_forgotten_when_finished() {
     assert!(env.ctx.partials.is_empty());
 }
 
-// Unix-only: needs symlinks, a privilege on Windows.
-#[cfg(unix)]
 #[tokio::test]
 async fn an_aborted_upload_and_an_open_that_fails_leave_no_entry() {
     let env = Env::new().await;
@@ -201,7 +196,7 @@ async fn an_aborted_upload_and_an_open_that_fails_leave_no_entry() {
     // A symlink at the partial name makes the open fail; nothing was made,
     // but the symlink isn't ours either: it stays, journaled or not.
     let partial = env.upload_partial("b.bin");
-    symlink(env.root.join("elsewhere"), &partial).unwrap();
+    crate::paths::symlink(env.root.join("elsewhere"), &partial).unwrap();
     let e = upload::open(
         &env.ctx,
         UP,
@@ -296,8 +291,6 @@ async fn only_journaled_partials_are_ever_removed() {
     assert!(old.exists() && other.exists());
 }
 
-// Unix-only: needs symlinks, a privilege on Windows.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_swapped_in_symlink_or_folder_is_left_alone() {
     let env = Env::new().await;
@@ -308,7 +301,7 @@ async fn a_swapped_in_symlink_or_folder_is_left_alone() {
     let partial = env.upload_partial("a.bin");
     env.open_upload("a.bin").await;
     std::fs::remove_file(&partial).unwrap();
-    symlink(&precious, &partial).unwrap();
+    crate::paths::symlink(&precious, &partial).unwrap();
     let counts = env.sweep(&[], &[], PAST_GRACE);
     assert_eq!(counts.removed_uploads, 0);
     assert_eq!(counts.forgotten, 1);
@@ -342,19 +335,17 @@ async fn a_read_only_path_keeps_its_partial() {
     assert!(env.ctx.partials.contains(&partial));
 }
 
-// Unix-only: needs a read-only folder made with Unix permission modes.
-#[cfg(unix)]
 #[tokio::test]
 async fn receive_stages_of_both_kinds_are_swept_unless_live() {
     let mut env = Env::new().await;
     // A folder stage with a read-only folder inside (permissions copied from
-    // the source).
+    // the source). Unix-only: Windows has no such permission mode for a folder.
     let stage = env.stage("tree");
     env.open_receive("tree", EntryKind::Dir).await;
     std::fs::create_dir(stage.join("ro")).unwrap();
     std::fs::write(stage.join("ro").join("f"), b"f").unwrap();
+    #[cfg(unix)]
     {
-        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(stage.join("ro"), std::fs::Permissions::from_mode(0o500)).unwrap();
     }

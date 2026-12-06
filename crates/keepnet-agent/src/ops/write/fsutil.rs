@@ -514,8 +514,6 @@ mod tests {
         assert!(t.join("f").exists());
     }
 
-    // Unix-only: needs symlinks, a privilege on Windows.
-    #[cfg(unix)]
     #[test]
     fn entries_describe_files_folders_and_links() {
         let d = tmp();
@@ -526,10 +524,14 @@ mod tests {
         assert_eq!((e.name.as_str(), e.size, e.is_symlink), ("f.txt", 5, false));
         assert!(e.mtime_ms.is_some());
         let link = d.path().join("l");
-        symlink(&f, &link).unwrap();
+        crate::paths::symlink(&f, &link).unwrap();
         let e = entry_for(&link, &wire(&link)).unwrap();
         assert!(e.is_symlink);
-        assert_eq!(e.link_target.as_deref(), f.to_str());
+        let target = e.link_target.as_deref().unwrap();
+        // Windows can read a link's target back in its `\\?\` form.
+        #[cfg(windows)]
+        let target = target.strip_prefix(r"\\?\").unwrap_or(target);
+        assert_eq!(Some(target), f.to_str());
         let e = entry_for(d.path(), &wire(d.path())).unwrap();
         assert_eq!(e.kind, keepnet_proto::EntryKind::Dir);
         let err = entry_for(&d.path().join("nope"), "/nope").unwrap_err();

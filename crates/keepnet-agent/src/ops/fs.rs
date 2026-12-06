@@ -317,8 +317,6 @@ mod tests {
         assert_eq!(names, [".keepnet-trash2", "a.txt"]);
     }
 
-    // Unix-only: needs symlinks, a privilege on Windows.
-    #[cfg(unix)]
     #[tokio::test]
     async fn lists_files_dirs_links_and_hidden() {
         let dir = tempfile::tempdir().unwrap();
@@ -326,9 +324,9 @@ mod tests {
         std::fs::write(root.join("a.txt"), b"hello").unwrap();
         std::fs::write(root.join(".hidden"), b"").unwrap();
         std::fs::create_dir(root.join("sub")).unwrap();
-        symlink(root.join("a.txt"), root.join("link-to-file")).unwrap();
-        symlink(root.join("sub"), root.join("link-to-dir")).unwrap();
-        symlink(root.join("gone"), root.join("dangling")).unwrap();
+        crate::paths::symlink(root.join("a.txt"), root.join("link-to-file")).unwrap();
+        crate::paths::symlink(root.join("sub"), root.join("link-to-dir")).unwrap();
+        crate::paths::symlink(root.join("gone"), root.join("dangling")).unwrap();
         let wire = crate::paths::wire(root);
 
         let chunks = list_all(&wire).await.unwrap();
@@ -344,7 +342,9 @@ mod tests {
         assert!(a.mtime_ms.unwrap() > 1_600_000_000_000);
         assert_eq!(a.category, FileCategory::Document);
 
-        assert!(by_name(".hidden").hidden);
+        // A leading dot hides a name on Unix; Windows goes by the hidden
+        // attribute, which a plain file doesn't have.
+        assert_eq!(by_name(".hidden").hidden, cfg!(unix));
         let sub = by_name("sub");
         assert_eq!(
             (sub.kind, sub.category),
@@ -356,10 +356,11 @@ mod tests {
             (lf.kind, lf.size, lf.is_symlink),
             (EntryKind::File, 5, true)
         );
-        assert_eq!(
-            lf.link_target.as_deref(),
-            Some(root.join("a.txt").to_str().unwrap())
-        );
+        let target = lf.link_target.as_deref().unwrap();
+        // Windows can read a link's target back in its `\\?\` form.
+        #[cfg(windows)]
+        let target = target.strip_prefix(r"\\?\").unwrap_or(target);
+        assert_eq!(target, root.join("a.txt").to_str().unwrap());
         let ld = by_name("link-to-dir");
         assert_eq!((ld.kind, ld.is_symlink), (EntryKind::Dir, true));
         let dangling = by_name("dangling");

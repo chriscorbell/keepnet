@@ -9,7 +9,7 @@ use super::super::upload::tests::{FakeHub, Offer};
 use super::*;
 use crate::endpoint::HubEndpoints;
 #[cfg(unix)]
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 const CRED: &str = "kac_test.secret";
@@ -840,8 +840,6 @@ async fn meta_masks_setuid_and_setgid_and_needs_the_entry() {
 
 // --- What the hub may not do -------------------------------------------------
 
-// Unix-only: needs symlinks, a privilege on Windows.
-#[cfg(unix)]
 #[tokio::test]
 async fn paths_inside_the_stage_are_checked_segment_by_segment() {
     let env = Env::new().await;
@@ -850,8 +848,8 @@ async fn paths_inside_the_stage_are_checked_segment_by_segment() {
         .unwrap();
     std::fs::create_dir(env.root.join("outside")).unwrap();
     std::fs::write(env.root.join("outside/target"), b"keep").unwrap();
-    symlink(env.root.join("outside"), env.stage("d").join("lnk")).unwrap();
-    symlink(env.root.join("outside/target"), env.stage("d").join("flnk")).unwrap();
+    crate::paths::symlink(env.root.join("outside"), env.stage("d").join("lnk")).unwrap();
+    crate::paths::symlink(env.root.join("outside/target"), env.stage("d").join("flnk")).unwrap();
     env.hub.offer("t", Offer::Bytes(b"abc".to_vec()));
     let long = "a/".repeat(3000);
     for rel in [
@@ -892,7 +890,7 @@ async fn paths_inside_the_stage_are_checked_segment_by_segment() {
     );
     // The stage itself replaced by a link is refused too.
     env.abort("d").await.unwrap();
-    symlink(env.root.join("outside"), env.stage("d")).unwrap();
+    crate::paths::symlink(env.root.join("outside"), env.stage("d")).unwrap();
     assert_eq!(
         code(env.open("d", EntryKind::Dir, 0, ConflictMode::Ask).await),
         ErrorCode::InvalidRequest
@@ -1471,24 +1469,27 @@ async fn a_replayed_finish_for_another_target_is_not_found() {
     );
 }
 
-// Unix-only: needs a symlink, and Windows file tunneling keeps the times of a same-named replacement.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_replayed_finish_is_not_found_once_the_copy_was_replaced() {
     let env = Env::new().await;
     // A file: the copy is moved away and another file with the same size and
-    // mtime takes its name.
-    finish_a_file(&env, "f.txt", ConflictMode::Ask).await;
-    std::fs::rename(env.root.join("f.txt"), env.root.join("kept.txt")).unwrap();
-    std::fs::write(env.root.join("f.txt"), b"data").unwrap();
-    set_mtime_ms(&env.root.join("f.txt"), 1_500_000_000_000);
-    assert_eq!(
-        code(
-            env.finish_with("f.txt", 4, Some(1_500_000_000_000), None, ConflictMode::Ask)
-                .await
-        ),
-        ErrorCode::NotFound
-    );
+    // mtime takes its name. Unix-only: Windows tunnels the creation time of
+    // the name that was just freed onto a file made under it within seconds,
+    // so the replacement would look like the copy there.
+    #[cfg(unix)]
+    {
+        finish_a_file(&env, "f.txt", ConflictMode::Ask).await;
+        std::fs::rename(env.root.join("f.txt"), env.root.join("kept.txt")).unwrap();
+        std::fs::write(env.root.join("f.txt"), b"data").unwrap();
+        set_mtime_ms(&env.root.join("f.txt"), 1_500_000_000_000);
+        assert_eq!(
+            code(
+                env.finish_with("f.txt", 4, Some(1_500_000_000_000), None, ConflictMode::Ask)
+                    .await
+            ),
+            ErrorCode::NotFound
+        );
+    }
     // A folder: replaced by an older folder with the same mtime.
     env.open("d", EntryKind::Dir, 0, ConflictMode::Ask)
         .await
@@ -1511,7 +1512,7 @@ async fn a_replayed_finish_is_not_found_once_the_copy_was_replaced() {
     );
     // And a link at the name is no copy either.
     std::fs::remove_dir(env.root.join("d")).unwrap();
-    std::os::unix::fs::symlink(env.root.join("d-kept"), env.root.join("d")).unwrap();
+    crate::paths::symlink(env.root.join("d-kept"), env.root.join("d")).unwrap();
     assert_eq!(
         code(
             env.finish_with("d", 0, Some(1_400_000_000_000), None, ConflictMode::Ask)

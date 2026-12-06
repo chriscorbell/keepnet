@@ -895,6 +895,11 @@ mod tests {
             .unwrap();
     }
 
+    /// Like `set_mtime`, for a folder (Windows opens those differently).
+    fn set_folder_mtime(p: &Path, secs: u64) {
+        crate::ops::write::fsutil::set_mtime(p, i64::try_from(secs * 1000).unwrap()).unwrap();
+    }
+
     fn mtime_secs(p: &Path) -> u64 {
         fs::symlink_metadata(p)
             .unwrap()
@@ -945,27 +950,37 @@ mod tests {
         no_partials(&a.root.join("b"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn copies_a_tree_with_links_times_and_modes() {
-        use std::os::unix::fs::PermissionsExt;
         let a = area();
         let ctx = ctx_for(&a, &[]);
         let src = a.root.join("a/proj");
         fs::create_dir_all(src.join("sub/deep")).unwrap();
         fs::write(src.join("top.txt"), b"top").unwrap();
         fs::write(src.join("sub/deep/x.sh"), b"#!/bin/sh\n").unwrap();
-        fs::set_permissions(src.join("sub/deep/x.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-        std::os::unix::fs::symlink("top.txt", src.join("link")).unwrap();
-        std::os::unix::fs::symlink("/nowhere/at/all", src.join("dangling")).unwrap();
+        // Links and permission modes: Unix only (Windows refuses a tree with
+        // a link, and has no mode bits).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(src.join("sub/deep/x.sh"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::os::unix::fs::symlink("top.txt", src.join("link")).unwrap();
+            std::os::unix::fs::symlink("/nowhere/at/all", src.join("dangling")).unwrap();
+        }
         // Keepnet's own folders never travel.
         fs::create_dir(src.join(".keepnet-trash")).unwrap();
         fs::write(src.join(".keepnet-partial-abc"), b"p").unwrap();
         set_mtime(&src.join("top.txt"), 1_500_000_000);
-        set_mtime(&src.join("sub/deep"), 1_400_000_000);
-        set_mtime(&src.join("sub"), 1_400_000_100);
+        // Folders need the write helper's backup semantics on Windows.
+        set_folder_mtime(&src.join("sub/deep"), 1_400_000_000);
+        set_folder_mtime(&src.join("sub"), 1_400_000_100);
         // A read-only folder is filled before it is locked.
-        fs::set_permissions(src.join("sub/deep"), fs::Permissions::from_mode(0o555)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(src.join("sub/deep"), fs::Permissions::from_mode(0o555)).unwrap();
+        }
 
         let work = Work::new();
         let r = transfer(
@@ -981,50 +996,62 @@ mod tests {
         assert_eq!(entry.kind, keepnet_proto::EntryKind::Dir);
         assert_eq!(fs::read(dst.join("top.txt")).unwrap(), b"top");
         assert_eq!(fs::read(dst.join("sub/deep/x.sh")).unwrap(), b"#!/bin/sh\n");
-        assert_eq!(
-            fs::metadata(dst.join("sub/deep/x.sh"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
-        );
-        // Links stay links and are never followed.
-        assert_eq!(
-            fs::read_link(dst.join("link")).unwrap(),
-            PathBuf::from("top.txt")
-        );
-        assert!(
-            fs::symlink_metadata(dst.join("link"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(
-            fs::read_link(dst.join("dangling")).unwrap(),
-            PathBuf::from("/nowhere/at/all")
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dst.join("sub/deep/x.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            // Links stay links and are never followed.
+            assert_eq!(
+                fs::read_link(dst.join("link")).unwrap(),
+                PathBuf::from("top.txt")
+            );
+            assert!(
+                fs::symlink_metadata(dst.join("link"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::read_link(dst.join("dangling")).unwrap(),
+                PathBuf::from("/nowhere/at/all")
+            );
+        }
         assert!(!dst.join(".keepnet-trash").exists());
         assert!(!dst.join(".keepnet-partial-abc").exists());
         // Times, files and folders (folders after their contents).
         assert_eq!(mtime_secs(&dst.join("top.txt")), 1_500_000_000);
         assert_eq!(mtime_secs(&dst.join("sub/deep")), 1_400_000_000);
         assert_eq!(mtime_secs(&dst.join("sub")), 1_400_000_100);
-        assert_eq!(
-            fs::metadata(dst.join("sub/deep"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o555
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dst.join("sub/deep"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o555
+            );
+        }
         assert_eq!(work.bytes_total(), Some(3 + 10));
         assert_eq!(work.bytes_done(), 3 + 10);
         no_partials(&a.root.join("b"));
 
         // Let the temp dir clean up.
-        fs::set_permissions(src.join("sub/deep"), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(dst.join("sub/deep"), fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(src.join("sub/deep"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(dst.join("sub/deep"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     #[cfg(unix)]

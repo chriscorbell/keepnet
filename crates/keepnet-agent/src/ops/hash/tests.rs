@@ -8,7 +8,6 @@ use crate::endpoint::HubEndpoints;
 use crate::index::Indexer;
 use crate::ops::write::WriteCtx;
 use crate::ops::write::fsutil::set_mtime;
-#[cfg(unix)]
 use crate::ops::write::handle as write_handle;
 use axum::Router;
 use axum::body::Body;
@@ -16,10 +15,8 @@ use axum::extract::{Path as AxPath, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post};
-#[cfg(unix)]
 use keepnet_proto::agent::write::{WriteRequest, WriteResponse};
 use keepnet_proto::agent::{AgentMessage, ResponseFrame, ResponseResult};
-#[cfg(unix)]
 use keepnet_proto::api::ConflictMode;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -157,7 +154,6 @@ impl Hub {
             .insert(id.into(), Arc::new(f));
     }
 
-    #[cfg(unix)]
     fn body(&self, id: &str) -> Option<Vec<u8>> {
         self.state.bodies.lock().unwrap().get(id).cloned()
     }
@@ -488,15 +484,16 @@ async fn a_long_hash_reports_progress_and_aborting_it_stops_the_work() {
 
 // --- Read -------------------------------------------------------------------
 
-// Unix-only: checks Unix permission modes.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_hashed_read_posts_the_rest_and_digests_the_whole_file() {
     let rig = rig().await;
     let data = bytes(1_300_000);
     let p = rig.root.join("a.bin");
     std::fs::write(&p, &data).unwrap();
+    // Permission modes exist on Unix only; Windows reports none.
+    #[cfg(unix)]
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let mode = if cfg!(unix) { Some(0o640) } else { None };
     let base = baseline(&p);
 
     for (n, offset) in [0u64, 1, 300_000, 1_299_999].into_iter().enumerate() {
@@ -514,7 +511,7 @@ async fn a_hashed_read_posts_the_rest_and_digests_the_whole_file() {
                 size: 1_300_000,
                 length: 1_300_000 - offset,
                 mtime_ms: base.mtime_ms,
-                mode: Some(0o640),
+                mode,
             }
         );
         assert!(
@@ -568,15 +565,13 @@ async fn nothing_is_posted_when_there_is_nothing_left_to_send() {
     assert_eq!(rig.hub.posts(), 0);
 }
 
-// Unix-only: needs symlinks, a privilege on Windows.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_read_refuses_links_folders_and_offsets_past_the_end() {
     let rig = rig().await;
     let p = rig.root.join("a.bin");
     std::fs::write(&p, b"abcdef").unwrap();
     let link = rig.root.join("l");
-    symlink(&p, &link).unwrap();
+    crate::paths::symlink(&p, &link).unwrap();
     std::fs::create_dir(rig.root.join("d")).unwrap();
     for (req, code) in [
         (read_request("t", &link, 0, None), ErrorCode::InvalidRequest),
@@ -671,7 +666,6 @@ async fn a_hub_that_no_longer_wants_the_bytes_cancels_the_read() {
 
 // --- Tree -------------------------------------------------------------------
 
-#[cfg(unix)]
 fn walk(root: &Path) -> Result<Vec<TreeEntry>, ErrorBody> {
     let mut all = Vec::new();
     let completed = walk_tree(&wire(root), &mut |chunk| {
@@ -683,13 +677,10 @@ fn walk(root: &Path) -> Result<Vec<TreeEntry>, ErrorBody> {
     Ok(all)
 }
 
-#[cfg(unix)]
 fn summary(entries: &[TreeEntry]) -> Vec<(String, EntryKind)> {
     entries.iter().map(|e| (e.rel.clone(), e.kind)).collect()
 }
 
-// Unix-only: needs symlinks, a privilege on Windows.
-#[cfg(unix)]
 #[test]
 fn a_tree_walk_is_pre_order_and_never_follows_links() {
     let dir = tempfile::tempdir().unwrap();
@@ -704,19 +695,23 @@ fn a_tree_walk_is_pre_order_and_never_follows_links() {
     let outside = dir.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("secret.txt"), b"s").unwrap();
-    symlink(&outside, root.join("link-dir")).unwrap();
-    symlink(root.join("top.txt"), root.join("link-file")).unwrap();
-    symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+    crate::paths::symlink(&outside, root.join("link-dir")).unwrap();
+    crate::paths::symlink(root.join("top.txt"), root.join("link-file")).unwrap();
+    crate::paths::symlink(root.join("nowhere"), root.join("dangling")).unwrap();
     // Keepnet's own names show up as things that are never copied.
     std::fs::write(root.join(".keepnet-partial-abc"), b"p").unwrap();
     std::fs::create_dir(root.join(".keepnet-trash")).unwrap();
     std::fs::write(root.join("a/.KEEPNET-PARTIAL-x"), b"p").unwrap();
-    std::fs::set_permissions(
-        root.join("a/one.txt"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
-    std::fs::set_permissions(root.join("b"), std::fs::Permissions::from_mode(0o750)).unwrap();
+    // Permission modes exist on Unix only; Windows reports none.
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(
+            root.join("a/one.txt"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::set_permissions(root.join("b"), std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
 
     let entries = walk(&root).unwrap();
     use EntryKind::{Dir, File, Other};
@@ -763,13 +758,16 @@ fn a_tree_walk_is_pre_order_and_never_follows_links() {
     assert_eq!(by("top.txt").size, 4);
     assert_eq!(by("a/two.txt").size, 2);
     assert_eq!(by("a").size, 0);
-    assert_eq!(by("a/one.txt").mode, Some(0o600));
-    assert_eq!(by("b").mode, Some(0o750));
+    let (file_mode, dir_mode) = if cfg!(unix) {
+        (Some(0o600), Some(0o750))
+    } else {
+        (None, None)
+    };
+    assert_eq!(by("a/one.txt").mode, file_mode);
+    assert_eq!(by("b").mode, dir_mode);
     assert!(by("a/one.txt").mtime_ms.is_some());
 }
 
-// Unix-only: needs a symlink, a privilege on Windows.
-#[cfg(unix)]
 #[test]
 fn walking_a_file_or_a_link_reports_just_that() {
     let dir = tempfile::tempdir().unwrap();
@@ -781,7 +779,7 @@ fn walking_a_file_or_a_link_reports_just_that() {
 
     // The item itself being a link is reported, not followed.
     let l = dir.path().join("l");
-    symlink(dir.path(), &l).unwrap();
+    crate::paths::symlink(dir.path(), &l).unwrap();
     let entries = walk(&l).unwrap();
     assert_eq!(entries.len(), 1);
     assert!(entries[0].is_symlink && entries[0].kind == EntryKind::Other);
@@ -942,7 +940,6 @@ async fn a_silent_walk_sends_keepalive_frames() {
 
 // --- A copy, end to end -----------------------------------------------------
 
-#[cfg(unix)]
 async fn write_call(rig: &Rig, req: WriteRequest) -> Result<WriteResponse, ErrorBody> {
     let (out, mut rx) = mpsc::channel(256);
     write_handle(&rig.ctx, &out, 6, req).await;
@@ -958,8 +955,6 @@ async fn write_call(rig: &Rig, req: WriteRequest) -> Result<WriteResponse, Error
     }
 }
 
-// Unix-only: checks Unix permission modes.
-#[cfg(unix)]
 #[tokio::test]
 async fn both_sides_agree_on_the_digest_across_a_resume() {
     let rig = rig().await;
@@ -1075,6 +1070,8 @@ async fn both_sides_agree_on_the_digest_across_a_resume() {
     };
     assert_eq!((entry.size, entry.mtime_ms), (base.size, base.mtime_ms));
     assert_eq!(std::fs::read(&dest).unwrap(), data);
+    // The mode is sent either way, but only Unix applies it.
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777,
         0o640

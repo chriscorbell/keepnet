@@ -293,8 +293,6 @@ mod tests {
         assert!(std::fs::symlink_metadata(root.join("l2")).is_ok());
     }
 
-    // Unix-only: needs symlinks, a privilege on Windows.
-    #[cfg(unix)]
     #[test]
     fn delete_removes_files_folders_and_links_but_not_what_links_point_to() {
         let (_d, root) = base();
@@ -303,7 +301,7 @@ mod tests {
         std::fs::write(root.join("tree/sub/f"), b"x").unwrap();
         std::fs::create_dir(root.join("outside")).unwrap();
         std::fs::write(root.join("outside/keep"), b"k").unwrap();
-        symlink(root.join("outside"), root.join("tree/link")).unwrap();
+        crate::paths::symlink(root.join("outside"), root.join("tree/link")).unwrap();
         assert_eq!(
             delete(&c, &w(&root.join("tree")), &Work::new()).unwrap(),
             WriteResponse::Ack
@@ -311,7 +309,7 @@ mod tests {
         assert!(!root.join("tree").exists());
         assert!(root.join("outside/keep").exists());
         // A link on its own.
-        symlink(root.join("outside"), root.join("l")).unwrap();
+        crate::paths::symlink(root.join("outside"), root.join("l")).unwrap();
         delete(&c, &w(&root.join("l")), &Work::new()).unwrap();
         assert!(root.join("outside/keep").exists());
         // Missing.
