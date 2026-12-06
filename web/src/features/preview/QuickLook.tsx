@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 're
 import { rawHref, zipHref } from '../../api/urls'
 import { parentPath } from '../../app/paths'
 import { registerUnsavedEdit } from '../../app/unsaved'
-import { usePhone } from '../../ui/hooks'
+import { PHONE_QUERY, useMediaQuery } from '../../ui/hooks'
 import type { FileEntry } from '../../proto/generated'
 import { CategoryIcon } from '../browser/icons'
 import { notifyFolderChanged } from '../fileops/changes'
@@ -58,8 +58,43 @@ function phrase(reason: string): string {
   return /^[A-Z][a-z]/.test(trimmed) ? trimmed.charAt(0).toLowerCase() + trimmed.slice(1) : trimmed
 }
 
+/** A touch phone turned sideways is wider than the phone breakpoint but just as short: it gets the full-screen layout too. */
+export const OVERLAY_QUERY = `${PHONE_QUERY}, (pointer: coarse) and (max-height: 500px)`
+
+/**
+ * While an on-screen keyboard is up the visual viewport is shorter than the layout viewport (and can
+ * be scrolled down). Keeps the overlay's box on the visible part, so the header and a viewer's own
+ * bars (the editor's save bar) stay above the keyboard. Sets `--ql-top` and `--ql-height` on the
+ * element; both are unset when nothing covers the page.
+ */
+function useVisibleViewport(ref: { current: HTMLElement | null }, active: boolean) {
+  useEffect(() => {
+    const el = ref.current
+    const vv = window.visualViewport
+    if (!active || !el || !vv) return
+    const apply = () => {
+      if (vv.scale <= 1.01 && window.innerHeight - vv.height > 80) {
+        el.style.setProperty('--ql-top', `${Math.max(0, vv.offsetTop)}px`)
+        el.style.setProperty('--ql-height', `${vv.height}px`)
+      } else {
+        el.style.removeProperty('--ql-top')
+        el.style.removeProperty('--ql-height')
+      }
+    }
+    apply()
+    vv.addEventListener('resize', apply)
+    vv.addEventListener('scroll', apply)
+    return () => {
+      vv.removeEventListener('resize', apply)
+      vv.removeEventListener('scroll', apply)
+      el.style.removeProperty('--ql-top')
+      el.style.removeProperty('--ql-height')
+    }
+  }, [ref, active])
+}
+
 export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: step, onClose: close, guardRef }: Props) {
-  const phone = usePhone()
+  const phone = useMediaQuery(OVERLAY_QUERY)
   const { nodes } = useNodes()
   const confirm = useConfirm()
   const caps = usePreviewCapabilities()
@@ -149,6 +184,8 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
     root.current?.focus({ preventScroll: true })
     return () => previous?.focus?.({ preventScroll: true })
   }, [phone])
+
+  useVisibleViewport(root, phone)
 
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (e.defaultPrevented) return

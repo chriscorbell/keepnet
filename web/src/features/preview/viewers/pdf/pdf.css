@@ -137,19 +137,39 @@
   background: var(--bg-raised);
 }
 
-@media (max-width: 767px) {
+/* Touch: one finger scrolls, two fingers zoom (handled in the viewer); the toolbar uses 44 px targets. */
+.pdf-scroll {
+  touch-action: pan-x pan-y;
+}
+@media (max-width: 767px), (pointer: coarse) {
   .pdf-bar {
-    padding: 4px 6px;
+    padding: 2px 6px;
+    gap: 0 8px;
   }
   .pdf-bar .icon-btn {
-    width: 40px;
-    height: 40px;
+    width: var(--touch-target);
+    height: var(--touch-target);
   }
   .pdf-viewer .pdf-bar input.pdf-find-input,
   .pdf-viewer .pdf-bar input.pdf-page-input {
-    height: 36px;
+    height: var(--touch-target);
     font-size: 16px; /* no zoom-on-focus on iOS */
   }
+  .pdf-viewer .pdf-bar input.pdf-find-input {
+    padding-left: 32px;
+  }
+  .pdf-find-icon {
+    left: 11px;
+  }
+  .pdf-page-input {
+    width: 3.6em;
+  }
+  .pdf-scale {
+    font-size: 13px;
+  }
+}
+/* Narrow screens: search gets its own row; sideways there's room for everything in one. */
+@media (max-width: 520px) {
   .pdf-find {
     flex-basis: 100%;
   }

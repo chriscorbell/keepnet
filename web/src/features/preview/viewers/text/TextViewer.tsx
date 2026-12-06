@@ -381,84 +381,86 @@ export default function TextViewer({ node, entry, src, capabilities, onSave, rea
     : `${formatSize(progress.loaded)} of ${progress.total !== null ? formatSize(progress.total) : formatSize(entry.size)} loaded`
 
   return (
-    <div ref={rootRef} className="text-viewer" data-quicklook-content>
-      <div className="text-bar">
-        <div className="text-bar-info">
+    <div ref={rootRef} className={`text-viewer${editable ? ' is-editable' : ''}`} data-quicklook-content>
+      <div className="text-bars">
+        <div className="text-bar">
+          <div className="text-bar-info">
+            {ready && (
+              <>
+                <span>{language?.name ?? 'Plain text'}</span>
+                <span>{status}</span>
+                {note && (
+                  <span className="text-bar-note" data-testid="text-readonly-note">
+                    {note}
+                  </span>
+                )}
+                {!progress.done && progress.moreError && (
+                  <span className="text-bar-note" role="alert" style={{ color: 'var(--danger)' }}>
+                    Couldn't load more: {progress.moreError}
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+          {ready && !progress.done && (
+            <Button
+              size="sm"
+              onClick={() => controllerRef.current?.loadMore()}
+              disabled={progress.loadingMore}
+            >
+              {progress.loadingMore ? 'Loading…' : progress.moreError ? 'Retry' : 'Load more'}
+            </Button>
+          )}
           {ready && (
             <>
-              <span>{language?.name ?? 'Plain text'}</span>
-              <span>{status}</span>
-              {note && (
-                <span className="text-bar-note" data-testid="text-readonly-note">
-                  {note}
-                </span>
-              )}
-              {!progress.done && progress.moreError && (
-                <span className="text-bar-note" role="alert" style={{ color: 'var(--danger)' }}>
-                  Couldn't load more: {progress.moreError}
-                </span>
-              )}
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Find in text"
+                title="Find (Ctrl/Cmd+F)"
+                onClick={find}
+              >
+                <Search size={16} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Wrap long lines"
+                aria-pressed={wrap}
+                title="Wrap long lines"
+                onClick={() => setWrapOverride(!wrap)}
+              >
+                <WrapText size={16} aria-hidden="true" />
+              </button>
             </>
           )}
         </div>
-        {ready && !progress.done && (
-          <Button
-            size="sm"
-            onClick={() => controllerRef.current?.loadMore()}
-            disabled={progress.loadingMore}
-          >
-            {progress.loadingMore ? 'Loading…' : progress.moreError ? 'Retry' : 'Load more'}
-          </Button>
-        )}
-        {ready && (
-          <>
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label="Find in text"
-              title="Find (Ctrl/Cmd+F)"
-              onClick={find}
+        {ready && editable && (
+          <div className="text-savebar" data-testid="text-savebar">
+            <span className="text-savebar-state" aria-live="polite">
+              {saving ? 'Saving…' : dirty ? 'Unsaved changes' : 'No changes'}
+            </span>
+            {saveBlockedReason && (
+              <span className="text-bar-note" data-testid="text-save-blocked">
+                {saveBlockedReason}
+              </span>
+            )}
+            <Button size="sm" onClick={discard} disabled={!dirty || saving}>
+              Discard
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => void save(false)}
+              disabled={!dirty || saving || Boolean(saveBlockedReason)}
+              title={saveBlockedReason ?? 'Save (Ctrl/Cmd+S)'}
             >
-              <Search size={16} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label="Wrap long lines"
-              aria-pressed={wrap}
-              title="Wrap long lines"
-              onClick={() => setWrapOverride(!wrap)}
-            >
-              <WrapText size={16} aria-hidden="true" />
-            </button>
-          </>
+              {saving && <Spinner label="Saving" />}
+              Save
+            </Button>
+          </div>
         )}
       </div>
-      {ready && editable && (
-        <div className="text-savebar" data-testid="text-savebar">
-          <span className="text-savebar-state" aria-live="polite">
-            {saving ? 'Saving…' : dirty ? 'Unsaved changes' : 'No changes'}
-          </span>
-          {saveBlockedReason && (
-            <span className="text-bar-note" data-testid="text-save-blocked">
-              {saveBlockedReason}
-            </span>
-          )}
-          <Button size="sm" onClick={discard} disabled={!dirty || saving}>
-            Discard
-          </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => void save(false)}
-            disabled={!dirty || saving || Boolean(saveBlockedReason)}
-            title={saveBlockedReason ?? 'Save (Ctrl/Cmd+S)'}
-          >
-            {saving && <Spinner label="Saving" />}
-            Save
-          </Button>
-        </div>
-      )}
       {problem?.kind === 'stale' && (
         <div className="text-alert" role="alert" data-testid="text-stale">
           <p>This file changed on disk after you opened it.</p>

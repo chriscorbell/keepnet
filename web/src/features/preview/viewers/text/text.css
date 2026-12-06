@@ -194,15 +194,105 @@
   font-size: 16px;
 }
 
-@media (max-width: 767px) {
+/* The tool bar and the save bar are one block, so a short screen can put them on one row. */
+.text-bars {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+}
+.text-savebar-state {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
   .text-bar {
-    min-height: 44px;
+    min-height: calc(var(--touch-target) + 4px);
+    padding: 2px 6px 2px 12px;
   }
   .text-bar .icon-btn {
-    width: 40px;
-    height: 40px;
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  .text-savebar {
+    padding: 4px 12px;
+  }
+  .text-alert {
+    padding: 10px 12px;
   }
   .text-viewer .cm-editor {
     font-size: 12px;
+  }
+  /* iOS zooms the page when it focuses text smaller than 16 px: an editor gets full size. */
+  .text-viewer.is-editable .cm-editor {
+    font-size: 16px;
+  }
+  .text-viewer .cm-gutters {
+    font-size: 11px;
+  }
+
+  /* CodeMirror's search panel: touch-sized fields and buttons, the close button in the corner. */
+  .text-viewer .cm-panel.cm-search {
+    gap: 4px 8px;
+    padding: 6px 52px 6px 10px;
+  }
+  .text-viewer .cm-panel.cm-search label {
+    min-height: var(--touch-target);
+    padding: 0 6px;
+    font-size: 13px;
+  }
+  .text-viewer .cm-panel.cm-search label input[type='checkbox'] {
+    width: 20px;
+    height: 20px;
+    margin: 0;
+  }
+  .text-viewer .cm-panel.cm-search input.cm-textfield {
+    height: var(--touch-target);
+    min-width: 0;
+    flex: 1 1 140px;
+    font-size: 16px;
+  }
+  .text-viewer .cm-panel.cm-search button.cm-button {
+    height: var(--touch-target);
+    min-width: var(--touch-target);
+    padding: 0 12px;
+    font-size: 13px;
+  }
+  .text-viewer .cm-panel.cm-search button[name='close'] {
+    top: 0;
+    right: 0;
+    width: var(--touch-target);
+    height: var(--touch-target);
+    font-size: 22px;
+  }
+}
+
+/* A phone on its side: one row for the tool bar and the save bar; the search panel scrolls if it must. */
+@media (pointer: coarse) and (max-height: 500px) {
+  .text-bars {
+    flex-direction: row;
+    align-items: stretch;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elev);
+  }
+  .text-bars > .text-bar {
+    flex: 1 1 auto;
+    min-width: 0;
+    border-bottom: 0;
+  }
+  .text-bars > .text-savebar {
+    flex: none;
+    border-bottom: 0;
+    padding-left: 0;
+  }
+  .text-bars > .text-savebar .text-savebar-state {
+    flex: none;
+    max-width: 9em;
+  }
+  .text-viewer .cm-panel.cm-search {
+    max-height: 45vh;
+    overflow-y: auto;
   }
 }

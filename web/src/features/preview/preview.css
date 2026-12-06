@@ -15,9 +15,17 @@
 }
 .ql.is-overlay {
   position: fixed;
-  inset: 0;
+  top: var(--ql-top, 0px);
+  left: 0;
+  right: 0;
+  /* The visible height: --ql-height follows the visual viewport while an on-screen keyboard is up. */
+  height: var(--ql-height, 100vh);
+  height: var(--ql-height, 100dvh);
   z-index: 90;
   animation-name: ql-fade;
+  /* The header owns the top inset; the sides and bottom pad the whole panel. */
+  padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
+  overscroll-behavior: contain;
 }
 @keyframes ql-in {
   from {
@@ -86,11 +94,18 @@
   text-align: center;
 }
 .ql.is-overlay .icon-btn {
-  width: 44px;
-  height: 44px;
+  width: var(--touch-target);
+  height: var(--touch-target);
 }
 .ql.is-overlay .ql-head {
-  min-height: 56px;
+  min-height: calc(56px + var(--safe-top));
+  padding-top: var(--safe-top);
+}
+/* A phone on its side is short: keep the header to one touch target tall. */
+@media (max-height: 500px) {
+  .ql.is-overlay .ql-head {
+    min-height: calc(var(--touch-target) + 4px + var(--safe-top));
+  }
 }
 
 /* Thumbnails */
@@ -137,9 +152,14 @@
   min-width: 0;
   min-height: 0;
   display: grid;
+  /* A definite track, so the picture's max-height: 100% resolves (sideways on a phone it is the short side). */
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
   overflow: auto;
   padding: 12px;
+  /* Two fingers are handled by the viewer (fit / actual size); one finger pans. */
+  touch-action: pan-x pan-y;
+  -webkit-overflow-scrolling: touch;
 }
 .imgview-stage img {
   max-width: 100%;
@@ -175,6 +195,17 @@
 }
 .imgview-zoom:hover {
   background: var(--bg-hover);
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .imgview-zoom {
+    width: var(--touch-target);
+    height: var(--touch-target);
+    /* Bottom left: the floating transfers pill sits bottom right, above quick look. */
+    left: 16px;
+    right: auto;
+    bottom: 16px;
+    box-shadow: var(--shadow);
+  }
 }
 
 /* Media viewer */
@@ -225,6 +256,14 @@
   flex: 1;
   min-width: 0;
   accent-color: var(--accent);
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .mv-seek {
+    height: var(--touch-target);
+  }
+  .mv-time {
+    min-width: 44px;
+  }
 }
 .mv-time {
   min-width: 40px;
@@ -311,5 +350,15 @@
 @media (max-width: 767px) {
   .ql-body .meta {
     padding-bottom: 40px;
+  }
+  .meta-row {
+    grid-template-columns: 80px minmax(0, 1fr);
+  }
+}
+@media (max-height: 500px) {
+  /* Sideways: the icon and name sit beside the facts instead of above them. */
+  .ql.is-overlay .meta {
+    padding-top: 16px;
+    padding-bottom: 24px;
   }
 }

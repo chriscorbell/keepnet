@@ -183,6 +183,25 @@ export default function PdfViewer({ src, entry }: ViewerProps) {
       setScaleValue(String(Math.min(MAX_SCALE, Math.max(MIN_SCALE, viewer.currentScale * factor))))
     }
     container.addEventListener('wheel', onWheel, { passive: false })
+
+    // Two fingers zoom the pages (the browser's own pinch would zoom the whole app).
+    let pinch: { gap: number; scale: number } | null = null
+    const gap = (e: TouchEvent) => Math.hypot(e.touches[0]!.clientX - e.touches[1]!.clientX, e.touches[0]!.clientY - e.touches[1]!.clientY)
+    const onTouchStart = (e: TouchEvent) => {
+      pinch = e.touches.length === 2 && viewer.pdfDocument ? { gap: gap(e), scale: viewer.currentScale } : null
+    }
+    const onTouchMove = (e: TouchEvent) => {
+      if (!pinch || e.touches.length !== 2) return
+      e.preventDefault()
+      setScaleValue(String(Math.min(MAX_SCALE, Math.max(MIN_SCALE, pinch.scale * (gap(e) / pinch.gap)))))
+    }
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) pinch = null
+    }
+    container.addEventListener('touchstart', onTouchStart, { passive: true })
+    container.addEventListener('touchmove', onTouchMove, { passive: false })
+    container.addEventListener('touchend', onTouchEnd, { passive: true })
+    container.addEventListener('touchcancel', onTouchEnd, { passive: true })
     const observer = new ResizeObserver(pageToFit)
     observer.observe(container)
 
@@ -191,6 +210,10 @@ export default function PdfViewer({ src, entry }: ViewerProps) {
       apiRef.current = null
       observer.disconnect()
       container.removeEventListener('wheel', onWheel)
+      container.removeEventListener('touchstart', onTouchStart)
+      container.removeEventListener('touchmove', onTouchMove)
+      container.removeEventListener('touchend', onTouchEnd)
+      container.removeEventListener('touchcancel', onTouchEnd)
       try {
         viewer.setDocument(null as never)
         linkService.setDocument(null as never)

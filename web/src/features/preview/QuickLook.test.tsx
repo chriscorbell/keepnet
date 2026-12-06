@@ -257,4 +257,44 @@ describe('phone layout', () => {
     fireEvent.keyDown(dialog, { key: 'Escape' })
     expect(screen.queryByTestId('quicklook')).toBeNull()
   })
+
+  it('a short touch screen (a phone on its side) gets the full-screen layout too', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('(pointer: coarse) and (max-height: 500px)'),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }))
+    mockHub()
+    mount()
+    const rows = await screen.findAllByTestId('file-row')
+    fireEvent.click(rows[1]!)
+    fireEvent.keyDown(screen.getAllByTestId('file-list')[0]!, { key: ' ' })
+    expect(await screen.findByRole('dialog', { name: 'Quick look: a.png' })).toBeTruthy()
+  })
+
+  it('follows the visible part of the screen while a keyboard covers the rest', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('max-width: 767px'),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }))
+    const target = new EventTarget()
+    const vv = Object.assign(target, { height: 800, offsetTop: 0, scale: 1 })
+    vi.stubGlobal('visualViewport', vv)
+    vi.stubGlobal('innerHeight', 800)
+    mockHub()
+    mount()
+    const rows = await screen.findAllByTestId('file-row')
+    fireEvent.click(rows[1]!)
+    const dialog = await screen.findByRole('dialog', { name: 'Quick look: a.png' })
+    expect(dialog.style.getPropertyValue('--ql-height')).toBe('')
+    vv.height = 480
+    vv.offsetTop = 12
+    vv.dispatchEvent(new Event('resize'))
+    expect(dialog.style.getPropertyValue('--ql-height')).toBe('480px')
+    expect(dialog.style.getPropertyValue('--ql-top')).toBe('12px')
+    vv.height = 800
+    vv.dispatchEvent(new Event('resize'))
+    expect(dialog.style.getPropertyValue('--ql-height')).toBe('')
+  })
 })
