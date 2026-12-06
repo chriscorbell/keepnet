@@ -81,6 +81,9 @@ fn config_in(dir: &Path) -> PathBuf {
         trash_roots: Vec::new(),
         trash_roots_only: false,
         index: Default::default(),
+        start_path: None,
+        places: Vec::new(),
+        default_places: true,
     }
     .save(&path)
     .unwrap();
