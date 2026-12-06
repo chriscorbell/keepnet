@@ -15,7 +15,9 @@ The hub reads a TOML file (`keepnet-hub serve --config hub.toml`, or the path in
 | `trash_days` | `KEEPNET_TRASH_DAYS` | `30` | Days trash is kept (used once trash exists). |
 | `dev_mode` | `KEEPNET_DEV_MODE` | `false` | Enables development-only endpoints. Never enable it in a real deployment. |
 | `insecure_cookies` | `KEEPNET_INSECURE_COOKIES` | `false` | Drops the `Secure` cookie flag. Happens automatically when `public_url` is plain HTTP on a loopback address. |
-| `trust_forwarded_for` | `KEEPNET_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for the client IP (login rate limiting, audit log) when behind a reverse proxy. |
+| `trust_forwarded_for` | `KEEPNET_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for the client IP (login rate limiting, audit log) when behind a reverse proxy. The hub uses the last entry, the one your proxy appends. |
+| `[tls]` `cert` | `KEEPNET_TLS_CERT` | unset | PEM certificate chain (leaf first). Set with `key` to make the hub serve HTTPS itself. See [HTTPS](#https). |
+| `[tls]` `key` | `KEEPNET_TLS_KEY` | unset | PEM private key (PKCS#8, PKCS#1 or SEC1) for `cert`. |
 
 Example:
 
@@ -24,6 +26,41 @@ listen = "0.0.0.0:7340"
 public_url = "https://hub.example.lan"
 data_dir = "/var/lib/keepnet"
 ```
+
+### HTTPS
+
+The hub speaks plain HTTP unless you give it a certificate. Either put a reverse
+proxy in front of it, or set `[tls]`:
+
+```toml
+public_url = "https://hub.example.lan:7340"
+
+[tls]
+cert = "/etc/keepnet/hub.pem"
+key  = "/etc/keepnet/hub.key"
+```
+
+- `cert` and `key` go together: set both or neither (the same goes for
+  `KEEPNET_TLS_CERT` and `KEEPNET_TLS_KEY`, which override the file). A missing or
+  unreadable file, or a key that doesn't match the certificate, stops the hub at
+  startup with a message.
+- With TLS on, `public_url` must start with `https://`, or the hub refuses to
+  start and tells you to set `KEEPNET_PUBLIC_URL`. Session cookies carry `Secure`.
+- The hub reloads the certificate and key when it receives `SIGHUP` (Unix) and
+  when either file's modification time changes (checked every 30 seconds). If a
+  reload fails, the hub keeps serving the old certificate and logs an error. New
+  connections get the new certificate; open ones keep the old one.
+- The TLS handshake has a 10-second limit, and a slow or failing client can't
+  hold up others. The hub offers HTTP/1.1 only, which is what WebSockets need.
+- Agents trust the system's certificate store plus the CA certificate given with
+  `keepnet-agent join --ca-cert`, so a certificate from a private CA needs that
+  option (see [self-hosting.md](self-hosting.md#a-private-ca)).
+
+`keepnet-hub healthcheck` loads the config like `serve` does, connects to the
+hub's listen port on the local machine (using TLS when `[tls]` is set, without
+verifying the certificate, and sending no secrets), requests `/api/v1/session`
+and exits 0 when it gets an HTTP 200. Otherwise it prints why and exits 1. It gives
+up after 5 seconds. The container images use it as their health check.
 
 ### Previews
 
@@ -93,20 +130,41 @@ agents:
 
 **Serve the UI over HTTPS.** Session cookies are `Secure`, so login only works over
 HTTPS (or plain HTTP on `localhost`/`127.0.0.1` for development). Put the hub
-behind a reverse proxy or a VPN that provides TLS.
+behind a reverse proxy or a VPN that provides TLS, or give it a certificate
+with `[tls]`. [self-hosting.md](self-hosting.md#https) walks through each.
 
 ## Agent
 
-`keepnet-agent join <hub-url> --token <token>` writes the agent's config file with
-owner-only permissions. Default location:
+The agent is one binary, `keepnet-agent`. Its commands:
+
+| Command | What it does |
+| --- | --- |
+| `join <hub-url> --token <token>` | Enroll this machine and write the config file. Flags: `--ca-cert <pem>` (trust this CA for the hub), `--allow-insecure-http` (plain `http://` to a loopback hub, for development). The token can also come from `KEEPNET_JOIN_TOKEN`. |
+| `run` | Connect to the hub and serve files until stopped. `--log-file <path>` appends the log to a file instead of standard error (the file is rotated to `<path>.old` at start when it's over 10 MB). Without a config file, and with `KEEPNET_HUB_URL` and `KEEPNET_JOIN_TOKEN` set, it enrolls first (see [Containers](#containers)). |
+| `install` | Set the agent up to start at login or boot: a systemd unit on Linux, a LaunchAgent on macOS, a startup task on Windows. Flags: `--dry-run`, `--system` and `--user <name>` (Linux system unit), `--service` and `--service-account <account>` (Windows service), `--allow-root`, `--binary <path>`, `--no-start`. |
+| `uninstall` | Stop the agent and remove what `install` set up; the config file stays. Flags: `--dry-run`, `--system`, `--user <name>`, `--service`. |
+| `doctor` | Check the setup and say how to fix each problem. `--json` prints the report as JSON; `--timeout <secs>` is the limit for each network step (default 10). Exits 1 if a check failed. |
+| `healthcheck` | Exit 0 when the running agent is connected or reconnecting, 1 otherwise. Reads the status file (below). Used by the container health check. |
+| `version` | Print the agent and protocol versions. |
+
+`--config <path>` (or `KEEPNET_AGENT_CONFIG`) works with every command and
+chooses the config file. [self-hosting.md](self-hosting.md#enroll-agents) shows the
+commands in use.
+
+`keepnet-agent join` writes the agent's config file with owner-only permissions.
+Default location:
 
 | OS | Path |
 | --- | --- |
 | Linux | `~/.config/keepnet/agent.toml` |
 | macOS | `~/Library/Application Support/keepnet/agent.toml` |
 | Windows | `%APPDATA%\keepnet\agent.toml` |
+| Container image | `/config/keepnet/agent.toml` |
 
-Override it with `--config <path>` or `KEEPNET_AGENT_CONFIG`.
+On Windows the file, and its folder when the agent creates it, get an
+owner-only access list that grants just your account, so other users on the
+machine can't read the credential. `doctor` checks that the file is still private
+(it accepts access for the system and for Administrators too).
 
 | Key | Meaning |
 | --- | --- |
@@ -114,9 +172,53 @@ Override it with `--config <path>` or `KEEPNET_AGENT_CONFIG`.
 | `node_id`, `node_name` | Set at enrollment. |
 | `credential` | The agent's secret. Keep the file private; revoke it from the hub's admin page if it leaks. |
 | `allow_insecure_http` | Allow `http://`/`ws://` to the hub. Only honored for loopback hub URLs (development). |
-| `ca_cert` | Extra CA certificate (PEM) to trust for the hub, e.g. a private CA. Set with `join --ca-cert`. |
+| `ca_cert` | Extra CA certificate (PEM) to trust for the hub, e.g. a private CA. Set with `join --ca-cert`. The agent stores the file's absolute path and reads it each time it connects, so keep the file where it is. |
 | `read_only_paths` | Paths the agent refuses to write under, enforced by the agent itself. |
 | `[index]` | Indexing knobs for this machine (below). `join` keeps this table when it rewrites the file. |
+
+### Environment variables
+
+| Variable | Meaning |
+| --- | --- |
+| `KEEPNET_AGENT_CONFIG` | Path of the config file (same as `--config`). |
+| `KEEPNET_HUB_URL` | With `KEEPNET_JOIN_TOKEN`: the hub to enroll with when `run` starts without a config file. |
+| `KEEPNET_JOIN_TOKEN` | The join token. Also read by `join` as a fallback for `--token`. Ignored by `run` once the config file exists, so remove it after the first start. |
+| `KEEPNET_CA_CERT` | Path of a PEM file with the CA certificate for the hub, used for that first-start enrollment (and kept in the config, like `--ca-cert`). |
+| `KEEPNET_ALLOW_INSECURE_HTTP` | `true` to allow a plain-HTTP, loopback hub for that first-start enrollment (development only). |
+| `KEEPNET_READ_ONLY_PATHS` | Extra read-only paths, as a list separated like `PATH` (`:` on Linux and macOS, `;` on Windows). They are added to `read_only_paths` from the file, so the variable can only add protection. Never written to the file. |
+| `KEEPNET_INDEX_ROOTS` | A list in the same syntax. When set and not empty it replaces `[index] roots`. Never written to the file. |
+| `RUST_LOG` | Log verbosity (`info` by default; `debug` for more). |
+
+An empty variable counts as unset. If only one of `KEEPNET_HUB_URL` and
+`KEEPNET_JOIN_TOKEN` is set and there's no config file, `run` stops and names
+the missing one.
+
+### Containers
+
+The agent image runs `keepnet-agent run` as uid and gid 10001 unless you set
+another user. It sets `KEEPNET_AGENT_CONFIG=/config/keepnet/agent.toml` and
+`HOME=/config`; `/config` is a volume, and the agent creates `/config/keepnet`
+as a private folder. Mount the folders to serve under `/data/<name>`. On first
+start, `KEEPNET_HUB_URL` and `KEEPNET_JOIN_TOKEN` enroll the agent; after that
+the config in `/config` is used and the token is ignored. The image's health
+check runs `keepnet-agent healthcheck`. See
+[self-hosting.md](self-hosting.md#storage-appliances-and-other-container-hosts)
+for a full walkthrough.
+
+### The status file
+
+While it runs, the agent writes `agent-status.json` next to its config file (so
+`/config/keepnet/agent-status.json` in the image). It holds the connection state
+(`starting`, `connected`, `disconnected`, `rejected` or `incompatible`), when that
+state began, the last error, the agent's version and process ID, an indexing
+summary, and, on macOS, whether Full Disk Access was granted. It's rewritten on
+every change and once a minute. `keepnet-agent healthcheck` and `doctor` read it:
+a file that hasn't been updated for three minutes means the agent has stopped or
+hung, and an agent that has been disconnected or starting for over five minutes,
+or that was rejected or is incompatible, is unhealthy. The file is owner-only
+and is safe to delete; the agent writes a new one.
+
+### Indexing and watching
 
 ```toml
 [index]
@@ -136,6 +238,6 @@ On Linux, each watched folder uses one inotify watch. If the kernel limit
 (`/proc/sys/fs/inotify/max_user_watches`) is reached, the admin page says so and
 the remaining folders are rescanned on a schedule; raise the limit with
 `sysctl fs.inotify.max_user_watches=524288` (and persist it in `/etc/sysctl.d/`)
-for real-time updates everywhere.
+for real-time updates everywhere. `keepnet-agent doctor` shows the current limit.
 
 Log verbosity follows `RUST_LOG` (default `info`).

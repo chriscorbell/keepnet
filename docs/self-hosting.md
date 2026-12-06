@@ -1,0 +1,858 @@
+# Self-hosting guide
+
+This guide takes you from nothing to a working Keepnet: one hub, served over
+HTTPS, and an agent on each machine whose files you want to reach. It assumes
+you're comfortable with a terminal and with Docker or systemd. Every host name
+below (`hub.example.lan`, `node-a`, `node-b`) and path (`/srv/data`) is a
+placeholder; use your own.
+
+- [What you're setting up](#what-youre-setting-up)
+- [Requirements](#requirements)
+- [Run the hub with Docker Compose](#run-the-hub-with-docker-compose)
+- [Run the hub without Docker](#run-the-hub-without-docker)
+- [HTTPS](#https)
+- [First-run setup](#first-run-setup)
+- [Enroll agents](#enroll-agents)
+- [Protecting your data](#protecting-your-data)
+- [Backups, upgrades and uninstalling](#backups-upgrades-and-uninstalling)
+- [Troubleshooting](#troubleshooting)
+
+## What you're setting up
+
+Keepnet has two parts:
+
+- The **hub** is a server. It serves the web UI, handles login, keeps the file
+  index and makes previews. You run one.
+- An **agent** runs on each machine you want to reach. It serves that machine's
+  files to the hub, with the permissions of the OS user it runs as.
+
+Agents dial out to the hub over one TLS WebSocket and listen on no ports, so a
+machine behind NAT or a host firewall works as long as it can reach the hub's
+URL. File bytes pass through the hub when you download, upload or copy.
+
+Keepnet doesn't store or sync your files. Each file stays where it is, as an
+ordinary file in an ordinary folder, and uninstalling Keepnet changes nothing on
+disk apart from `.keepnet-trash` folders.
+
+Keepnet is built for a LAN or a private VPN. Don't put the hub on the public
+internet. See [Protecting your data](#protecting-your-data) for what that means
+for the threat model.
+
+## Requirements
+
+**For the hub:**
+
+- A machine that is on whenever you want to reach your files, with Docker (and
+  the Compose plugin), or the hub binary and a way to run it as a service.
+- Disk for the data directory: the account database (small), the file index
+  (roughly 300 to 500 bytes per indexed file, so a few hundred MB for a million
+  files) and the preview cache (10 GB by default; see `preview_cache_mb` in
+  [configuration.md](configuration.md)).
+- A name for the hub that your browser and every agent can resolve, for example
+  `hub.example.lan`, and a TLS certificate for it (see [HTTPS](#https)).
+
+**For agents** (one binary each, no runtime dependencies):
+
+| Machine | Build |
+| --- | --- |
+| Linux x86_64 | `linux-x86_64` (static) |
+| Linux aarch64, including a Raspberry Pi on 64-bit Raspberry Pi OS and ARM VPS machines | `linux-aarch64` (static) |
+| macOS on Apple silicon or Intel | `macos-aarch64`, `macos-x86_64` |
+| Windows 10/11 and Server, x86_64 | `windows-x86_64.exe` |
+| A storage appliance that runs apps as containers (TrueNAS SCALE, Unraid, Synology Container Manager and similar) | the agent container image |
+
+A 32-bit operating system isn't supported.
+
+**Network:** every agent must reach the hub's HTTPS URL (the `public_url`), and
+browsers must reach it too. Nothing else needs to be open: agents accept no
+connections. The hub listens on `127.0.0.1:7340` by default (plain HTTP), which
+a reverse proxy or the VPN's TLS front end forwards to. If you use the hub's own
+TLS you'll pick the port yourself, for example 7340 or 443.
+
+## Run the hub with Docker Compose
+
+The repository's [`deploy/compose.example.yaml`](../deploy/compose.example.yaml)
+is the starting point. Copy it, then change what the comments in it point out.
+
+**Pick an image.** Each release publishes two hub images to the GitHub container
+registry, for x86_64 and aarch64 (the repository's own path, in lowercase, comes
+after `ghcr.io/`). You can also build them from a checkout (see
+[deploy/README.md](../deploy/README.md)):
+
+| Image | Previews |
+| --- | --- |
+| `standard`: `ghcr.io/<owner>/<repo>/hub:<version>` | images (including HEIC, camera RAW, TIFF and PSD), video and audio, PDF, text, code and Markdown |
+| `full`: `ghcr.io/<owner>/<repo>/hub:<version>-full` | everything in `standard`, plus Word, Excel, PowerPoint and OpenDocument files through LibreOffice (about 1 GB larger) |
+
+If a preview tool is missing, that preview type is turned off and the UI says
+so. [previews.md](previews.md) lists what each type needs.
+
+**Set the settings.** Compose passes settings as `KEEPNET_*` environment
+variables. The ones you'll almost always set:
+
+```yaml
+services:
+  keepnet-hub:
+    image: ghcr.io/<owner>/<repo>/hub:<version>   # or an image you built; see deploy/README.md
+    restart: unless-stopped
+    environment:
+      KEEPNET_PUBLIC_URL: https://hub.example.lan
+      KEEPNET_TRUST_FORWARDED_FOR: "true"   # only behind a reverse proxy
+    ports:
+      - "127.0.0.1:7340:7340"
+    volumes:
+      - keepnet-data:/data
+volumes:
+  keepnet-data:
+```
+
+`KEEPNET_PUBLIC_URL` is the address people and agents type to reach the hub. Agents
+get it in their join command, so it has to work from every machine. The full list
+of settings is in [configuration.md](configuration.md).
+
+**The data volume.** `/data` holds `keepnet.db`, `index.db` and the `previews/`
+folder. The container runs as uid and gid 10001. A named volume gets the right
+owner on its own; for a bind mount, change the owner of the host folder first:
+`chown 10001:10001 /srv/keepnet/hub`.
+
+**Create the owner account.** You can do this in the browser on first visit (see
+[First-run setup](#first-run-setup)), or from the command line before you start
+the hub:
+
+```sh
+docker compose run --rm keepnet-hub user set-password --username alice
+```
+
+**Hardware video encoding** (optional). Without it, the hub transcodes video in
+software. To use an Intel or AMD GPU, pass the render device and the host's
+render group by number, because the image doesn't know the group by name:
+
+```yaml
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "105"        # output of: stat -c %g /dev/dri/renderD128
+```
+
+[previews.md](previews.md#hardware-video) has the details.
+
+**Start it:**
+
+```sh
+docker compose up -d
+docker compose logs -f keepnet-hub
+```
+
+**Upgrade** by changing the image tag (or building a new image) and recreating the
+container: `docker compose pull && docker compose up -d`. The data volume carries
+over and the hub migrates its database on start. Take a backup first
+([Backups](#backups)).
+
+## Run the hub without Docker
+
+Each release has `keepnet-hub-<version>-linux-x86_64` and `-linux-aarch64`
+binaries and a `keepnet-web-<version>.tar.gz` with the built web UI. The hub
+binary is dynamically linked against glibc 2.28 or newer (so it can load
+pdfium). Preview tools (`ffmpeg`, `vips`, `magick`, `soffice`)
+are found on `PATH`; whichever you don't install just turns off the previews that
+need it.
+
+```sh
+sudo useradd --system --home-dir /var/lib/keepnet --shell /usr/sbin/nologin keepnet
+sudo install -m 0755 keepnet-hub-<version>-linux-x86_64 /usr/local/bin/keepnet-hub
+sudo mkdir -p /usr/local/share/keepnet /etc/keepnet
+sudo tar -xzf keepnet-web-<version>.tar.gz -C /usr/local/share/keepnet   # creates .../keepnet/web
+sudo tee /etc/keepnet/hub.toml >/dev/null <<'EOF'
+listen = "127.0.0.1:7340"
+public_url = "https://hub.example.lan"
+data_dir = "/var/lib/keepnet"
+ui_dir = "/usr/local/share/keepnet/web"
+trust_forwarded_for = true
+EOF
+sudo install -m 0644 deploy/systemd/keepnet-hub.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now keepnet-hub
+```
+
+The unit file,
+[`deploy/systemd/keepnet-hub.service`](../deploy/systemd/keepnet-hub.service),
+runs the hub as the `keepnet` user with a read-only view of the rest of the
+system, keeps its state in `/var/lib/keepnet` and has comments on the setup. If a
+hub in a unit like this uses hardware video encoding, add the `render` group to
+the unit's `SupplementaryGroups=`. To create the owner from the command line instead of the
+browser, once the service has started (so the data folder exists):
+
+```sh
+sudo -u keepnet keepnet-hub user set-password --config /etc/keepnet/hub.toml --username alice
+```
+
+## HTTPS
+
+**Serve the UI over HTTPS.** Session cookies are `Secure`, so login doesn't work
+over plain HTTP (the one exception is `http://localhost` or `http://127.0.0.1`,
+for development). Clipboard access and installing the UI as a home-screen app
+need HTTPS too. Agents check the hub's certificate, so a certificate your agents
+trust matters as much as the one your browser trusts.
+
+Pick one of three ways. Whichever you choose, `public_url` must be the
+`https://` address that browsers and agents use.
+
+### Option A: a reverse proxy
+
+Run Caddy, nginx or similar on the hub machine. It holds the certificate and
+forwards to the hub on `127.0.0.1:7340`. In every case:
+
+- **WebSocket upgrade.** Agents hold a WebSocket open to
+  `/api/agent/v1/connect`. If the proxy doesn't pass the upgrade, agents are
+  rejected or connect and drop at once.
+- **No buffering, long timeouts.** Downloads, uploads and copies stream through
+  the proxy. Buffering a file to disk or timing out a slow transfer breaks them.
+- **No request size limit.** Uploads can be as large as your files.
+- **Client addresses.** Set `KEEPNET_TRUST_FORWARDED_FOR=true` (or
+  `trust_forwarded_for = true`) so the hub's login rate limiter and audit log see
+  the real client address instead of the proxy's. The hub uses the last
+  `X-Forwarded-For` entry, which is the one your proxy appends, so only enable
+  this when the proxy is the only way to reach the hub, and bind the hub to
+  loopback as the examples do.
+
+**Caddy.** Caddy handles WebSocket upgrades and the forwarding headers on its
+own. With a public domain name it fetches certificates by itself; for a private
+name, `tls internal` uses Caddy's own CA (you then need to trust that CA on your
+browsers and give it to agents, see
+[a private CA](#a-private-ca)). Or point `tls` at your own certificate files.
+
+```caddyfile
+hub.example.lan {
+    tls internal
+    # or: tls /etc/caddy/hub.pem /etc/caddy/hub.key
+
+    reverse_proxy 127.0.0.1:7340 {
+        flush_interval -1        # stream bytes as they arrive
+    }
+}
+```
+
+**nginx.**
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name hub.example.lan;
+
+    ssl_certificate     /etc/ssl/keepnet/fullchain.pem;
+    ssl_certificate_key /etc/ssl/keepnet/hub.key;
+
+    client_max_body_size 0;          # no limit on uploads
+
+    location / {
+        proxy_pass http://127.0.0.1:7340;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # WebSocket (agents)
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+
+        # Streaming downloads and uploads
+        proxy_buffering         off;
+        proxy_request_buffering off;
+        proxy_read_timeout      1h;
+        proxy_send_timeout      1h;
+    }
+}
+```
+
+If the proxy runs in another container or on another machine, publish the hub on
+an address the proxy can reach and keep that address private.
+
+### Option B: a VPN or overlay network that provides certificates
+
+Some VPNs and overlay networks give each machine a name that resolves inside the
+network and issue a real TLS certificate for it, and can proxy HTTPS on that
+name to a local port. If yours does, point it at `http://127.0.0.1:7340` on the hub
+machine, set `public_url` to the HTTPS name it gives you, and enable
+`trust_forwarded_for` only if the proxy sets `X-Forwarded-For` (check that it
+does, and that the hub's port isn't reachable any other way). Agents trust a
+public certificate through the system trust store, so you don't need
+`--ca-cert`. Make sure the proxy passes WebSockets and doesn't buffer or time out
+long transfers; the points in Option A apply.
+
+Agents on machines outside your LAN can reach the hub the same way, as long as
+they're on the VPN.
+
+### Option C: the hub's own TLS
+
+If you have a certificate for the hub's name and no proxy, the hub can serve
+HTTPS itself. Give it a PEM certificate chain (leaf first) and a PEM private key
+(PKCS#8, PKCS#1 or SEC1):
+
+```toml
+listen = "0.0.0.0:7340"
+public_url = "https://hub.example.lan:7340"
+
+[tls]
+cert = "/etc/keepnet/hub.pem"
+key  = "/etc/keepnet/hub.key"
+```
+
+or the environment variables `KEEPNET_TLS_CERT` and `KEEPNET_TLS_KEY`. Set both
+or neither. With TLS on, `public_url` must start with `https://` or the hub
+refuses to start. Use a standard port such as 443 if you want addresses without a
+port number (binding a port below 1024 needs extra privileges; in Docker, publish
+`443:7340` instead).
+
+In Compose, mount the files read-only and set the variables:
+
+```yaml
+    environment:
+      KEEPNET_PUBLIC_URL: https://hub.example.lan:7340
+      KEEPNET_TLS_CERT: /certs/hub.pem
+      KEEPNET_TLS_KEY: /certs/hub.key
+    ports:
+      - "7340:7340"
+    volumes:
+      - keepnet-data:/data
+      - /srv/keepnet/certs:/certs:ro
+```
+
+The certificate and key must be readable by the container user (uid 10001).
+
+**Renewing.** The hub reloads the certificate and key without restarting when it
+receives `SIGHUP` (`docker kill --signal=HUP keepnet-hub`, or
+`systemctl reload keepnet-hub` with the unit file from the repository) and also
+notices on its own when either file changes (it checks every 30 seconds). A failed reload keeps the old
+certificate and logs an error, so a half-written renewal can't take the hub
+down. Connections already open keep the certificate they started with.
+
+The container image's health check, and `keepnet-hub healthcheck` when you run
+it yourself, work with TLS on: they connect on loopback and don't verify the
+certificate.
+
+### A private CA
+
+If your hub's certificate comes from a CA your machines don't already trust (a
+home-lab CA, `tls internal` in Caddy, a self-made one), you have two jobs:
+
+1. **Browsers.** Install the CA certificate in the operating system's or the
+   browser's trust store on each device you browse from.
+2. **Agents.** Give the CA certificate (PEM) to each agent when it joins, with
+   `keepnet-agent join ... --ca-cert /path/to/ca.pem`. The agent keeps the
+   absolute path in its config and reads the file each time it connects, so keep
+   the file where it is. In an agent container, mount it and set
+   `KEEPNET_CA_CERT`.
+
+You can make a small CA and a certificate for the hub with `openssl`, or use a
+tool built for the job such as `mkcert` or `step-ca`. With `openssl`:
+
+```sh
+# the CA (keep ca.key private)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+  -keyout ca.key -out ca.pem -subj "/CN=Example Keepnet CA" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+# a key and request for the hub, then the certificate signed by the CA
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout hub.key -out hub.csr -subj "/CN=hub.example.lan"
+printf 'subjectAltName=DNS:hub.example.lan\nextendedKeyUsage=serverAuth\n' > hub.ext
+openssl x509 -req -in hub.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -days 825 -extfile hub.ext -out hub.pem
+```
+
+`hub.pem` and `hub.key` are the certificate and key for the hub (`[tls]`, or a
+reverse proxy); `ca.pem` is what browsers and agents trust. The certificate must
+list the exact name in `public_url` (here `hub.example.lan`) as a
+`subjectAltName`, or both browsers and agents refuse it. To reach the hub by IP
+address, use `IP:192.0.2.10` in place of `DNS:...`, though a name is easier to
+live with.
+
+## First-run setup
+
+1. Open the hub's `public_url` in a browser. Until an owner exists, you'll see a
+   **Welcome to Keepnet** screen: choose a username and a password (at least 10
+   characters). Alternatively, create the owner from the command line with
+   `keepnet-hub user set-password` (shown above) and sign in.
+2. Go to **Admin**, find **Add a node**, optionally type a node name, and choose
+   **Create join command**. It shows a `keepnet-agent join ...` command with a
+   one-time token that is good for an hour. Run it on the machine you're adding
+   ([Enroll agents](#enroll-agents)).
+
+To set a new password later, run `keepnet-hub user set-password` again. It signs
+out every session.
+
+## Enroll agents
+
+For each machine:
+
+1. **Download the agent binary** for its platform from the release page, along
+   with `SHA256SUMS`, and check it:
+
+   ```sh
+   sha256sum -c SHA256SUMS --ignore-missing      # Linux
+   shasum -a 256 -c SHA256SUMS --ignore-missing  # macOS
+   ```
+
+   On Windows, `Get-FileHash .\keepnet-agent-<version>-windows-x86_64.exe` and
+   compare it with the line in `SHA256SUMS`. Put the binary somewhere permanent
+   (for example `~/.local/bin/keepnet-agent` on Linux, `/usr/local/bin` on
+   macOS, `%LOCALAPPDATA%\keepnet\` on Windows), rename it to `keepnet-agent`
+   (`keepnet-agent.exe` on Windows) and make it executable on Unix
+   (`chmod +x`). The service you install in step 3 runs the binary from where it
+   is, and `install` warns if it sits in a temporary-looking place such as
+   `/tmp` or a Downloads folder. The names of the files for each platform are in
+   [Requirements](#requirements).
+2. **Join the hub** with the command from the admin page:
+
+   ```sh
+   keepnet-agent join https://hub.example.lan --token kjt_...
+   ```
+
+   Add `--ca-cert /path/to/ca.pem` if the hub uses a private CA. This writes the
+   agent's config file with owner-only permissions (the default locations are in
+   [configuration.md](configuration.md#agent)).
+3. **Install it as a service** so it starts on its own:
+
+   ```sh
+   keepnet-agent install
+   ```
+
+   It needs the config file from step 2, so join first. Add `--dry-run` to see
+   exactly which files it would write and which commands it would run, without
+   changing anything. If you used `--config <path>` (or `KEEPNET_AGENT_CONFIG`) to
+   put the config somewhere else, pass the same to `install`. The sections below
+   say what it does on each OS.
+4. **Check it:**
+
+   ```sh
+   keepnet-agent doctor
+   ```
+
+   It checks the config, file permissions, the hub connection and certificate,
+   whether the agent is running and connected, and the OS-specific traps, and
+   prints a fix for each problem ([Troubleshooting](#troubleshooting)). The node
+   should show as online in the web UI within a few seconds.
+
+To try the agent without installing anything, run `keepnet-agent run` in a
+terminal.
+
+### Linux desktops and servers
+
+`keepnet-agent install` sets up a **systemd user unit**
+(`~/.config/systemd/user/keepnet-agent.service`) for the current user, enables
+it and starts it. A user unit runs only while that user is logged in unless
+*lingering* is on, so on a machine you don't log in to (a server, a Raspberry
+Pi), enable it once:
+
+```sh
+sudo loginctl enable-linger alice
+```
+
+Alternatively, install a **system unit**
+(`/etc/systemd/system/keepnet-agent.service`) that starts at boot and runs as an
+unprivileged user. Run it as root and name the user:
+
+```sh
+sudo keepnet-agent install --system --user alice
+```
+
+Enroll as that user first (run `join` as `alice`), because the unit uses
+`alice`'s config. If you leave `--user` out, it runs as the user who ran `sudo`.
+Uninstall with `keepnet-agent uninstall` for a user unit and
+`sudo keepnet-agent uninstall --system --user alice` for a system unit. Both keep
+the config file.
+
+`install` refuses to set up an agent that runs as root unless you pass
+`--allow-root`; see [Protecting your data](#protecting-your-data) for why you
+shouldn't. A unit installed by `install` runs
+`keepnet-agent run --config <your config>` with `Restart=always`.
+
+**Watch limits.** On Linux each watched folder uses one inotify watch, and the
+kernel default can be low for big trees. `doctor` reports the limit. If the
+admin page says some folders aren't watched, raise it:
+
+```sh
+echo 'fs.inotify.max_user_watches = 524288' | sudo tee /etc/sysctl.d/90-keepnet.conf
+sudo sysctl --system
+```
+
+Folders that can't be watched are rescanned on a schedule, so nothing is lost,
+only delayed.
+
+**Raspberry Pi and other aarch64 machines.** Use the `linux-aarch64` build, which is
+the same static binary family as x86_64, on 64-bit Raspberry Pi OS or any
+64-bit ARM Linux. Everything above applies. Check with `uname -m` (it prints
+`aarch64`). A hosted VPS or a machine in another location works the same way as
+long as it can reach the hub's HTTPS URL, which in practice means joining it to
+the same VPN. Make sure `public_url` is a name that resolves on that VPN, and
+that the agent trusts its certificate.
+
+### macOS
+
+`keepnet-agent install` writes a **LaunchAgent**
+(`~/Library/LaunchAgents/keepnet.agent.plist`, label `keepnet.agent`) and loads
+it, so the agent starts at login and restarts if it stops. Run it as your normal
+user, not with `sudo`: the agent has to run in your login session to use your
+Full Disk Access grant. Its log is `~/Library/Logs/keepnet-agent.log`.
+`keepnet-agent uninstall` unloads and removes it.
+
+**Gatekeeper.** A binary you downloaded in a browser carries a quarantine flag
+that makes macOS refuse to run it. Clear it before the first run:
+
+```sh
+xattr -d com.apple.quarantine ~/.local/bin/keepnet-agent
+```
+
+(A binary downloaded with `curl` has no flag.)
+
+**Full Disk Access.** macOS blocks every program from reading Desktop,
+Documents, Downloads, iCloud Drive and some other folders until you grant it.
+Without the grant, those folders look empty or return "permission denied" in
+Keepnet. To grant it:
+
+1. Open **System Settings → Privacy & Security → Full Disk Access**.
+2. Click **+**, press Cmd+Shift+G in the file picker, paste the full path of the
+   `keepnet-agent` binary the LaunchAgent runs (`keepnet-agent install` prints it),
+   and click **Open**.
+3. Make sure the switch next to `keepnet-agent` is on, then restart the agent:
+   `launchctl kickstart -k gui/$(id -u)/keepnet.agent`.
+
+Grant it to the binary the LaunchAgent runs. macOS ties the grant to the
+file, so **after an upgrade replaces the binary, grant it again** if the access
+stops working: remove the old entry, add the new file, and restart the agent.
+
+`keepnet-agent doctor` reports Full Disk Access as `full_disk_access`. The
+running agent records what it sees at startup, because a `doctor` run from
+Terminal would otherwise report Terminal's own grant instead of the agent's.
+
+### Windows
+
+`keepnet-agent install`, run in a normal (non-elevated) PowerShell or Command
+Prompt, registers a **startup task** named "Keepnet Agent" that starts the agent
+when you sign in and restarts it if it stops. The task has no console window and
+runs with standard (non-elevated) rights even if you ran `install` as
+Administrator. The agent's log is `%LOCALAPPDATA%\keepnet\agent.log` (it's
+rotated to `agent.log.old` when it passes 10 MB at a start). `install` writes the
+task definition to `%LOCALAPPDATA%\keepnet\keepnet-agent-task.xml`, and
+`keepnet-agent uninstall` removes both the task and that file.
+
+The config file is `%APPDATA%\keepnet\agent.toml`. It and its folder are created
+with an access list that grants only your account, so other users on the machine
+can't read the credential, and `doctor` flags it if that changes.
+
+**Service mode.** For a machine where nobody logs in, install a Windows service
+instead. Run an **Administrator** prompt and name a dedicated, unprivileged
+account, and give the config file's full path, because the service's account has
+a profile folder `install` can't look up:
+
+```powershell
+keepnet-agent --config C:\Users\keepnet-agent\AppData\Roaming\keepnet\agent.toml install --service --service-account .\keepnet-agent
+```
+
+Create that account first (a normal local user), enroll the agent as that user so
+the config file exists (`keepnet-agent --config <that path> join ...` works from
+any account that can write there), and give the account read (and, if you want
+changes, write) access to the folders you want to share. `install` refuses
+LocalSystem and administrator accounts unless you pass `--allow-root`.
+
+The service, named `keepnet-agent` (display name "Keepnet Agent"), starts
+automatically at boot and restarts on failure, but it is created *stopped*:
+Windows needs the account's password, and `install` never takes one on a command
+line. Open `services.msc`, double-click **Keepnet Agent**, go to the **Log On**
+tab, enter the account's password and apply it, then start the service from
+there or with `sc.exe start keepnet-agent`. The log is `agent.log` in the same
+folder as the config file. Remove the service with
+`keepnet-agent uninstall --service` (from an Administrator prompt).
+
+If Windows SmartScreen warns about a downloaded binary, choose **More info → Run
+anyway**, or unblock it first with `Unblock-File .\keepnet-agent.exe`.
+
+### Storage appliances and other container hosts
+
+TrueNAS SCALE (custom apps), Unraid, Synology Container Manager and most similar
+systems run containers but don't let you install a service on the host. For
+those, use the **agent image**, a tiny static image that contains only the agent.
+It sees only the folders you mount into it.
+
+The settings, in the order you'll want to think about them:
+
+- **Image and command.** The image's entrypoint is `/keepnet-agent` and its
+  default command is `run`. Each release publishes it as
+  `ghcr.io/<owner>/<repo>/agent:<version>` (x86_64 and aarch64), or you can build
+  it from a checkout with
+  `docker build -f deploy/agent/Dockerfile -t keepnet-agent .`.
+- **Which user.** The agent sees files as the user the container runs as, so
+  pick the uid and gid that own (or can read) the data, and add any supplementary
+  groups that grant access. In Docker and Compose that's `user: "1000:1000"` and
+  `group_add: ["545"]` (numbers, not names: the image has no `/etc/passwd` or
+  `/etc/group` to translate them). Look
+  the ids up on the host with `id <username>` and `getent group <name>`. Prefer a
+  normal user over `0:0`. Most platforms have a "user and group" setting for an
+  app, plus a field for extra groups; if yours can't add supplementary groups, put
+  the data behind a group that the container's main group already has.
+- **Which folders.** Mount only what you want to reach, under `/data/<name>`:
+  `/mnt/pool/photos:/data/photos`. Add `:ro` to a mount to make it read-only at the
+  operating system level, the strongest form of protection. To have the agent
+  itself refuse writes under a path (also useful where you can't set `:ro`), list
+  it in `KEEPNET_READ_ONLY_PATHS`, with `:` between paths: `/data/backup`.
+- **What gets indexed.** By default the agent indexes everything it can see, which
+  includes the container's own folders. Set `KEEPNET_INDEX_ROOTS=/data` (the same
+  list syntax) so the index covers only your mounts.
+- **The config volume.** Mount a volume or a host folder at `/config`. The agent
+  keeps its config, with its credential, and its status file in
+  `/config/keepnet/`. It makes that folder private to the container user. A named
+  volume works for any uid; for a host folder (a bind mount, or an app's
+  "storage" or "host path" entry) the folder must be owned by the uid the
+  container runs as. If you lose this volume the agent has to be enrolled again.
+- **Enrollment on first start.** Set `KEEPNET_HUB_URL` (for example
+  `https://hub.example.lan`) and `KEEPNET_JOIN_TOKEN` (the token from **Admin →
+  Add a node**). If there is no config yet, the agent enrolls itself at start,
+  writes `/config/keepnet/agent.toml` and carries on. Once the config exists,
+  these two variables are ignored (the log says so) and the agent never enrolls
+  again by itself, so remove `KEEPNET_JOIN_TOKEN` after the first start; the
+  token is single-use and expires in an hour anyway. If you
+  need to re-enroll, delete the config file and start the container with a fresh
+  token.
+- **Private CA.** Mount the CA certificate (for example `/certs/ca.pem`) and set
+  `KEEPNET_CA_CERT=/certs/ca.pem`. It's passed to enrollment and kept in the
+  agent's config, so the file must stay mounted.
+- **Logs and health.** `docker logs <container>` shows the log. The image has a
+  health check (`keepnet-agent healthcheck`) that reads the agent's status file:
+  the container is healthy while the agent is connected or reconnecting, and
+  unhealthy if it has stopped, was rejected by the hub, or has been unable to
+  connect for more than five minutes. The image has no shell; to run `doctor`
+  inside it, use `docker exec <container> /keepnet-agent doctor`.
+
+A Compose example, [`deploy/compose.agent.example.yaml`](../deploy/compose.agent.example.yaml),
+puts it together, including a read-only root filesystem, dropped capabilities and
+`no-new-privileges`; the essentials:
+
+```yaml
+services:
+  keepnet-agent:
+    image: ghcr.io/<owner>/<repo>/agent:<version>   # or an image you built
+    restart: unless-stopped
+    user: "1000:1000"                  # the uid:gid that owns the data
+    group_add: ["545"]                 # supplementary groups that grant access
+    environment:
+      KEEPNET_HUB_URL: https://hub.example.lan
+      KEEPNET_JOIN_TOKEN: kjt_...      # first start only; remove after it has enrolled
+      KEEPNET_INDEX_ROOTS: /data
+      KEEPNET_READ_ONLY_PATHS: /data/backup
+      # KEEPNET_CA_CERT: /certs/ca.pem
+    volumes:
+      - keepnet-agent-config:/config
+      - /srv/data/photos:/data/photos
+      - /srv/data/backup:/data/backup:ro
+      # - /srv/keepnet/certs/ca.pem:/certs/ca.pem:ro
+volumes:
+  keepnet-agent-config:
+```
+
+**Setting this up in an appliance's own UI.** Every platform labels things a
+little differently, so look for these:
+
+- *The image:* a "custom app", "container" or "image" field that takes the
+  registry path and a tag.
+- *The user:* a "run as user" and group (or "user ID" and "group ID") field, in
+  the container or security settings. Supplementary groups may be a separate
+  field, often called "additional groups". If the platform runs the container as
+  root by default, change it.
+- *Environment variables:* a list of name and value pairs, in the container or
+  environment settings. Enter each `KEEPNET_*` variable there.
+- *Folders:* a "storage", "volume" or "host path" section. Each entry maps a
+  folder on the appliance (host path) to a path in the container
+  (`/data/<name>`), usually with a read-only checkbox. Add one entry for `/config`
+  too.
+- *Network:* the container needs ordinary outgoing access to the hub, no
+  published ports, and it doesn't need host networking.
+
+Whatever the platform, the result must match the Compose file: the image, one
+user, the environment variables, the `/config` storage and one `/data/<name>`
+storage per folder.
+
+## Protecting your data
+
+**Whoever controls the hub can read and write everything the agents' users can.
+To limit that, run agents as unprivileged users, mark irreplaceable paths
+read-only in the agent config, and keep the hub off the public internet.**
+
+In practice:
+
+- **Run each agent as an ordinary user,** not root or Administrator. Keepnet
+  shows exactly what that user can see. A personal laptop's agent running as you
+  sees your files; one running as a dedicated account sees only what you give
+  that account. `install` refuses to set up an agent that would run as root or
+  Administrator (without `--allow-root`), and `doctor` warns about one.
+- **Mark irreplaceable data read-only** with `read_only_paths` in the agent's
+  config file, or `KEEPNET_READ_ONLY_PATHS` (a list separated like `PATH`: `:`
+  on Linux and macOS, `;` on Windows; the two are combined, and the variable can
+  only add protection):
+
+  ```toml
+  read_only_paths = ["/srv/data/backup", "/srv/data/photos/originals"]
+  ```
+
+  The agent refuses to write, rename, move or delete anything under those paths
+  itself, so a compromised hub can't change them. For containers, a `:ro` mount
+  adds an operating-system guarantee on top.
+- **Keep the hub private.** Run it on a LAN or a VPN. The login is hardened
+  (Argon2id, rate limiting, `Secure` and `SameSite=Strict` cookies, CSRF
+  protection) but an internet-facing deployment isn't a supported setup.
+- **Protect the hub's data and each agent's config file.** An agent's credential
+  lets whoever has it connect as that node. Config files are created owner-only;
+  `doctor` checks that they still are. Revoke a leaked credential in **Admin**.
+
+[security.md](security.md) describes the model in more detail.
+
+## Backups, upgrades and uninstalling
+
+### Backups
+
+Keepnet has no files of its own to protect: your files stay where they are, so
+back them up the way you do now. What's worth backing up is the hub's data
+directory:
+
+| Path | What | Back up? |
+| --- | --- | --- |
+| `keepnet.db` | the owner account, nodes and their credentials, settings, audit log | **yes** |
+| `index.db` | the file index (search and offline browsing) | no; agents send it again |
+| `previews/` | the preview cache | no; rebuilt on demand |
+
+A plain copy of a running SQLite database can be inconsistent, so take it with
+the hub stopped (`docker compose stop keepnet-hub`, copy, start it again), or
+make a consistent copy while it runs:
+
+```sh
+sqlite3 /path/to/data/keepnet.db ".backup '/backups/keepnet.db'"
+```
+
+Each agent's config file (`agent.toml`) holds its credential. You don't need to
+back it up (an agent that lost its config enrolls again from a new join command),
+but if you copy configs around, keep them private.
+
+### Upgrading
+
+- **The hub:** pull or build the new image and recreate the container, or replace
+  the binary and restart the service. The hub upgrades its database itself.
+- **Agents:** replace the binary and restart the agent: `systemctl --user restart
+  keepnet-agent` on Linux, `launchctl kickstart -k gui/$(id -u)/keepnet.agent` on
+  macOS (and grant Full Disk Access again if needed), restart the task or service
+  on Windows, or pull the new image and recreate the container. The config file
+  stays as it is.
+- **Compatibility:** the hub accepts agents whose protocol version is between its
+  minimum supported version and its own. An agent outside that range is refused
+  and its status says *incompatible* (`doctor` reports it as `agent_status`);
+  update the older side. Upgrade the hub first, then the agents.
+  `keepnet-agent version` prints the agent's version and protocol version.
+
+### Uninstalling
+
+On each machine, `keepnet-agent uninstall` stops the agent and removes its
+startup entry (`--system --user <name>` for a Linux system unit, `--service` for a
+Windows service; add `--dry-run` to see what it would do). It leaves the config
+file, so delete that too, and the binary. In a container, remove the container and
+its `/config` volume. Delete the node in **Admin** if you don't want it listed.
+
+Nothing on your disks changes apart from `.keepnet-trash` folders, which hold
+deleted items until they're purged. Delete them yourself if you want the space
+back.
+
+To remove the hub, stop and remove the container and delete its volume
+(`docker compose down -v`), or stop the service and delete its data directory.
+
+## Troubleshooting
+
+Start on the machine with the problem:
+
+```sh
+keepnet-agent doctor
+```
+
+It prints one line per check, tagged `[ ok ]`, `[warn]`, `[FAIL]` or `[skip]`,
+with a `Fix:` line under anything wrong that gives the exact command or setting.
+`--json` prints the same report as JSON, and `--timeout <secs>` changes the time
+limit for each network step (10 by default). It exits with 1 if any check
+failed; warnings don't change the exit code. The network checks run in order
+(`hub_dns`, `hub_tcp`, `hub_tls`, `hub_auth`) and each builds on the one before,
+so after a failure the rest are skipped: fix the first one first. The check ids
+are stable:
+
+| Check | What it looks at | Common fixes |
+| --- | --- | --- |
+| `config` | the config file exists and parses | run `keepnet-agent join` (or pass `--config` to name the file) |
+| `config_permissions` | the config file and its folder are readable only by you | run the `chmod`, `chown` or `icacls` command it prints |
+| `user` | the agent isn't running as root or Administrator (a warning if it is) | install and run it as an ordinary user |
+| `read_only_paths` | the read-only paths in the config exist | correct a typo, since a path that doesn't exist protects nothing |
+| `hub_dns` | the hub's name resolves | fix DNS or the VPN, or the URL in the config |
+| `hub_tcp` | a connection to the hub's port opens | firewall, wrong port, hub down, VPN not up |
+| `hub_tls` | the hub's certificate is trusted and covers the name | install the hub's CA or re-join with `--ca-cert`; check the certificate's name and dates, and this machine's clock |
+| `hub_auth` | the hub accepts the agent's credential, over a real WebSocket upgrade | re-enroll if the node was revoked; a 404 or a missing upgrade means a reverse proxy isn't forwarding `/api/agent/v1/connect` or isn't passing WebSockets |
+| `agent_status` | the running agent is connected (it reads the status file) | start or restart it and read its log; *rejected* means re-enroll; *incompatible* means update the agent or the hub |
+| `inotify` (Linux) | the kernel's watch limit against the folders the agent needs | raise `fs.inotify.max_user_watches` (and `max_watches` under `[index]` if it says so) |
+| `full_disk_access` (macOS) | the running agent can read protected folders | grant Full Disk Access to the binary |
+| `windows_startup` (Windows) | the startup task or the service is installed | run `keepnet-agent install` |
+
+The credential check opens the same WebSocket the agent does and closes it
+without sending the agent's greeting, so the hub never registers a second
+connection, and running `doctor` doesn't disconnect a running agent. Certificate
+validation is always on.
+
+### Logs
+
+| Where | How to read it |
+| --- | --- |
+| Linux user unit | `journalctl --user -u keepnet-agent -f` |
+| Linux system unit | `journalctl -u keepnet-agent -f` |
+| macOS | `tail -f ~/Library/Logs/keepnet-agent.log` |
+| Windows | `Get-Content $env:LOCALAPPDATA\keepnet\agent.log -Wait` |
+| Container (agent or hub) | `docker logs -f <container>` |
+| Hub on systemd | `journalctl -u keepnet-hub -f` |
+
+Set `RUST_LOG=debug` in the service's or container's environment for more
+detail; the default is `info`.
+
+### Common problems
+
+- **Login works, then you're sent back to the login page.** The browser isn't
+  keeping the `Secure` session cookie because you're on plain HTTP. Open the hub
+  over HTTPS (see [HTTPS](#https)) and make sure `public_url` is the same
+  `https://` address.
+- **The hub refuses to start with a TLS message.** With `[tls]` set,
+  `public_url` must start with `https://`, and both `cert` and `key` must exist
+  and be readable by the hub's user.
+- **The node never comes online, or `doctor` says the credential was rejected.**
+  The node was deleted or its credential revoked. Create a new join command for
+  it in **Admin** and run `keepnet-agent join` again, then restart the agent.
+- **The agent connects and drops every few seconds behind a reverse proxy.** The
+  proxy isn't passing WebSocket upgrades or has a short idle timeout. Add the
+  upgrade headers and long timeouts from [Option A](#option-a-a-reverse-proxy).
+- **Uploads or downloads stop partway.** The proxy is buffering or has a body size
+  or timeout limit. Turn off buffering and raise the limits as shown above.
+- **Everyone appears to be one client, or you're rate-limited as a group.** The hub
+  sees the proxy's address. Set `trust_forwarded_for` and have the proxy send
+  `X-Forwarded-For`.
+- **`certificate verify failed` or `unknown issuer`.** The certificate comes from a
+  CA this machine doesn't trust. Install the CA certificate in the machine's trust
+  store, or re-join with `--ca-cert`. Check the certificate also lists the exact
+  name from `public_url` and hasn't expired.
+- **Some folders aren't live-updating (Linux).** The inotify watch limit; see
+  [Linux](#linux-desktops-and-servers).
+- **Desktop, Documents or Downloads look empty (macOS).** Full Disk Access isn't
+  granted to the binary the LaunchAgent runs. See [macOS](#macos).
+- **The agent doesn't start after you log out (Linux).** A user unit stops with
+  the last session unless lingering is on: `sudo loginctl enable-linger <user>`.
+- **Nothing starts on Windows.** Check `%LOCALAPPDATA%\keepnet\agent.log`, then
+  run `keepnet-agent doctor`. For a service, make sure its Log On password is set
+  and that the account can read the folders you want to share.
+- **A container's agent can't see or write a folder.** The container's uid and
+  groups don't have access on the host. Compare `id` for the user you chose with
+  the folder's owner and mode, and add a supplementary group if needed. Remember
+  that `:ro` and `KEEPNET_READ_ONLY_PATHS` deliberately refuse writes.

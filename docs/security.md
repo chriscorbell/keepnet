@@ -3,16 +3,44 @@
 Keepnet is built for a LAN or a private VPN. Its login is hardened, but an
 internet-facing deployment isn't a supported setup.
 
-**Whoever controls the hub can read (and, once file management lands, write)
-everything the agents' users can.** To limit that:
+**Whoever controls the hub can read and write everything the agents' users can.**
+To limit that, run agents as unprivileged users, mark irreplaceable paths
+read-only in the agent config, and keep the hub off the public internet.
 
-- Run each agent as an unprivileged OS user, not root or Administrator. The agent
-  sees exactly what that user can read.
-- Mark irreplaceable paths read-only in the agent config (`read_only_paths`). The
-  agent enforces this itself, so even a compromised hub can't write there.
-- Keep the hub off the public internet, and serve it over HTTPS.
+## Limiting what the hub can reach
 
-What the hub does:
+- **Run each agent as an unprivileged OS user,** not root or Administrator. The
+  agent sees exactly what that user can read and writes only where that user can
+  write. `keepnet-agent install` sets up a user-level service by default (a
+  systemd user unit, a LaunchAgent, a per-user startup task); a Linux system unit
+  needs `--user <name>` and runs as that user; and `install` refuses to set up an
+  agent that would run as root or Administrator unless you pass `--allow-root`.
+  `keepnet-agent doctor` flags an agent running as root or Administrator
+  (check `user`). On Windows service mode, use a dedicated account that has access
+  only to the folders you want to share.
+- **Mark irreplaceable paths read-only** with `read_only_paths` in the agent
+  config. The agent enforces this itself: it refuses to write, rename, move or
+  delete anything under those paths, so even a compromised hub can't change them.
+  `KEEPNET_READ_ONLY_PATHS` adds more paths (a `PATH`-style list: `:` on Linux
+  and macOS, `;` on Windows). The variable is combined with the file's list, so
+  the environment can only add protection, never remove it. `doctor` checks the
+  paths (check `read_only_paths`).
+- **In a container, the container is the boundary.** The agent image sees only
+  the folders you mount into it, as the uid and groups you choose with `user:` and
+  `group_add` (or your appliance's user and group settings). Mount folders with
+  `:ro` for protection the operating system enforces, in addition to
+  `KEEPNET_READ_ONLY_PATHS`. Don't run the container as root.
+- **Keep the hub off the public internet.** Run it on a LAN or a private VPN.
+
+## HTTPS
+
+Serve the hub over HTTPS, either from a reverse proxy or a VPN that provides
+certificates, or from the hub itself with `[tls]` (a certificate and key you
+supply, reloaded without a restart; see [configuration.md](configuration.md#https)).
+With TLS on, the hub insists on an `https://` `public_url`, and session cookies
+carry `Secure`. [self-hosting.md](self-hosting.md#https) covers the options.
+
+## What the hub does
 
 - One owner account. Passwords are hashed with Argon2id. Failed logins are
   rate-limited per client and per username with increasing delays.
@@ -30,3 +58,23 @@ What the hub does:
   run script in the hub's origin (HTML, SVG, XML, JavaScript) are always downloaded,
   never rendered inline.
 - Logins, enrollment and node changes are recorded in an audit log.
+- The hub image runs as a non-root user (uid 10001). The Compose example also drops
+  all capabilities, sets `no-new-privileges` and uses a read-only root filesystem.
+
+## What the agent protects
+
+- **The credential.** It lives in the agent's config file, which is created
+  owner-only: mode 0600 in a 0700 folder on Linux and macOS, and on Windows an
+  access list that grants only the owner's account. The status file
+  (`agent-status.json`) is private the same way. `keepnet-agent doctor` checks the
+  permissions (`config_permissions`) and prints the exact command to fix them. If
+  you suspect a credential leaked, revoke the node in the admin page and enroll
+  it again.
+- **`doctor` doesn't disturb a running agent.** Its credential check asks the hub
+  to verify the credential without opening a second agent connection, so the
+  running agent isn't replaced or disconnected.
+- **No listening ports.** Agents dial out. There is nothing to reach on a machine
+  running only an agent.
+- **Enrollment is single-use.** A join token is valid for an hour and works once.
+  In a container, `KEEPNET_JOIN_TOKEN` is used only when there's no config file;
+  once the agent is enrolled the variable is ignored, and you should remove it.

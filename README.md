@@ -24,6 +24,10 @@ it, as an ordinary file in an ordinary folder.
 Keepnet is built for a LAN or a private VPN. It is not meant to face the public
 internet.
 
+**To set it up, start with the [self-hosting guide](docs/self-hosting.md):** run the
+hub, put HTTPS in front of it, enroll agents on Linux, macOS, Windows and storage
+appliances, and keep your data safe.
+
 ## Status
 
 Early development. Working today (milestones M0 through M3):
@@ -52,9 +56,14 @@ Early development. Working today (milestones M0 through M3):
   [docs/previews.md](docs/previews.md)
 - Hub container images (`standard` and `full`) with the preview tools included, see
   [deploy/README.md](deploy/README.md)
+- Packaging and self-hosting (M6a): `keepnet-agent install` and `uninstall` for
+  systemd, launchd and Windows, `keepnet-agent doctor` to diagnose a setup, an agent
+  container image for storage appliances that run apps as containers, the hub's own
+  TLS with a certificate you supply, release builds for Linux, macOS and Windows, and
+  a [self-hosting guide](docs/self-hosting.md)
 
-Planned: file management with trash, verified transfers between nodes, the
-agent's service install and container image, and a self-hosting guide.
+Planned: file management with trash, verified transfers between nodes, a phone
+layout pass and performance checks against the targets in the spec.
 
 ## Repository layout
 
@@ -64,8 +73,8 @@ crates/keepnet-proto    shared types and the versioned wire protocol; generates 
 crates/keepnet-agent    agent binary
 crates/keepnet-hub      hub binary (HTTP API, agent connections, file relay)
 web/                    React + TypeScript UI (pnpm, Vite), built to static files the hub serves
-deploy/                 hub container images (Dockerfile, Compose example), service templates
-docs/                   configuration reference, previews, protocol notes, security model
+deploy/                 hub and agent container images, Compose examples, service templates
+docs/                   self-hosting guide, configuration reference, previews, protocol notes, security model
 scripts/                dev.sh (local hub + two agents), check.sh (every check), check-previews.sh (tool tests in a container)
 ```
 
@@ -154,12 +163,16 @@ cargo build --release
 ```
 
 Open the hub, go to **Admin**, add a node, and run the join command it shows on that
-machine, then start the agent:
+machine. Then start the agent, or install it as a service that starts at login or
+boot, and check the setup:
 
 ```sh
 keepnet-agent join https://hub.example.lan --token kjt_...
-keepnet-agent run
+keepnet-agent run                  # or: keepnet-agent install
+keepnet-agent doctor
 ```
+
+The [self-hosting guide](docs/self-hosting.md) covers each OS in detail.
 
 ## Running it in a container
 
@@ -175,6 +188,11 @@ Use `--target full` for an image that adds LibreOffice for Office previews.
 [deploy/README.md](deploy/README.md) has the details and a Compose example, and
 [docs/previews.md](docs/previews.md) covers hardware video encoding (it needs
 `--device /dev/dri` plus the host's render group ID).
+
+For a complete walkthrough (hub, HTTPS, agents on every OS, backups and
+troubleshooting) see [docs/self-hosting.md](docs/self-hosting.md). The agent also
+ships as a container image for storage appliances; see the guide and
+[deploy/README.md](deploy/README.md).
 
 See [docs/configuration.md](docs/configuration.md) for every setting,
 [docs/previews.md](docs/previews.md) for how previews work and what they need, and
