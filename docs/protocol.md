@@ -254,7 +254,7 @@ item), with `write` requests:
 | `receive_status` | A stage file's length. | `receive_state` or `not_found` |
 | `receive_meta` | Sets the mtime and (Unix) permission bits of an entry in the stage. | `ack` |
 | `receive_discard` | Removes a stage file that failed verification. | `ack` |
-| `receive_finish` | Like `upload_finish`: applies the conflict mode, sets the item's mtime and permissions, and renames the stage into place without overwriting. Repeating it is safe: if the stage is gone because an earlier finish already moved it, the answer is `done` with that copy (the target name, or for `keep_both` a numbered name, holding an item of the same kind, size and mtime as the request); otherwise `not_found`, naming the stage. | `done`, `conflict` or `skipped` |
+| `receive_finish` | Like `upload_finish`: applies the conflict mode, sets the item's mtime and permissions, and renames the stage into place without overwriting. Repeating it is safe while the agent keeps running: when it renames a stage into place the agent remembers a receipt for the `receive_id` (the final path and the identity of the file or folder: device and inode on Unix), and if the stage is gone a repeated finish is answered `done` with that copy, but only if the receipt is for the same target and the entry at its path is still that very file or folder (not replaced, not a link). The agent never guesses from names, sizes or times, so an unrelated item with the same name is never claimed, in any conflict mode. Receipts are kept in memory for a day (at most a few thousand, oldest dropped) and dropped by `receive_abort` and by a new `receive_open` under the same id; an agent restart forgets them. Without a matching receipt the answer is `not_found`, naming the stage. | `done`, `conflict` or `skipped` |
 | `receive_abort` | Removes the stage. | `ack` |
 
 How the hub copies one file: it asks the source for a hashed `read` from the
@@ -287,10 +287,13 @@ The hub saves a job's progress as it goes, and one fact before it matters: befor
 sending `receive_finish` it records that the item is *finishing*, and it records the
 answer (the final `dest`, the stage gone) in a single write right after. After a
 crash, a lost reply, a pause or a restart, an item that is finishing asks again (the
-agent answers a repeated finish with the copy it made), and an item with a recorded
+agent answers a repeated finish from the receipt it kept, as above), and an item with a recorded
 `dest` is never reopened: it goes straight to its last step (a move trashing its
 source). A stage the hub finds missing or empty where files were already verified
-is copied again from the start.
+is copied again from the start. So is an item whose finish the agent no
+longer remembers (it answers `not_found`, for instance after an agent restart): the
+hub never assumes a copy it cannot confirm, and the item fails with a retry hint
+rather than trashing a move's source.
 
 ## Compatibility
 

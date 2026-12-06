@@ -53,6 +53,7 @@ impl Env {
                 roots_only: true,
             },
             uploads: UploadLocks::default(),
+            receipts: Default::default(),
         });
         let hub = FakeHub::start(CRED).await;
         let endpoints = hub.endpoints();
@@ -726,6 +727,7 @@ async fn replace_that_cant_trash_changes_nothing() {
             roots_only: true,
         },
         uploads: UploadLocks::default(),
+        receipts: Default::default(),
     });
     let env = Env { ctx, ..env };
     std::fs::write(env.root.join("a.txt"), b"old").unwrap();
@@ -1209,6 +1211,40 @@ async fn a_new_file_can_be_created_in_a_folder_stamped_read_only() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn a_read_only_destination_folder_stays_read_only_and_refuses_the_copy() {
+    let env = Env::new().await;
+    let archive = env.root.join("archive");
+    std::fs::create_dir(&archive).unwrap();
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Not for root: it writes anywhere, so there is nothing to refuse.
+    let probe = archive.join("probe");
+    let writable = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    if !writable {
+        let err = env
+            .open("archive/f.txt", EntryKind::File, 4, ConflictMode::Ask)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied, "{}", err.message);
+        let err = env
+            .open("archive/d", EntryKind::Dir, 0, ConflictMode::Ask)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied, "{}", err.message);
+        // A chunk and a discard for a stage that can't exist there don't
+        // loosen the folder either.
+        let _ = env.chunk("archive/f.txt", "", "t", 0, 4).await;
+        let _ = env.discard("archive/f.txt", "").await;
+        assert_eq!(
+            std::fs::metadata(&archive).unwrap().permissions().mode() & 0o7777,
+            0o555
+        );
+        assert!(std::fs::read_dir(&archive).unwrap().next().is_none());
+    }
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 // --- Finishing twice ----------------------------------------------------------
 
 #[tokio::test]
@@ -1307,46 +1343,186 @@ async fn a_replayed_folder_finish_finds_the_folder() {
     assert_eq!(second.kind, EntryKind::Dir);
 }
 
+/// Finishes a 4-byte file `name` with a fixed mtime; the stage is gone after.
+async fn finish_a_file(env: &Env, name: &str, mode: ConflictMode) -> keepnet_proto::FileEntry {
+    env.open(name, EntryKind::File, 4, mode).await.unwrap();
+    env.hub.offer("t", Offer::Bytes(b"data".to_vec()));
+    hashed(env.chunk(name, "", "t", 0, 4).await);
+    done(
+        env.finish_with(name, 4, Some(1_500_000_000_000), None, mode)
+            .await,
+    )
+}
+
+fn set_mtime_ms(path: &std::path::Path, ms: u64) {
+    let file = std::fs::File::open(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(ms))
+        .unwrap();
+}
+
 #[tokio::test]
-async fn a_finish_without_a_stage_or_a_matching_copy_is_not_found() {
+async fn a_finish_without_a_stage_or_a_receipt_is_not_found_in_every_mode() {
     let env = Env::new().await;
-    // Something else with the name: other size, other mtime.
-    std::fs::write(env.root.join("f.txt"), b"other").unwrap();
-    let err = env
-        .finish_with(
-            "f.txt",
+    for mode in [
+        ConflictMode::Ask,
+        ConflictMode::Skip,
+        ConflictMode::Replace,
+        ConflictMode::KeepBoth,
+    ] {
+        // The user's own file with the request's size and mtime (a `cp -p`
+        // of the source, say) is not this agent's copy.
+        let name = format!("{mode:?}.txt");
+        std::fs::write(env.root.join(&name), b"data").unwrap();
+        set_mtime_ms(&env.root.join(&name), 1_500_000_000_000);
+        let err = env
+            .finish_with(&name, 4, Some(1_500_000_000_000), None, mode)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound, "{mode:?}");
+        assert!(err.message.contains("stage"), "{}", err.message);
+        // The same for an old folder with the same mtime, and for the
+        // numbered name `keep_both` would have picked.
+        let dir = format!("{mode:?}-dir");
+        std::fs::create_dir(env.root.join(&dir)).unwrap();
+        set_mtime_ms(&env.root.join(&dir), 1_400_000_000_000);
+        assert_eq!(
+            code(
+                env.finish_with(&dir, 0, Some(1_400_000_000_000), None, mode)
+                    .await
+            ),
+            ErrorCode::NotFound,
+            "{mode:?}"
+        );
+        let numbered = format!("{mode:?}-n.txt");
+        std::fs::write(env.root.join(format!("{mode:?}-n (2).txt")), b"data").unwrap();
+        set_mtime_ms(
+            &env.root.join(format!("{mode:?}-n (2).txt")),
+            1_500_000_000_000,
+        );
+        assert_eq!(
+            code(
+                env.finish_with(&numbered, 4, Some(1_500_000_000_000), None, mode)
+                    .await
+            ),
+            ErrorCode::NotFound,
+            "{mode:?}"
+        );
+    }
+    // Nothing was touched.
+    assert_eq!(std::fs::read(env.root.join("Ask.txt")).unwrap(), b"data");
+}
+
+#[tokio::test]
+async fn a_replayed_finish_is_answered_with_the_receipts_numbered_name() {
+    let env = Env::new().await;
+    std::fs::write(env.root.join("a.txt"), b"old!").unwrap();
+    let first = finish_a_file(&env, "a.txt", ConflictMode::KeepBoth).await;
+    assert_eq!(first.name, "a (1).txt");
+    // The user's own `a (2).txt` with the same size and mtime lies around:
+    // the copy is `a (1).txt`, whatever else looks like it.
+    std::fs::write(env.root.join("a (2).txt"), b"data").unwrap();
+    set_mtime_ms(&env.root.join("a (2).txt"), 1_500_000_000_000);
+    let second = done(
+        env.finish_with(
+            "a.txt",
             4,
             Some(1_500_000_000_000),
             None,
-            ConflictMode::Replace,
+            ConflictMode::KeepBoth,
         )
+        .await,
+    );
+    assert_eq!(second.path, first.path);
+    assert_eq!(second.name, "a (1).txt");
+}
+
+#[tokio::test]
+async fn a_replayed_finish_for_another_target_is_not_found() {
+    let env = Env::new().await;
+    finish_a_file(&env, "a.txt", ConflictMode::Ask).await;
+    assert_eq!(
+        code(
+            env.finish_with("b.txt", 4, Some(1_500_000_000_000), None, ConflictMode::Ask)
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+}
+
+#[tokio::test]
+async fn a_replayed_finish_is_not_found_once_the_copy_was_replaced() {
+    let env = Env::new().await;
+    // A file: the copy is moved away and another file with the same size and
+    // mtime takes its name.
+    finish_a_file(&env, "f.txt", ConflictMode::Ask).await;
+    std::fs::rename(env.root.join("f.txt"), env.root.join("kept.txt")).unwrap();
+    std::fs::write(env.root.join("f.txt"), b"data").unwrap();
+    set_mtime_ms(&env.root.join("f.txt"), 1_500_000_000_000);
+    assert_eq!(
+        code(
+            env.finish_with("f.txt", 4, Some(1_500_000_000_000), None, ConflictMode::Ask)
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+    // A folder: replaced by an older folder with the same mtime.
+    env.open("d", EntryKind::Dir, 0, ConflictMode::Ask)
         .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::NotFound);
-    assert!(err.message.contains("stage"), "{}", err.message);
-    // Same size but another mtime.
-    std::fs::write(env.root.join("g.txt"), b"data").unwrap();
+        .unwrap();
+    env.hub.offer("x", Offer::Bytes(b"x".to_vec()));
+    hashed(env.chunk("d", "x", "x", 0, 1).await);
+    done(
+        env.finish_with("d", 0, Some(1_400_000_000_000), None, ConflictMode::Ask)
+            .await,
+    );
+    std::fs::rename(env.root.join("d"), env.root.join("d-kept")).unwrap();
+    std::fs::create_dir(env.root.join("d")).unwrap();
+    set_mtime_ms(&env.root.join("d"), 1_400_000_000_000);
     assert_eq!(
         code(
-            env.finish_with("g.txt", 4, Some(1), None, ConflictMode::Ask)
+            env.finish_with("d", 0, Some(1_400_000_000_000), None, ConflictMode::Ask)
                 .await
         ),
         ErrorCode::NotFound
     );
-    // With nothing to tell it apart, an existing empty name doesn't count.
-    std::fs::write(env.root.join("e.txt"), b"").unwrap();
-    assert_eq!(
-        code(env.finish("e.txt", 0, ConflictMode::Ask).await),
-        ErrorCode::NotFound
-    );
-    // And a keep_both finish never claims an unrelated numbered name.
+    // And a link at the name is no copy either.
+    std::fs::remove_dir(env.root.join("d")).unwrap();
+    std::os::unix::fs::symlink(env.root.join("d-kept"), env.root.join("d")).unwrap();
     assert_eq!(
         code(
-            env.finish_with("zzz", 4, Some(5), None, ConflictMode::KeepBoth)
+            env.finish_with("d", 0, Some(1_400_000_000_000), None, ConflictMode::Ask)
                 .await
         ),
         ErrorCode::NotFound
     );
+}
+
+#[tokio::test]
+async fn an_abort_drops_the_receipt_of_a_finished_copy() {
+    let env = Env::new().await;
+    finish_a_file(&env, "f.txt", ConflictMode::Ask).await;
+    assert_eq!(env.ctx.receipts.len(), 1);
+    ack(env.abort("f.txt").await);
+    assert_eq!(env.ctx.receipts.len(), 0);
+    // The copy stays; only the agent's memory of it is gone.
+    assert_eq!(std::fs::read(env.root.join("f.txt")).unwrap(), b"data");
+    assert_eq!(
+        code(
+            env.finish_with("f.txt", 4, Some(1_500_000_000_000), None, ConflictMode::Ask)
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+}
+
+#[tokio::test]
+async fn a_new_stage_under_the_same_id_drops_the_old_receipt() {
+    let env = Env::new().await;
+    finish_a_file(&env, "f.txt", ConflictMode::Ask).await;
+    env.open("g.txt", EntryKind::File, 4, ConflictMode::Ask)
+        .await
+        .unwrap();
+    assert_eq!(env.ctx.receipts.len(), 0);
 }
 
 // --- Cancelled requests ---------------------------------------------------------

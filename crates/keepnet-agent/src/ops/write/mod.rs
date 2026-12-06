@@ -22,6 +22,7 @@ pub mod conflict;
 pub mod copy;
 pub mod fsutil;
 pub mod guard;
+pub mod receipt;
 pub mod receive;
 pub mod trash;
 pub mod upload;
@@ -47,6 +48,9 @@ pub struct WriteCtx {
     pub guard: guard::WriteGuard,
     pub trash: trash::TrashConfig,
     pub uploads: upload::UploadLocks,
+    /// Finished copies from other nodes, shared by every connection of the
+    /// process (see [`receipt`]).
+    pub receipts: Arc<receipt::Receipts>,
 }
 
 impl WriteCtx {
@@ -62,6 +66,7 @@ impl WriteCtx {
                 roots_only: cfg.trash_roots_only,
             },
             uploads: upload::UploadLocks::default(),
+            receipts: receipt::Receipts::process_wide(),
         })
     }
 

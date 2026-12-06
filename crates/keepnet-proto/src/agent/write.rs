@@ -264,13 +264,18 @@ pub enum WriteRequest {
     /// overwriting. Answers [`WriteResponse::Done`], or `Conflict` /
     /// `Skipped` (the stage stays for `conflict` and is removed for `skip`).
     ///
-    /// Idempotent: when the stage is gone because an earlier finish already
-    /// moved it (the reply was lost, or the hub crashed before it wrote the
-    /// answer down), the agent looks for its own finished copy (the target
-    /// name, and for `keep_both` the numbered names it would have picked)
-    /// holding an item of the same kind, size (files) and `mtime_ms` as this
-    /// request, and answers `Done` with it. Without such a copy the answer is
-    /// `not_found`, naming the stage.
+    /// Idempotent while the agent process lives: when the stage is gone
+    /// because an earlier finish already moved it (the reply was lost, or the
+    /// hub crashed before it wrote the answer down), the agent answers `Done`
+    /// from the receipt that finish left, keyed by `receive_id`. It does so
+    /// only if the receipt is for this `path` and the entry it names (the
+    /// target, or the numbered name `keep_both` picked) is still the very
+    /// file or folder that was renamed into place. The agent never guesses
+    /// from names, sizes or times, so an unrelated item with the same name is
+    /// never claimed. Receipts are kept in memory (a day, the last few
+    /// thousand) and dropped by `ReceiveAbort`; after an agent restart, or
+    /// without a matching receipt, the answer is `not_found`, naming the
+    /// stage.
     ReceiveFinish {
         receive_id: String,
         path: String,

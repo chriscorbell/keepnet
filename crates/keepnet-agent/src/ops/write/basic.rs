@@ -115,6 +115,7 @@ mod tests {
             guard: WriteGuard::with_case(&ro, false).unwrap(),
             trash: TrashConfig::default(),
             uploads: UploadLocks::default(),
+            receipts: Default::default(),
         }
     }
 

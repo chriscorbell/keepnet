@@ -828,6 +828,7 @@ mod tests {
                 roots_only: true,
             },
             uploads: UploadLocks::default(),
+            receipts: Default::default(),
         }
     }
 
@@ -1195,6 +1196,7 @@ mod tests {
                 roots_only: true,
             },
             uploads: UploadLocks::default(),
+            receipts: Default::default(),
         }
     }
 

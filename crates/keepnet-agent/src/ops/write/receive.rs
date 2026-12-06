@@ -12,6 +12,7 @@
 use super::conflict::{self, Target};
 use super::fsutil::{entry_for, remove_tree, rename_noreplace, set_mtime, sync_dir};
 use super::guard::{self, Checked};
+use super::receipt::{Identity, Receipt};
 use super::upload::{
     Puller, create_parents, invalid, open_partial, partial_error, pull_into, pull_url,
 };
@@ -211,14 +212,18 @@ fn is_link(native: &Path) -> bool {
     std::fs::symlink_metadata(native).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// Opens a file of the stage for reading and writing. `ReceiveMeta` and
-/// `ReceiveFinish` may already have copied the source's permissions onto it
-/// (a read-only file, a folder without write access), so a refusal is met by
-/// giving the owner write access back, once: the next `ReceiveMeta` or
-/// `ReceiveFinish` sets the real mode again.
-fn open_stage_file(native: &Path, create: bool) -> io::Result<std::fs::File> {
+/// Opens a file of the stage (`stage_root` is the stage itself) for reading
+/// and writing. `ReceiveMeta` and `ReceiveFinish` may already have copied the
+/// source's permissions onto it (a read-only file, a folder without write
+/// access), so a refusal is met by giving the owner write access back, once:
+/// the next `ReceiveMeta` or `ReceiveFinish` sets the real mode again. Only
+/// entries of the stage are ever loosened (see [`make_owner_writable`]).
+fn open_stage_file(stage_root: &Path, native: &Path, create: bool) -> io::Result<std::fs::File> {
     match open_partial(native, create) {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && make_owner_writable(native) => {
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && make_owner_writable(stage_root, native) =>
+        {
             open_partial(native, create)
         }
         other => other,
@@ -226,9 +231,13 @@ fn open_stage_file(native: &Path, create: bool) -> io::Result<std::fs::File> {
 }
 
 /// Gives the owner write access to `native` (or, if it doesn't exist yet,
-/// to the folder it would be created in). Whether anything changed.
+/// to the folder it would be created in), but only when that entry is the
+/// stage itself or inside it. A file item's stage sits in the user's own
+/// folder: that folder, and anything else outside the stage, keeps whatever
+/// permissions the user gave it, and the open stays refused. Whether
+/// anything changed.
 #[cfg(unix)]
-fn make_owner_writable(native: &Path) -> bool {
+fn make_owner_writable(stage_root: &Path, native: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let target = if std::fs::symlink_metadata(native).is_ok() {
         native
@@ -237,6 +246,9 @@ fn make_owner_writable(native: &Path) -> bool {
     } else {
         return false;
     };
+    if !target.starts_with(stage_root) {
+        return false;
+    }
     let Ok(meta) = std::fs::symlink_metadata(target) else {
         return false;
     };
@@ -250,7 +262,7 @@ fn make_owner_writable(native: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn make_owner_writable(_native: &Path) -> bool {
+fn make_owner_writable(_stage_root: &Path, _native: &Path) -> bool {
     false
 }
 
@@ -326,6 +338,9 @@ async fn open(
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_error(&e, &target.wire)),
         }
+        // A stage starts again under this id: an older finish it left a
+        // receipt for is not what a later finish means.
+        ctx.receipts.forget(&id);
         let created = create_parents(target)?;
         let offset = match kind {
             EntryKind::Dir => {
@@ -333,7 +348,7 @@ async fn open(
                 0
             }
             _ => {
-                let file = open_stage_file(&stage.native, true)
+                let file = open_stage_file(&stage.native, &stage.native, true)
                     .map_err(|e| partial_error(&e, &target.wire))?;
                 let len = file
                     .metadata()
@@ -463,12 +478,12 @@ async fn chunk(
             match open_stage_readonly(&native) {
                 // An empty file of a folder item is made right here.
                 Err(e) if e.kind() == io::ErrorKind::NotFound && !rel.is_empty() => {
-                    open_stage_file(&native, true)
+                    open_stage_file(&stage.native, &native, true)
                 }
                 other => other,
             }
         } else {
-            open_stage_file(&native, !rel.is_empty())
+            open_stage_file(&stage.native, &native, !rel.is_empty())
         }
         .map_err(|e| partial_error(&e, &shown))?;
         let len = file.metadata().map_err(|e| io_error(&e, &shown))?.len();
@@ -630,7 +645,7 @@ async fn discard(
         if rel.is_empty() {
             // A file item's stage goes back to nothing; a folder has no
             // single file to discard.
-            return match open_stage_file(&native, false) {
+            return match open_stage_file(&stage.native, &native, false) {
                 Ok(file) => file
                     .set_len(0)
                     .map(|()| WriteResponse::Ack)
@@ -694,13 +709,14 @@ async fn finish(
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // A finish the agent already carried out (the reply was
                 // lost, or the hub crashed before it wrote the result down)
-                // finds the stage gone: answer with the copy it made.
-                return match finished_copy(&ctx, target, size, mtime_ms, conflict_mode, &work)? {
+                // finds the stage gone: answer with the copy it made, if
+                // its receipt says so and that copy is still there.
+                return match finished_copy(&ctx, &id, target)? {
                     Some(entry) => Ok(WriteResponse::Done { entry }),
                     None => Err(ErrorBody::new(
                         ErrorCode::NotFound,
                         format!(
-                            "the receive stage for {} is gone and no finished copy was found",
+                            "the receive stage for {} is gone and this agent has no record of a finished copy",
                             target.wire
                         ),
                     )),
@@ -746,6 +762,21 @@ async fn finish(
                         if let Some(parent) = native.parent() {
                             let _ = sync_dir(parent);
                         }
+                        // The receipt a replayed finish is answered from.
+                        if let Some(identity) = std::fs::symlink_metadata(&native)
+                            .ok()
+                            .and_then(|m| Identity::of(&m))
+                        {
+                            ctx.receipts.record(
+                                &id,
+                                Receipt::new(
+                                    target.wire.clone(),
+                                    wire.clone(),
+                                    native.clone(),
+                                    identity,
+                                ),
+                            );
+                        }
                         let entry = entry_for(&native, &wire)?;
                         return Ok(WriteResponse::Done { entry });
                     }
@@ -763,68 +794,24 @@ async fn finish(
     .await
 }
 
-/// How many numbered names `keep_both` could have used that
-/// [`finished_copy`] looks at.
-const REPLAY_NUMBERED: u32 = 1_000;
-
 /// The item a `ReceiveFinish` already put in place, found again after its
-/// stage is gone: the target name, and for `keep_both` the numbered names
-/// the agent would have picked. It must look like what the request
-/// describes: a file of `size` bytes, or (size 0) a folder or empty file,
-/// with the request's mtime. Without an mtime only a file with bytes can be
-/// told apart from an unrelated item, so nothing else matches.
+/// stage is gone. Only the receipt that finish left counts: it must be for
+/// this receive and this target, and the entry at the path it names must
+/// still be the very file or folder that was renamed into place (not
+/// replaced by another, not a link). Nothing else is guessed from names,
+/// sizes or times, in any conflict mode.
 fn finished_copy(
     ctx: &WriteCtx,
+    receive_id: &str,
     target: &Checked,
-    size: u64,
-    mtime_ms: Option<i64>,
-    conflict_mode: ConflictMode,
-    work: &Work,
 ) -> Result<Option<keepnet_proto::FileEntry>, ErrorBody> {
-    if mtime_ms.is_none() && size == 0 {
+    let Some(receipt) = ctx.receipts.get(receive_id) else {
+        return Ok(None);
+    };
+    if receipt.requested != target.wire || !receipt.still_holds() {
         return Ok(None);
     }
-    let matches = |entry: &keepnet_proto::FileEntry| {
-        let shape = match entry.kind {
-            EntryKind::File => entry.size == size,
-            EntryKind::Dir => size == 0,
-            _ => false,
-        };
-        shape && mtime_ms.is_none_or(|ms| entry.mtime_ms == Some(ms))
-    };
-    let look = |checked: &Checked| -> Result<Option<keepnet_proto::FileEntry>, ErrorBody> {
-        match std::fs::symlink_metadata(&checked.native) {
-            Ok(_) => {
-                let entry = entry_for(&checked.native, &checked.wire)?;
-                Ok(matches(&entry).then_some(entry))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io_error(&e, &checked.wire)),
-        }
-    };
-    if let Some(entry) = look(target)? {
-        return Ok(Some(entry));
-    }
-    if conflict_mode != ConflictMode::KeepBoth {
-        return Ok(None);
-    }
-    let name = path::file_name(&target.wire);
-    let parent = path::parent(&target.wire).unwrap_or("/");
-    // A folder keeps its whole name when numbered; a file doesn't.
-    let kinds: &[bool] = if size == 0 { &[false, true] } else { &[false] };
-    for n in 1..=REPLAY_NUMBERED {
-        work.check()?;
-        for &is_dir in kinds {
-            let wire = path::join(parent, &names::numbered_name(name, n, is_dir));
-            let Ok(checked) = ctx.guard.check(&wire) else {
-                continue;
-            };
-            if let Some(entry) = look(&checked)? {
-                return Ok(Some(entry));
-            }
-        }
-    }
-    Ok(None)
+    entry_for(&receipt.native, &receipt.wire).map(Some)
 }
 
 /// fsyncs every folder of the stage (not the files: they were synced when
@@ -863,6 +850,8 @@ async fn abort(
     blocking(move || {
         let stage = Stage::of(&ctx, &id, &wire)?;
         remove_stage(&stage.native, &work)?;
+        // The hub is done with this receive: no replay will come.
+        ctx.receipts.forget(&id);
         Ok(WriteResponse::Ack)
     })
     .await
