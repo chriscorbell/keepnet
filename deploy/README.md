@@ -17,6 +17,11 @@ the right one for the machine it runs on (and `--dry-run` shows what it would
 do). The copies here are references, with placeholder user names and paths.
 `keepnet-agent doctor` checks the result.
 
+Every release also ships these files as `keepnet-deploy-<version>.tar.gz` (the
+folder inside is `deploy/`), for setups without a checkout of the repository: the
+non-Docker hub setup below needs `systemd/keepnet-hub.service`, and the Compose
+examples need an `image:` line in place of their `build:` section.
+
 Run `scripts/release.sh` for the release binaries, `scripts/check-containers.sh`
 to build both images and run them against each other (a hub with its own HTTPS
 and an agent that enrolls from environment variables), and
@@ -164,7 +169,8 @@ tags for the Office-capable hub) and `.../agent`.
   --token <token>` and `keepnet-agent install` (systemd user unit on Linux, a
   LaunchAgent on macOS, a startup task or a Windows service on Windows). The
   unit, plist and task files above are what `install` writes.
-- **Hub:** `systemd/keepnet-hub.service` is a system unit with the setup steps in
-  its header: a `keepnet` user, the binary, the web bundle from the release, a
-  config file. The glibc binary loads pdfium and finds ffmpeg and friends on
+- **Hub:** `systemd/keepnet-hub.service` (in the release's
+  `keepnet-deploy-<version>.tar.gz`, or this repository) is a system unit with the
+  setup steps in its header: a `keepnet` user, the binary, the web bundle from
+  the release, a config file. The glibc binary loads pdfium and finds ffmpeg and friends on
   `PATH`, so install the tools you want previews from.

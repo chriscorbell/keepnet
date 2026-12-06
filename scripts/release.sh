@@ -8,6 +8,8 @@
 #   keepnet-hub-<version>-linux-x86_64          dynamic glibc 2.28+ (so the hub
 #   keepnet-hub-<version>-linux-aarch64         can dlopen libpdfium)
 #   keepnet-web-<version>.tar.gz                the web UI (web/dist)
+#   keepnet-deploy-<version>.tar.gz             the deploy/ folder: Compose files,
+#                                               systemd, launchd and Windows files
 #   SHA256SUMS
 #
 # macOS binaries need the Apple SDKs, so CI builds them (see
@@ -31,7 +33,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --version) version=${2:?--version needs a value}; shift 2 ;;
     --skip-web) skip_web=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "release: unknown argument '$1' (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -89,6 +91,12 @@ if [ "$skip_web" = 0 ]; then
   tar -czf "$dist/keepnet-web-$version.tar.gz" --owner=0 --group=0 --numeric-owner \
     --transform 's,^web/dist,web,' -C "$root" web/dist
 fi
+
+# The deployment files for setups without a checkout of the repository: the
+# Compose examples and the service files. The folder inside the archive is
+# `deploy/`.
+tar -czf "$dist/keepnet-deploy-$version.tar.gz" --owner=0 --group=0 --numeric-owner \
+  --sort=name -C "$root" deploy
 
 (cd "$dist" && sha256sum -- * >SHA256SUMS)
 

@@ -43,7 +43,8 @@ services:
       # The hub's own HTTPS (no reverse proxy): a certificate chain and its
       # private key, both PEM, mounted read-only below. KEEPNET_PUBLIC_URL must
       # then start with https://. The hub picks up a renewed certificate when the
-      # files change (or on SIGHUP: `docker kill -s HUP keepnet-hub`).
+      # files change (or on SIGHUP: `docker compose -f deploy/compose.example.yaml
+      # kill -s HUP keepnet-hub`).
       # KEEPNET_TLS_CERT: /certs/fullchain.pem
       # KEEPNET_TLS_KEY: /certs/privkey.pem
       # Preview tuning (all optional; see docs/previews.md):

@@ -63,7 +63,7 @@ run() {
   wait "$current" || status=$?
   kill -TERM -- "-$watchdog" 2>/dev/null || true
   wait "$watchdog" 2>/dev/null || true
-  current= watchdog=
+  current='' watchdog=''
   if [ "$status" != 0 ]; then failures+=("$name"); fi
 }
 

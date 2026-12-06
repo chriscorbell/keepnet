@@ -1,4 +1,6 @@
 # System unit: /etc/systemd/system/keepnet-hub.service
+# (this file is in a repository checkout and in a release's
+# keepnet-deploy-<version>.tar.gz, under deploy/systemd/)
 #
 # Setup (as root):
 #   useradd --system --home-dir /var/lib/keepnet --shell /usr/sbin/nologin keepnet

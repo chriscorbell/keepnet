@@ -35,7 +35,9 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+          # Only a pushed tag publishes. A manual run (workflow_dispatch) is a
+          # dry run even when started from a tag ref.
+          if [ "${GITHUB_EVENT_NAME}" = push ] && [ "${GITHUB_REF_TYPE}" = tag ]; then
             version=${GITHUB_REF_NAME#v}
             publish=true
           else
@@ -55,8 +57,9 @@ jobs:
             echo "repo=${GITHUB_REPOSITORY,,}"
           } >>"$GITHUB_OUTPUT"
 
-  # Linux and Windows binaries and the web bundle, cross-built with zig by the
-  # same script you can run by hand.
+  # Linux and Windows binaries, the web bundle and the deploy bundle
+  # (keepnet-deploy-<version>.tar.gz: compose files, service units), built by
+  # the same script you can run by hand.
   binaries:
     name: Linux and Windows binaries
     needs: version

@@ -16,7 +16,8 @@
 # Only 127.0.0.1 is published, on a port docker picks. Everything it creates
 # (containers, network, volumes, temp files) is removed on every exit path;
 # the images stay (keepnet-hub:check, keepnet-agent:check) so a rerun is fast.
-# Every wait has a time limit.
+# Every wait has a time limit (the builds get 20 minutes each, under the 45
+# minutes scripts/check.sh gives this whole script).
 #
 #   scripts/check-containers.sh            build both images and run the test
 #   scripts/check-containers.sh --keep     leave the containers and network up on
@@ -34,7 +35,7 @@ keep=0
 case "${1:-}" in
   "") ;;
   --keep) keep=1 ;;
-  -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
   *) echo "check-containers: unknown argument '$1' (try --help)" >&2; exit 2 ;;
 esac
 
@@ -55,7 +56,8 @@ hub=keepnet-check-hub-$run      # also the hub's name on the private network
 agent=keepnet-check-agent-$run
 hub_vol=$net-hub-data
 agent_vol=$net-agent-config
-tmp=$(mktemp -d)
+tmp=        # made after the images build, so an early failure leaves nothing behind
+setpw=$hub-setpw
 owner=owner
 password=check-container-password
 node='node-a'
@@ -74,13 +76,13 @@ cleanup() {
     done
   fi
   if [ "$failed" != 0 ] && [ "$keep" = 1 ]; then
-    log "--keep: left $hub, $agent, network $net and $tmp in place"
+    log "--keep: left $hub, $agent, network $net and ${tmp:-no temp folder} in place"
     exit "$status"
   fi
-  docker rm -f -v "$agent" "$hub" >/dev/null 2>&1 || true
+  docker rm -f -v "$agent" "$hub" "$setpw" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
   docker volume rm -f "$hub_vol" "$agent_vol" >/dev/null 2>&1 || true
-  rm -rf "$tmp"
+  [ -z "$tmp" ] || rm -rf "$tmp"
   exit "$status"
 }
 trap cleanup EXIT
@@ -103,16 +105,20 @@ is_healthy() { [ "$(health "$1")" = healthy ]; }
 is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 
 # ---------------------------------------------------------------- images
+# `timeout --foreground` keeps the child in this script's process group, so
+# the signal scripts/check.sh (or Ctrl-C) sends to the group reaches docker
+# too and the traps above run.
 log "building $hub_image (the first build downloads about 1 GB)"
-timeout 1800 docker build -q -f deploy/hub/Dockerfile --target standard -t "$hub_image" . >/dev/null \
+timeout --foreground 1200 docker build -q -f deploy/hub/Dockerfile --target standard -t "$hub_image" . >/dev/null \
   || die "the hub image didn't build"
 log "building $agent_image"
-timeout 1800 docker build -q -f deploy/agent/Dockerfile -t "$agent_image" . >/dev/null \
+timeout --foreground 1200 docker build -q -f deploy/agent/Dockerfile -t "$agent_image" . >/dev/null \
   || die "the agent image didn't build"
 log "image sizes: hub $(docker image inspect -f '{{.Size}}' "$hub_image" | awk '{printf "%.0f MB", $1/1e6}'), agent $(docker image inspect -f '{{.Size}}' "$agent_image" | awk '{printf "%.1f MB", $1/1e6}')"
 
 # ----------------------------------------------- certificate and sample data
 # The container user reads these, so the folders must be traversable.
+tmp=$(mktemp -d)
 chmod 755 "$tmp"
 mkdir -p "$tmp/certs" "$tmp/data/sample/docs" "$tmp/data/backups"
 chmod 755 "$tmp/certs" "$tmp/data" "$tmp/data/sample" "$tmp/data/sample/docs" "$tmp/data/backups"
@@ -142,7 +148,7 @@ docker volume create "$agent_vol" >/dev/null
 
 # ------------------------------------------------------------------- hub
 log "creating the owner account"
-printf '%s\n' "$password" | timeout 120 docker run --rm -i -v "$hub_vol":/data "$hub_image" \
+printf '%s\n' "$password" | timeout --foreground 120 docker run --rm -i --name "$setpw" -v "$hub_vol":/data "$hub_image" \
   user set-password --username "$owner" --password-stdin >/dev/null 2>&1 \
   || die "keepnet-hub user set-password failed"
 
