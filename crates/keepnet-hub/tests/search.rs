@@ -10,7 +10,9 @@ mod common;
 use common::fake_agent::{FakeAgent, FakeOpts};
 use common::{Hub, error_code};
 use keepnet_hub::index::IndexStore;
-use keepnet_hub::index::search::{MAX_CONCURRENT_SEARCHES, SearchNode, Tuning, fold, search_with};
+use keepnet_hub::index::search::{
+    MAX_CONCURRENT_SEARCHES, SearchNode, SearchProbe, Tuning, fold, search_with,
+};
 use keepnet_hub::index::store::{READERS, category_code, ext_of, kind_code, node_key, split_path};
 use keepnet_proto::api::{
     MatchKind, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SEARCH_MAX_QUERY_CHARS, SearchQuery,
@@ -1810,48 +1812,76 @@ async fn big_plain_index(rows: i64) -> Mini {
     m
 }
 
+/// Searches that are dropped (the palette aborts a request on the next
+/// keystroke) give their place and connection back instead of finishing the
+/// walk. Nothing here depends on timing: a probe holds both searches right
+/// where they have taken their place, the test drops them, and only then lets
+/// them read. They must notice that nobody is waiting, read nothing and
+/// leave, so the next search gets its place. (Interrupting a statement that
+/// is already running is tested in `index::search`.)
 #[tokio::test]
 async fn a_dropped_search_stops_and_frees_its_place() {
-    let m = big_plain_index(2_000_000).await;
+    let m = big_plain_index(300_000).await;
     let q = SearchQuery {
         min_size: Some(1_000_000_000),
         ..Default::default()
     };
-    let slow = Tuning {
-        scan_budget: Some(std::time::Duration::from_secs(60)),
+    let probe = SearchProbe::default();
+    probe.hold();
+    let tuning = Tuning {
+        scan_budget: Some(std::time::Duration::from_secs(600)),
+        probe: Some(probe.clone()),
         ..Default::default()
     };
-    // How long the whole walk takes.
-    let t = std::time::Instant::now();
-    let r = m.run(&q, slow.clone()).await;
-    let full = t.elapsed();
-    assert!(r.hits.is_empty() && !r.truncated);
-    assert!(
-        full > std::time::Duration::from_millis(500),
-        "the walk is too quick to tell ({full:?}): grow the index"
-    );
-    // Two searches (all the slots) are dropped after 50 ms, like palette
-    // requests aborted by the next keystroke.
-    let jobs: Vec<_> = (0..2)
+    // Two searches (all the places) are started and then dropped.
+    let jobs: Vec<_> = (0..MAX_CONCURRENT_SEARCHES)
         .map(|_| {
-            let (index, nodes, q, slow) =
-                (m.index.clone(), m.nodes.clone(), q.clone(), slow.clone());
-            tokio::spawn(async move { search_with(&index, &nodes, &q, slow).await })
+            let (index, nodes, q, tuning) =
+                (m.index.clone(), m.nodes.clone(), q.clone(), tuning.clone());
+            tokio::spawn(async move { search_with(&index, &nodes, &q, tuning).await })
         })
         .collect();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let dropped = std::time::Instant::now();
+    wait_until("both searches to hold their places", || {
+        probe.entered() == MAX_CONCURRENT_SEARCHES
+    })
+    .await;
     for j in &jobs {
         j.abort();
     }
-    // The next search gets its place long before the walks would have ended.
-    let r = m.run(&sq("file-77"), patient(Tuning::default())).await;
-    assert!(!r.hits.is_empty());
-    let waited = dropped.elapsed();
-    assert!(
-        waited < full / 3,
-        "waited {waited:?} for a place; a whole walk takes {full:?}"
+    for j in jobs {
+        assert!(j.await.unwrap_err().is_cancelled());
+    }
+    probe.release();
+    wait_until("both searches to end", || {
+        probe.ended() == MAX_CONCURRENT_SEARCHES
+    })
+    .await;
+    assert_eq!(
+        probe.stopped(),
+        MAX_CONCURRENT_SEARCHES,
+        "the dropped searches saw that nobody was waiting"
     );
+    // Their places are free: the next search is served.
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        m.run(&sq("file-77"), patient(Tuning::default())),
+    )
+    .await
+    .expect("the next search got a place");
+    assert!(!r.hits.is_empty());
+}
+
+/// Polls `cond` until it holds (up to a minute), without assuming how long
+/// that takes.
+async fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 // --- Accents, folding and short terms -------------------------------------------------------

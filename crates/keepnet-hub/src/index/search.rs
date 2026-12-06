@@ -175,6 +175,101 @@ pub struct Tuning {
     /// Stops reading after this many rows in one walk or scan, as if time had
     /// run out (for tests).
     pub row_limit: Option<usize>,
+    /// Lets a test hold searches at the start of their reading and see how
+    /// they ended (for tests).
+    pub probe: Option<SearchProbe>,
+}
+
+/// A test hook: counts the searches that start and end reading, and can hold
+/// new ones at their start (inside their slot, with their connection) until
+/// released, so a test can drop them at a moment that doesn't depend on how
+/// fast the machine is.
+#[derive(Debug, Clone, Default)]
+pub struct SearchProbe {
+    inner: Arc<ProbeInner>,
+}
+
+#[derive(Debug, Default)]
+struct ProbeInner {
+    state: Mutex<ProbeState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ProbeState {
+    held: bool,
+    entered: usize,
+    ended: usize,
+    /// Of the ended searches, those whose caller had gone away by then.
+    stopped: usize,
+}
+
+/// A held search that is never released gives up after this long, so a
+/// failed test doesn't leave blocked threads behind.
+const PROBE_HOLD_LIMIT: Duration = Duration::from_secs(60);
+
+impl PartialEq for SearchProbe {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl SearchProbe {
+    fn state(&self) -> std::sync::MutexGuard<'_, ProbeState> {
+        self.inner.state.lock().expect("probe poisoned")
+    }
+
+    /// Searches that start reading from now on wait for [`release`](Self::release).
+    pub fn hold(&self) {
+        self.state().held = true;
+    }
+
+    pub fn release(&self) {
+        self.state().held = false;
+        self.inner.changed.notify_all();
+    }
+
+    /// Searches that have got a place and a connection (and are held, or
+    /// reading, or over).
+    pub fn entered(&self) -> usize {
+        self.state().entered
+    }
+
+    /// Searches whose reading is over.
+    pub fn ended(&self) -> usize {
+        self.state().ended
+    }
+
+    /// Searches that ended because their caller had gone away.
+    pub fn stopped(&self) -> usize {
+        self.state().stopped
+    }
+
+    /// On the reading thread, before the search reads.
+    fn enter(&self) {
+        let mut s = self.state();
+        s.entered += 1;
+        let deadline = Instant::now() + PROBE_HOLD_LIMIT;
+        while s.held {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            s = self
+                .inner
+                .changed
+                .wait_timeout(s, left)
+                .expect("probe poisoned")
+                .0;
+        }
+    }
+
+    /// On the reading thread, after the search read.
+    fn end(&self, caller_gone: bool) {
+        let mut s = self.state();
+        s.ended += 1;
+        s.stopped += usize::from(caller_gone);
+    }
 }
 
 // --- Folding -------------------------------------------------------------------
@@ -612,7 +707,14 @@ pub async fn search_with(
         index.read(move |conn| {
             // Held until the reading is over, even if the caller is gone.
             let _slot = slot;
-            run(conn, &plan, &nodes, &query, &tuning, &signal)
+            if let Some(p) = &tuning.probe {
+                p.enter();
+            }
+            let out = run(conn, &plan, &nodes, &query, &tuning, &signal);
+            if let Some(p) = &tuning.probe {
+                p.end(signal.cancelled());
+            }
+            out
         })
     };
     tokio::pin!(job);
