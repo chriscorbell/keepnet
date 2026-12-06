@@ -12,6 +12,7 @@ vi.mock('./server', () => ({
   retryTransfer: vi.fn(() => Promise.resolve()),
   deleteTransfer: vi.fn(() => Promise.resolve()),
   clearTransfers: vi.fn(() => Promise.resolve()),
+  pollFailures: vi.fn(() => 0),
   refreshServerJobs: vi.fn(() => Promise.resolve()),
 }))
 

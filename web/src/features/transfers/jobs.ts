@@ -39,6 +39,8 @@ interface Entry {
 
 const FINISHED = new Set<Job['status']>(['done', 'failed', 'cancelled'])
 
+const HUB_FINISHED = new Set<TransferJob['state']>(['done', 'failed', 'cancelled'])
+
 export const isFinished = (job: Pick<Job, 'status'>): boolean => FINISHED.has(job.status)
 export const isActive = (job: Pick<Job, 'status'>): boolean => !FINISHED.has(job.status)
 
@@ -67,9 +69,10 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
     const t = now()
     const dt = t - e.sampleAt
     if (job.bytesDone < e.sampleBytes) {
-      // Bytes went backwards (a resumed chunk): start measuring again from here.
-      resample(e)
-      return job
+      // Bytes went backwards (a file started over): start measuring again from here.
+      e.sampleAt = t
+      e.sampleBytes = job.bytesDone
+      return { ...job, speedBps: null, etaSeconds: null }
     }
     if (dt < MIN_SAMPLE_MS) return withEta(job)
     const rate = ((job.bytesDone - e.sampleBytes) * 1000) / dt
@@ -81,7 +84,8 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
 
   function withEta(job: Job): Job {
     const { speedBps, bytesTotal } = job
-    if (speedBps === null || speedBps <= 0 || bytesTotal === null) return { ...job, etaSeconds: null }
+    // Every byte is there but the last file is still being verified or finished: no time to show.
+    if (speedBps === null || speedBps <= 0 || bytesTotal === null || job.bytesDone >= bytesTotal) return { ...job, etaSeconds: null }
     return { ...job, etaSeconds: Math.max(0, (bytesTotal - job.bytesDone) / speedBps) }
   }
 
@@ -273,6 +277,9 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
       let changed = false
       const listed = new Set(list.map((t) => t.id))
       for (const hubId of dismissed) if (!listed.has(hubId)) dismissed.delete(hubId)
+      // A dismissed job that runs again (retried from another tab before the clear reached the
+      // hub, which keeps unfinished jobs) shows up again.
+      for (const t of list) if (dismissed.has(t.id) && !HUB_FINISHED.has(t.state)) dismissed.delete(t.id)
       // Jobs the hub no longer lists (cleared, or its history trimmed) go away here too.
       for (const id of order) {
         const e = entries.get(id)!

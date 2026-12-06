@@ -125,19 +125,26 @@ function JobRow({ job, onCancel, onRetry, onPause, onResume, onDismiss }: { job:
 export function TransferPanel() {
   const { jobs, store } = useTransfers()
   const [collapsed, setCollapsed] = useState(false)
-  // A new job opens the panel (adjusting state while rendering, not in an effect).
-  const newest = jobs[0]?.id ?? null
-  const [seenNewest, setSeenNewest] = useState(newest)
-  if (newest !== seenNewest) {
-    setSeenNewest(newest)
-    if (newest !== null) setCollapsed(false)
+  // A new unfinished job opens the panel (adjusting state while rendering, not in an effect). The
+  // hub's history, listed after a reload, doesn't: when it's all that's there the panel starts
+  // collapsed.
+  const newest = jobs[0] ?? null
+  const [seenNewest, setSeenNewest] = useState<string | null>(null)
+  if ((newest?.id ?? null) !== seenNewest) {
+    setSeenNewest(newest?.id ?? null)
+    if (newest !== null && isActive(newest)) setCollapsed(false)
+    else if (newest !== null && seenNewest === null && newest.serverId !== null) setCollapsed(true)
   }
+  // Only jobs that finish while the page is open are announced, not the history.
+  const [openedAt] = useState(() => Date.now())
 
   if (jobs.length === 0) return null
 
   const active = jobs.filter(isActive)
   const finished = jobs.filter(isFinished)
-  const lastFinished = finished.reduce<Job | null>((a, j) => (a === null || (j.finishedAt ?? 0) > (a.finishedAt ?? 0) ? j : a), null)
+  const lastFinished = finished
+    .filter((j) => (j.finishedAt ?? 0) >= openedAt)
+    .reduce<Job | null>((a, j) => (a === null || (j.finishedAt ?? 0) > (a.finishedAt ?? 0) ? j : a), null)
   const announcement = lastFinished
     ? `${lastFinished.status === 'done' ? 'Finished' : lastFinished.status === 'cancelled' ? 'Cancelled' : 'Failed'}: ${lastFinished.title}`
     : ''

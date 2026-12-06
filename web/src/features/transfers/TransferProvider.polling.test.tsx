@@ -94,6 +94,41 @@ describe('TransferProvider polling', () => {
     expect(polls()).toBe(seen + 1)
   })
 
+  it('polls slowly while the only unfinished job is paused or waits for an answer', async () => {
+    hubJobs = [hubJob({ state: 'paused' }), hubJob({ id: 'j2', state: 'needs_answer' })]
+    await mount()
+    await advance(14_000)
+    expect(polls()).toBe(1)
+    await advance(1_000)
+    expect(polls()).toBe(2)
+  })
+
+  it('backs off while the hub fails, and goes back to every second once it answers', async () => {
+    hubJobs = [hubJob({ state: 'running' })]
+    await mount()
+    expect(polls()).toBe(1)
+    fetchMock.mockImplementation(() => Promise.resolve(new Response('{"code":"internal","message":"down"}', { status: 500 })))
+    await advance(1_000) // fails: next in 2 s
+    expect(polls()).toBe(2)
+    await advance(1_999)
+    expect(polls()).toBe(2)
+    await advance(1) // fails: next in 4 s
+    expect(polls()).toBe(3)
+    await advance(3_999)
+    expect(polls()).toBe(3)
+    await advance(1)
+    expect(polls()).toBe(4)
+    for (let i = 0; i < 10; i++) await advance(60_000)
+    const capped = polls()
+    await advance(60_000)
+    expect(polls()).toBe(capped + 1)
+    fetchMock.mockImplementation(() => Promise.resolve(new Response(JSON.stringify({ jobs: hubJobs }), { status: 200 })))
+    await advance(60_000)
+    const ok = polls()
+    await advance(1_000)
+    expect(polls()).toBe(ok + 1)
+  })
+
   it('speeds up right after a job is created', async () => {
     await mount()
     expect(polls()).toBe(1)

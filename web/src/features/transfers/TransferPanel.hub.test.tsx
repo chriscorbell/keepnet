@@ -11,6 +11,7 @@ import type { TransferStore } from './types'
 vi.mock('./server', () => ({
   getServerJobs: vi.fn(() => []),
   subscribeServerJobs: vi.fn(() => () => undefined),
+  pollFailures: vi.fn(() => 0),
   refreshServerJobs: vi.fn(() => Promise.resolve()),
   resetServerJobs: vi.fn(),
   cancelTransfer: vi.fn(() => Promise.resolve()),
@@ -39,6 +40,9 @@ function show(...jobs: TransferJob[]) {
     </TransferProvider>,
   )
   act(() => store.syncServerJobs(jobs))
+  // Only finished jobs from the hub's history: the panel starts collapsed.
+  const pill = document.querySelector<HTMLButtonElement>('.transfers-pill')
+  if (pill) fireEvent.click(pill)
   return screen.getByRole('region', { name: 'Transfers' })
 }
 
@@ -49,6 +53,20 @@ afterEach(() => {
 })
 
 describe('TransferPanel with hub jobs', () => {
+  it('starts collapsed when the hub lists only finished jobs, and opens for a new one', () => {
+    render(
+      <TransferProvider>
+        <Grab />
+        <TransferPanel />
+      </TransferProvider>,
+    )
+    act(() => store.syncServerJobs([hubJob({ state: 'done', files_done: 1, finished_at_ms: 1 })]))
+    expect(document.querySelector('.transfers-pill')).not.toBeNull()
+    expect(screen.getByRole('status').textContent).toBe('')
+    act(() => store.syncServerJobs([hubJob({ id: 'j2', state: 'running' }), hubJob({ state: 'done', files_done: 1, finished_at_ms: 1 })]))
+    expect(document.querySelector('.transfers-pill')).toBeNull()
+  })
+
   it('shows progress, speed and time left for a running copy, with a pause button', () => {
     let now = 0
     vi.spyOn(Date, 'now').mockImplementation(() => now)

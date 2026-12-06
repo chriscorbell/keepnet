@@ -102,7 +102,7 @@ describe('createTransferStore', () => {
     expect(store.getSnapshot()[0]?.speedBps).toBeCloseTo(1000)
   })
 
-  it('starts measuring again when the byte count goes backwards (a resumed chunk)', () => {
+  it('starts measuring again when the byte count goes backwards (a file started over)', () => {
     const { store, tick } = setup()
     const id = store.create(init({ bytesTotal: 100_000 }), controls())
     store.update(id, { status: 'running' })
@@ -110,7 +110,7 @@ describe('createTransferStore', () => {
     store.update(id, { bytesDone: 4000 })
     tick(1000)
     store.update(id, { bytesDone: 3000 })
-    expect(store.getSnapshot()[0]?.speedBps).toBe(4000)
+    expect(store.getSnapshot()[0]).toMatchObject({ speedBps: null, etaSeconds: null })
     tick(1000)
     store.update(id, { bytesDone: 4000 })
     expect(store.getSnapshot()[0]?.speedBps).toBeGreaterThan(0)

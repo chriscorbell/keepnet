@@ -18,6 +18,8 @@ let version = 0
 let epoch = 0
 let inflight: Promise<void> | null = null
 let again = false
+/** Polls that failed in a row (the hub is unreachable or erroring); 0 after one that worked. */
+let failures = 0
 const listeners = new Set<() => void>()
 
 function notify() {
@@ -104,6 +106,11 @@ export function getServerJobs(): readonly TransferJob[] {
   return jobs
 }
 
+/** Polls that failed in a row since the last one that worked. */
+export function pollFailures(): number {
+  return failures
+}
+
 /** Called whenever `getServerJobs()` changes. Returns the unsubscribe function. */
 export function subscribeServerJobs(listener: () => void): () => void {
   listeners.add(listener)
@@ -130,11 +137,13 @@ export function refreshServerJobs(): Promise<void> {
         const startedEpoch = epoch
         try {
           const list = await request<TransferList>(ROUTES.transfers)
+          failures = 0
           // The hub answered a mutation while this poll was out: its list may be older than that.
           if (version === started) setJobs(list.jobs)
           else if (epoch === startedEpoch) again = true
         } catch {
-          // Offline or signed out: keep what we have.
+          // Offline or signed out: keep what we have, and poll less often until it answers.
+          failures++
         }
       } while (again)
     } finally {
@@ -148,6 +157,7 @@ export function refreshServerJobs(): Promise<void> {
 export function resetServerJobs(): void {
   version++
   epoch++
+  failures = 0
   if (jobs.length === 0) return
   jobs = []
   notify()
