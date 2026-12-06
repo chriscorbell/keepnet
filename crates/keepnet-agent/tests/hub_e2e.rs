@@ -252,23 +252,20 @@ async fn hello_carries_start_path_and_places() {
     let data = sb.data();
     std::fs::create_dir_all(data.join("media")).unwrap();
     let mut cfg = AgentConfig::load(&sb.config_path()).unwrap();
-    cfg.start_path = Some(s(&data).to_string());
+    cfg.start_path = Some(data.to_str().unwrap().to_string());
     cfg.default_places = false;
     cfg.places = vec![keepnet_agent::config::PlaceConfig {
         name: "Media".into(),
-        path: s(&data.join("media")).to_string(),
+        path: data.join("media").to_str().unwrap().to_string(),
     }];
     cfg.save(&sb.config_path()).unwrap();
     let agent = spawn_agent(&sb, None);
     let conn = hub.accept().await;
 
-    let wire = |p: &Path| {
-        keepnet_agent::paths::native_to_wire(keepnet_agent::paths::Flavor::CURRENT, s(p)).unwrap()
-    };
-    assert_eq!(conn.hello.start_path, Some(wire(&data)));
+    assert_eq!(conn.hello.start_path, Some(s(&data)));
     assert_eq!(conn.hello.places.len(), 1, "{:?}", conn.hello.places);
     assert_eq!(conn.hello.places[0].name, "Media");
-    assert_eq!(conn.hello.places[0].path, wire(&data.join("media")));
+    assert_eq!(conn.hello.places[0].path, s(&data.join("media")));
     assert_eq!(
         conn.hello.places[0].kind,
         keepnet_proto::fs::PlaceKind::Custom
