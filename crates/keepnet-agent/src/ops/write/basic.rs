@@ -128,7 +128,7 @@ mod tests {
     }
 
     fn w(p: &Path) -> String {
-        p.to_str().unwrap().to_string()
+        crate::paths::wire(p)
     }
 
     fn entry(r: Result<WriteResponse, ErrorBody>) -> keepnet_proto::FileEntry {

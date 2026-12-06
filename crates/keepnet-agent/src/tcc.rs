@@ -564,7 +564,10 @@ impl Drop for PolicyGuard {
 #[doc(hidden)]
 pub fn force_policy_for_tests(home: &Path, granted: bool) -> PolicyGuard {
     let serial = lock(&OVERRIDE_SERIAL);
-    let home_wire = home.to_str().map(str::to_string);
+    // A native home folder becomes its wire path; a wire path stays as it is.
+    let home_wire = home.to_str().map(|h| {
+        crate::paths::native_to_wire(crate::paths::Flavor::CURRENT, h).unwrap_or(h.to_string())
+    });
     *lock(&OVERRIDE) = Some(Policy {
         macos: true,
         home_resolved: home_wire.as_deref().and_then(resolved_spelling),

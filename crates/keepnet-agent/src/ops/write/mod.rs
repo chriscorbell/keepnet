@@ -512,7 +512,7 @@ mod tests {
     }
 
     fn wire(p: &std::path::Path) -> String {
-        p.to_str().unwrap().to_string()
+        crate::paths::wire(p)
     }
 
     #[tokio::test]

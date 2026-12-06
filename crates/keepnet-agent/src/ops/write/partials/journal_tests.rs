@@ -13,8 +13,8 @@ fn is_root() -> bool {
 
 fn add_line(path: &Path, owner: &str) -> String {
     format!(
-        r#"{{"op":"add","path":"{}","kind":"upload","id":"{owner}","shape":"file","at":5}}"#,
-        path.display()
+        r#"{{"op":"add","path":{},"kind":"upload","id":"{owner}","shape":"file","at":5}}"#,
+        serde_json::to_string(path.to_str().unwrap()).unwrap()
     )
 }
 

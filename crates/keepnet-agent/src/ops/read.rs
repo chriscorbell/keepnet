@@ -142,7 +142,7 @@ mod tests {
     fn write(dir: &tempfile::TempDir, bytes: &[u8]) -> String {
         let p = dir.path().join("f.bin");
         std::fs::write(&p, bytes).unwrap();
-        p.to_str().unwrap().to_string()
+        crate::paths::wire(&p)
     }
 
     async fn read_all(r: OpenRange) -> Vec<u8> {
@@ -183,12 +183,12 @@ mod tests {
     #[tokio::test]
     async fn errors() {
         let dir = tempfile::tempdir().unwrap();
-        let e = open_range(dir.path().to_str().unwrap(), 0, None)
+        let e = open_range(&crate::paths::wire(dir.path()), 0, None)
             .await
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::IsADirectory);
         let missing = dir.path().join("nope");
-        let e = open_range(missing.to_str().unwrap(), 0, None)
+        let e = open_range(&crate::paths::wire(&missing), 0, None)
             .await
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);

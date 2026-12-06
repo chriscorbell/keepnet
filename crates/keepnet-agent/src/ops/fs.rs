@@ -311,7 +311,7 @@ mod tests {
         std::fs::write(root.join(".Keepnet-Partial-x"), b"p").unwrap();
         // Only exact internal names are hidden.
         std::fs::write(root.join(".keepnet-trash2"), b"t").unwrap();
-        let chunks = list_all(root.to_str().unwrap()).await.unwrap();
+        let chunks = list_all(&crate::paths::wire(root)).await.unwrap();
         let mut names: Vec<_> = chunks.iter().flatten().map(|e| e.name.clone()).collect();
         names.sort();
         assert_eq!(names, [".keepnet-trash2", "a.txt"]);
@@ -329,9 +329,9 @@ mod tests {
         symlink(root.join("a.txt"), root.join("link-to-file")).unwrap();
         symlink(root.join("sub"), root.join("link-to-dir")).unwrap();
         symlink(root.join("gone"), root.join("dangling")).unwrap();
-        let wire = root.to_str().unwrap();
+        let wire = crate::paths::wire(root);
 
-        let chunks = list_all(wire).await.unwrap();
+        let chunks = list_all(&wire).await.unwrap();
         assert_eq!(chunks.len(), 1);
         let by_name = |n: &str| chunks[0].iter().find(|e| e.name == n).unwrap().clone();
 
@@ -374,7 +374,7 @@ mod tests {
     #[tokio::test]
     async fn chunks_and_empty_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let wire = dir.path().to_str().unwrap().to_string();
+        let wire = crate::paths::wire(dir.path());
         let empty = list_all(&wire).await.unwrap();
         assert_eq!(empty.len(), 1);
         assert!(empty[0].is_empty());
@@ -391,7 +391,7 @@ mod tests {
         for i in 0..DIR_CHUNK_ENTRIES {
             std::fs::write(dir2.path().join(format!("f{i}")), b"").unwrap();
         }
-        let chunks = list_all(dir2.path().to_str().unwrap()).await.unwrap();
+        let chunks = list_all(&crate::paths::wire(dir2.path())).await.unwrap();
         assert_eq!(chunks.len(), 1);
     }
 
@@ -437,7 +437,7 @@ mod tests {
             return;
         }
         std::fs::write(dir.path().join("ok"), b"").unwrap();
-        let chunks = list_all(dir.path().to_str().unwrap()).await.unwrap();
+        let chunks = list_all(&crate::paths::wire(dir.path())).await.unwrap();
         let names: Vec<_> = chunks[0].iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["ok"]);
     }
@@ -447,11 +447,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("f");
         std::fs::write(&file, b"x").unwrap();
-        let e = list_all(dir.path().join("missing").to_str().unwrap())
+        let e = list_all(&crate::paths::wire(&dir.path().join("missing")))
             .await
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
-        let e = list_all(file.to_str().unwrap()).await.unwrap_err();
+        let e = list_all(&crate::paths::wire(&file)).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::NotADirectory);
         let e = list_all("relative").await.unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidRequest);
@@ -467,7 +467,7 @@ mod tests {
         let root = dir.path();
         std::fs::write(root.join("a.bin"), vec![0u8; 1234]).unwrap();
         symlink(root.join("a.bin"), root.join("l")).unwrap();
-        let w = |n: &str| root.join(n).to_str().unwrap().to_string();
+        let w = |n: &str| crate::paths::wire(&root.join(n));
 
         let e = stat(w("a.bin")).await.unwrap();
         assert_eq!(
@@ -479,7 +479,7 @@ mod tests {
             (l.size, l.kind, l.is_symlink),
             (1234, EntryKind::File, true)
         );
-        let d = stat(root.to_str().unwrap().to_string()).await.unwrap();
+        let d = stat(crate::paths::wire(root)).await.unwrap();
         assert_eq!(d.kind, EntryKind::Dir);
         assert_eq!(stat(w("nope")).await.unwrap_err().code, ErrorCode::NotFound);
         let r = stat("/".into()).await.unwrap();
@@ -499,7 +499,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         // Root ignores permission bits; skip the assertion there.
         let readable = std::fs::read_dir(&locked).is_ok();
-        let res = list_all(locked.to_str().unwrap()).await;
+        let res = list_all(&crate::paths::wire(&locked)).await;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         if !readable {
             assert_eq!(res.unwrap_err().code, ErrorCode::PermissionDenied);

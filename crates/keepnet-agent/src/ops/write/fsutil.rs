@@ -429,7 +429,10 @@ mod tests {
     fn sync_dir_works_on_folders() {
         let d = tmp();
         sync_dir(d.path()).unwrap();
-        assert!(sync_dir(&d.path().join("missing")).is_err());
+        // sync_dir does nothing on Windows.
+        if cfg!(unix) {
+            assert!(sync_dir(&d.path().join("missing")).is_err());
+        }
     }
 
     #[test]
@@ -516,7 +519,7 @@ mod tests {
         let d = tmp();
         let f = d.path().join("f.txt");
         std::fs::write(&f, b"hello").unwrap();
-        let wire = |p: &Path| p.to_str().unwrap().to_string();
+        let wire = |p: &Path| crate::paths::wire(p);
         let e = entry_for(&f, &wire(&f)).unwrap();
         assert_eq!((e.name.as_str(), e.size, e.is_symlink), ("f.txt", 5, false));
         assert!(e.mtime_ms.is_some());

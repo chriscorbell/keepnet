@@ -72,7 +72,7 @@ impl Env {
     }
 
     fn wire(&self, name: &str) -> String {
-        format!("{}/{name}", self.root.display())
+        format!("{}/{name}", crate::paths::wire(&self.root))
     }
 
     /// The stage of the item `name`.
@@ -1376,9 +1376,8 @@ async fn finish_a_file(env: &Env, name: &str, mode: ConflictMode) -> keepnet_pro
 }
 
 fn set_mtime_ms(path: &std::path::Path, ms: u64) {
-    let file = std::fs::File::open(path).unwrap();
-    file.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(ms))
-        .unwrap();
+    // Windows needs a write handle, and a special flag for folders.
+    crate::ops::write::fsutil::set_mtime(path, ms as i64).unwrap();
 }
 
 #[tokio::test]

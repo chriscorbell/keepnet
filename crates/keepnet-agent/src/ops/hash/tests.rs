@@ -225,7 +225,7 @@ async fn rig() -> Rig {
 }
 
 fn wire(p: &Path) -> String {
-    p.to_str().unwrap().to_string()
+    crate::paths::wire(p)
 }
 
 fn decode(msg: Message) -> ResponseFrame {

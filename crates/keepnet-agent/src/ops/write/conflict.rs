@@ -116,7 +116,7 @@ mod tests {
     }
 
     fn checked(ctx: &WriteCtx, p: &Path) -> Checked {
-        ctx.guard.check(p.to_str().unwrap()).unwrap()
+        ctx.guard.check(&crate::paths::wire(p)).unwrap()
     }
 
     fn free_wire(t: Target) -> String {
@@ -181,16 +181,25 @@ mod tests {
         std::fs::write(root.join("report.pdf"), b"0").unwrap();
         let dest = checked(&c, &root.join("report.pdf"));
         let t = resolve(&c, &dest, ConflictMode::KeepBoth, false, &Work::new()).unwrap();
-        assert_eq!(free_wire(t), format!("{}/report (1).pdf", root.display()));
+        assert_eq!(
+            free_wire(t),
+            format!("{}/report (1).pdf", crate::paths::wire(&root))
+        );
         std::fs::write(root.join("report (1).pdf"), b"1").unwrap();
         std::fs::write(root.join("report (3).pdf"), b"3").unwrap();
         let t = resolve(&c, &dest, ConflictMode::KeepBoth, false, &Work::new()).unwrap();
-        assert_eq!(free_wire(t), format!("{}/report (2).pdf", root.display()));
+        assert_eq!(
+            free_wire(t),
+            format!("{}/report (2).pdf", crate::paths::wire(&root))
+        );
         // Folders keep their whole name.
         std::fs::create_dir(root.join("v1.2")).unwrap();
         let dir = checked(&c, &root.join("v1.2"));
         let t = resolve(&c, &dir, ConflictMode::KeepBoth, true, &Work::new()).unwrap();
-        assert_eq!(free_wire(t), format!("{}/v1.2 (1)", root.display()));
+        assert_eq!(
+            free_wire(t),
+            format!("{}/v1.2 (1)", crate::paths::wire(&root))
+        );
     }
 
     #[test]
@@ -202,7 +211,7 @@ mod tests {
         let dest = checked(&c, &root.join("a.txt"));
         let guarded = ctx(
             TrashConfig::default(),
-            &[format!("{}/a (1).txt", root.display())],
+            &[format!("{}/a (1).txt", crate::paths::wire(&root))],
         );
         let e = resolve(&guarded, &dest, ConflictMode::KeepBoth, false, &Work::new()).unwrap_err();
         assert_eq!(e.code, ErrorCode::ReadOnlyPath);

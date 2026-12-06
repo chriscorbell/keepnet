@@ -8,6 +8,12 @@ use keepnet_proto::path;
 use keepnet_proto::{EntryKind, ErrorBody, ErrorCode, FileEntry};
 use std::path::PathBuf;
 
+/// The wire path of a native one, for tests (`/C:/Users/...` on Windows).
+#[cfg(test)]
+pub(crate) fn wire(p: &std::path::Path) -> String {
+    native_to_wire(Flavor::CURRENT, p.to_str().unwrap()).unwrap()
+}
+
 /// Which OS's path rules to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavor {

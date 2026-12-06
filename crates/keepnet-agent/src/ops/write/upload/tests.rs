@@ -197,7 +197,7 @@ impl Env {
     }
 
     fn wire(&self, name: &str) -> String {
-        format!("{}/{name}", self.root.display())
+        format!("{}/{name}", crate::paths::wire(&self.root))
     }
 
     async fn open(
@@ -1220,18 +1220,22 @@ async fn names_the_agent_creates_are_validated() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest);
     assert_eq!(std::fs::read_dir(env.root.join("have")).unwrap().count(), 0);
-    // An existing odd name isn't judged: it is replaced like any other.
-    let odd = env.root.join("have/odd\u{3}name.txt");
-    std::fs::write(&odd, b"x").unwrap();
-    assert_eq!(
-        env.open("have/odd\u{3}name.txt", 1, ConflictMode::Ask)
-            .await
-            .unwrap(),
-        {
-            let existing = fsutil::entry_for(&odd, &env.wire("have/odd\u{3}name.txt")).unwrap();
-            WriteResponse::Conflict { existing }
-        }
-    );
+    // An existing odd name isn't judged: it is replaced like any other
+    // (Windows can't hold a name with a control character).
+    #[cfg(unix)]
+    {
+        let odd = env.root.join("have/odd\u{3}name.txt");
+        std::fs::write(&odd, b"x").unwrap();
+        assert_eq!(
+            env.open("have/odd\u{3}name.txt", 1, ConflictMode::Ask)
+                .await
+                .unwrap(),
+            {
+                let existing = fsutil::entry_for(&odd, &env.wire("have/odd\u{3}name.txt")).unwrap();
+                WriteResponse::Conflict { existing }
+            }
+        );
+    }
     // Finishing checks the name again.
     let err = finish(
         &env.ctx,

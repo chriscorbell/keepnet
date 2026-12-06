@@ -73,7 +73,7 @@ impl Env {
     }
 
     fn wire(&self, name: &str) -> String {
-        format!("{}/{name}", self.root.display())
+        format!("{}/{name}", crate::paths::wire(&self.root))
     }
 
     fn upload_partial(&self, name: &str) -> PathBuf {
