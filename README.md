@@ -30,7 +30,7 @@ appliances, and keep your data safe.
 
 ## Status
 
-Early development. Working today (milestones M0 through M3):
+Early development. Working today (milestones M0 through M4):
 
 - Agent enrollment with one-time join tokens, rename, revoke and re-enroll
 - Owner login (Argon2id, 30-day sliding sessions, sign out everywhere, rate-limited
@@ -54,6 +54,17 @@ Early development. Working today (milestones M0 through M3):
   with find and zoom; Word, Excel, PowerPoint and OpenDocument files (through
   LibreOffice); and text, code and sanitized Markdown. See
   [docs/previews.md](docs/previews.md)
+- File management: upload files or whole folders by dropping them anywhere on the
+  window or with the Upload button (resumable, with a transfer panel showing
+  progress, speed and time left); new folder, inline rename (F2), cut, copy and
+  paste (Cmd/Ctrl+C/X/V) and drag to move within a node; a conflict dialog
+  (replace, keep both, skip) with apply-to-all; quick edits to text files with
+  protection against overwriting a file that changed on disk
+- Trash on each node, on the item's own filesystem, so it survives losing the hub:
+  a Trash page for every node with restore, delete forever and empty trash, and
+  automatic purging after `trash_days`
+- Read-only paths enforced by the agent itself, an Activity page listing every
+  file change, and pinned folders and recent files in the sidebar
 - Hub container images (`standard` and `full`) with the preview tools included, see
   [deploy/README.md](deploy/README.md)
 - Packaging and self-hosting (M6a): `keepnet-agent install` and `uninstall` for
@@ -62,8 +73,8 @@ Early development. Working today (milestones M0 through M3):
   TLS with a certificate you supply, release builds for Linux, macOS and Windows, and
   a [self-hosting guide](docs/self-hosting.md)
 
-Planned: file management with trash, verified transfers between nodes, a phone
-layout pass and performance checks against the targets in the spec.
+Planned: verified copies and moves between nodes, a phone layout pass and
+performance checks against the targets in the spec.
 
 ## Repository layout
 

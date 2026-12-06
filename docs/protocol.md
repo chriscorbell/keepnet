@@ -44,7 +44,9 @@ The hub pings every 20 s; 60 s of silence means the connection is dead.
 
 Operations in protocol version 1 (`fs.read` capability): `list_dir`, `stat`,
 `volumes`, `read_range`. Agents with the `index` capability also take `index`
-requests and send index events (next section).
+requests and send index events, and agents with `fs.write` take `write` requests
+(sections below). The hello also lists the agent's `read_only_paths`, so the UI can
+disable writes there up front; the agent enforces them either way.
 
 ## File bytes
 
@@ -54,6 +56,13 @@ to `/api/agent/v1/transfers/<transfer id>` with its credential. The hub streams
 that body straight into the browser's response, so a download is never buffered
 in full. Browser Range requests map to `read_range` offsets, which is how video
 seeking works through the relay.
+
+Bytes going the other way (uploads and quick edits) are pulled by the agent. The
+hub registers a request body under a transfer id and sends a `write` request naming
+it; the agent fetches exactly `length` bytes with
+`GET /api/agent/v1/pull/<transfer id>` and its credential, streaming them to disk.
+A transfer id can be claimed once, only by the node it was offered to, and expires
+if nobody claims it.
 
 ## Index (`index` capability)
 
@@ -166,12 +175,64 @@ agent caches the last settings it received, so a restarted agent can work before
 the hub is reachable. Machine-level knobs (turning indexing off, roots, watch cap,
 rescan intervals) are in the agent's config file instead.
 
+## File management (`fs.write` capability)
+
+Requests are `{"op":"write","write_op":...}`, answered with
+`{"kind":"write","write_kind":...}`. Types are in
+`crates/keepnet-proto/src/agent/write.rs`.
+
+| `write_op` | What it does | Answer |
+| --- | --- | --- |
+| `upload_open` | Creates missing parent folders and the partial file `.keepnet-partial-<upload id>` next to the target (or reopens it to resume). | `upload_state` (bytes so far), or `conflict` / `skipped` |
+| `upload_chunk` | Pulls `length` bytes and appends them at `offset`, which must equal the partial's length (`range_not_satisfiable` otherwise), then fsyncs. Bytes that arrived before a failure stay. | `upload_state` |
+| `upload_status` | The partial's length. | `upload_state` or `not_found` |
+| `upload_finish` | Checks the size, applies the conflict mode, sets the mtime, fsyncs and renames the partial into place without overwriting anything. | `done`, `conflict` or `skipped` |
+| `upload_abort` | Removes the partial. | `ack` |
+| `write_file` | Replaces a whole file (quick text edits) through a partial file and an atomic rename, keeping its permissions. With `expect` (size and mtime the edit started from), a file that changed meanwhile is refused with `stale`, checked again just before the rename. | `done` |
+| `mkdir`, `rename` | One folder; rename in place (a case-only rename is fine). A taken name is a `conflict` error. | `done` |
+| `transfer` | Copy or move within the node (`transfer_op`). Copies clone (reflink, `clonefile`, block cloning) when the filesystem can and copy plainly otherwise, through a partial name, keeping modification times. A move is a rename on the same filesystem, and a copy then delete across filesystems. | `done`, `conflict` or `skipped` |
+| `trash`, `delete` | Move to the trash on the item's own filesystem (`cannot_trash` if there's none), or delete permanently. | `trashed`, `ack` |
+| `trash_list`, `restore`, `purge`, `purge_expired`, `empty_trash` | Manage trashed items. Restoring onto a taken name picks `name (1).ext`. | `trash_items`, `done`, `ack`, `purged` |
+
+**Conflicts.** Nothing is overwritten implicitly. Operations that create a name take
+a `conflict` mode: `ask` answers `conflict` with the existing entry and changes
+nothing, `skip` answers `skipped`, `keep_both` uses the first free numbered name
+(`report (1).pdf`, `photos (2)`, `backup (1).tar.gz`), and `replace` moves the
+existing item to the trash first (and fails with `cannot_trash` if it can't).
+
+**Long requests.** While a request runs the agent sends
+`{"write_kind":"progress","bytes_done":...}` frames with `more: true` at least every
+5 seconds, so the hub's 30-second per-frame timeout only fires for an agent that
+stopped answering. A `cancel` from the hub stops the work and removes partial
+results.
+
+**Safety.** The hub isn't trusted. For every path the agent creates, changes or
+removes (including the source of a move, rename or trash) it checks
+`read_only_paths` against both the path as given and the path with symlinks in its
+parent folders resolved, using the OS's case rules, and refuses with
+`read_only_path`. `..` segments, the root, drive roots, and Keepnet's own names
+(`.keepnet-trash`, `.keepnet-partial*`) are refused too. Those internal names never
+appear in listings or the index.
+
+**Trash.** Each filesystem keeps its own `.keepnet-trash` folder (owner-only): at
+the volume root if the agent can write there, otherwise in the agent user's home
+folder when that is on the same filesystem, otherwise the item can't be trashed and
+the UI offers a permanent delete instead. An agent can also be given explicit
+`trash_roots`. Each trashed item is a folder `<deleted ms>-<random>/` holding
+`keepnet-trash.json` (original path, name, time, kind, size) and the item under its
+original name, so the trash survives losing the hub's database. The hub asks every
+agent to purge items older than `trash_days` once an hour.
+
+**Index.** After a successful write the agent refreshes the affected folders in its
+index right away instead of waiting for the file watcher, so search reflects the
+change within about a second.
+
 ## Compatibility
 
 - New fields are optional, and unknown fields are ignored.
 - New operations are new `op` values, sent only to agents that advertise the
-  matching capability (`index` since M2; `fs.write` and `hash` are reserved for
-  later).
+  matching capability (`index` since M2, `fs.write` since M4; `hash` is reserved
+  for later). Older agents keep working read-only.
 - A request an agent can't decode is answered with `unsupported`.
 - Breaking changes bump the protocol version; the hub accepts a range of versions.
 
@@ -188,3 +249,24 @@ entry's path. Results are ranked exact name, name prefix, substring, then path
 match, newest first within each, and include offline nodes marked `online: false`.
 Terms shorter than three characters only match at the start of a name.
 Index status and settings are under `/api/v1/index/...` (see `routes.rs`).
+
+File management (all `POST` with JSON unless noted; batches take up to 1,000 paths
+and answer per item with `done`, `conflict`, `skipped` or `failed`):
+
+| Route | Purpose |
+| --- | --- |
+| `/api/v1/nodes/<node>/mkdir`, `/rename` | New folder, rename in place. |
+| `/api/v1/nodes/<node>/copy`, `/move` | `{sources, dest_dir, conflict}` within one node. |
+| `/api/v1/nodes/<node>/trash`, `/delete` | `{paths}`: to the trash, or permanently. |
+| `GET /api/v1/trash` | Every node's trash (offline nodes listed without items). |
+| `/api/v1/nodes/<node>/trash/restore`, `/trash/purge`, `/trash/empty` | Restore or purge `{ids}`, or empty the node's trash. |
+| `POST /api/v1/nodes/<node>/uploads` | Start an upload: `{dir, relative_path, size, mtime_ms, conflict}`. `relative_path` may contain folders, which are created. |
+| `PUT /api/v1/uploads/<id>?offset=<n>` | One chunk (the body, with `Content-Length`). A wrong offset is `416`. |
+| `GET` / `DELETE /api/v1/uploads/<id>` | The confirmed offset (to resume after an error), or cancel. |
+| `POST /api/v1/uploads/<id>/finish` | Finish, optionally with a new conflict mode. |
+| `PUT /api/v1/nodes/<node>/text?path=..&base_size=..&base_mtime_ms=..` | Save a quick text edit (the body is the new text). A file that changed since it was opened is refused with `412 stale` unless `force=true`. |
+| `/api/v1/pins`, `/api/v1/recent` | Pinned folders and recent files, stored on the hub. |
+| `GET /api/v1/audit?action=file.&node=..&result=error&q=..&before=..` | The audit log, newest first, with filters. |
+
+Upload sessions are kept for 7 days without activity, so an interrupted upload
+resumes from the last confirmed byte instead of starting over.

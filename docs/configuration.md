@@ -12,7 +12,7 @@ The hub reads a TOML file (`keepnet-hub serve --config hub.toml`, or the path in
 | `data_dir` | `KEEPNET_DATA_DIR` | `./data` | Holds the SQLite databases, `keepnet.db` (accounts, nodes, settings, audit log) and `index.db` (the file index), and the preview cache (`previews/`). |
 | `ui_dir` | `KEEPNET_UI_DIR` | `./web/dist` if present | The built web UI. |
 | `preview_cache_mb` | `KEEPNET_PREVIEW_CACHE_MB` | `10240` | Preview cache size limit in MB. The least recently used previews are removed when it's exceeded. |
-| `trash_days` | `KEEPNET_TRASH_DAYS` | `30` | Days trash is kept (used once trash exists). |
+| `trash_days` | `KEEPNET_TRASH_DAYS` | `30` | Days trashed items are kept. Once an hour the hub asks every online node to delete older ones. `0` keeps them until you empty the trash. |
 | `dev_mode` | `KEEPNET_DEV_MODE` | `false` | Enables development-only endpoints. Never enable it in a real deployment. |
 | `insecure_cookies` | `KEEPNET_INSECURE_COOKIES` | `false` | Drops the `Secure` cookie flag. Happens automatically when `public_url` is plain HTTP on a loopback address. |
 | `trust_forwarded_for` | `KEEPNET_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for the client IP (login rate limiting, audit log) when behind a reverse proxy. The hub uses the last entry, the one your proxy appends. Leave it off without a proxy (including with the hub's own `[tls]`), or clients can spoof their address. |
@@ -177,7 +177,9 @@ container image.
 | `credential` | The agent's secret. Keep the file private; revoke it from the hub's admin page if it leaks. |
 | `allow_insecure_http` | Allow `http://`/`ws://` to the hub. Only honored for loopback hub URLs (development). |
 | `ca_cert` | Extra CA certificate (PEM) to trust for the hub, e.g. a private CA. Set with `join --ca-cert`. The agent stores the file's absolute path and reads it each time it connects, so keep the file where it is. |
-| `read_only_paths` | Paths the agent refuses to write under, enforced by the agent itself. |
+| `read_only_paths` | Folders (or files) the agent refuses to change: no uploads, edits, renames, moves out, trash or deletes at or below them. Enforced by the agent itself, also through symlinks and, on macOS and Windows, regardless of letter case. |
+| `trash_roots` | Extra folders that can hold a `.keepnet-trash`, used first for items on the same filesystem. Optional. |
+| `trash_roots_only` | `true` uses only `trash_roots` (no trash at volume roots or in the home folder). Meant for tests and development. |
 | `[index]` | Indexing knobs for this machine (below). `join` keeps this table when it rewrites the file. |
 
 ### Environment variables
@@ -250,5 +252,26 @@ for real-time updates everywhere. If the agent's own `max_watches` cap was what
 ran out, raise that instead. `keepnet-agent doctor` shows the current limit, and
 suggests a higher kernel limit only when the kernel's was the one hit, and a
 higher `max_watches` when the agent's cap was.
+
+### Trash
+
+Trash stays on each node, on the same filesystem as the item, so trashing is a
+rename and never copies data. For each item the agent uses the first of:
+
+1. a `trash_roots` folder on the same filesystem,
+2. `.keepnet-trash` at the root of the item's filesystem (volume), if the agent's
+   user can create it there,
+3. `.keepnet-trash` in the agent user's home folder, if that is on the same
+   filesystem.
+
+If none works (say, a USB drive the agent can't write the root of), the item can't
+be trashed and the UI offers to delete it permanently instead. Trashed items are
+deleted after the hub's `trash_days`. To give such a drive a trash, create a folder
+on it that the agent's user owns and list it in `trash_roots`:
+
+```toml
+read_only_paths = ["/srv/data/archive"]
+trash_roots = ["/srv/data"]
+```
 
 Log verbosity follows `RUST_LOG` (default `info`).

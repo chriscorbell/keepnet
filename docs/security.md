@@ -67,7 +67,10 @@ carry `Secure`. [self-hosting.md](self-hosting.md#https) covers the options.
 - Files are served with a sandboxing Content-Security-Policy, and types that could
   run script in the hub's origin (HTML, SVG, XML, JavaScript) are always downloaded,
   never rendered inline.
-- Logins, enrollment and node changes are recorded in an audit log.
+- Logins, enrollment, node changes and every file change (upload, edit, new
+  folder, rename, copy, move, trash, restore, permanent delete, emptying the
+  trash), including refused attempts, are recorded in an audit log, viewable and
+  filterable on the Activity page.
 - The hub image runs as a non-root user (uid 10001). The Compose example also drops
   all capabilities, sets `no-new-privileges` and uses a read-only root filesystem.
 
@@ -91,3 +94,34 @@ carry `Secure`. [self-hosting.md](self-hosting.md#https) covers the options.
   once the agent is enrolled the variable is ignored, and you should remove it. The
   agent checks that it can write its config folder before it spends the token, so a
   folder with the wrong owner fails without using it up.
+
+## What the agent enforces
+
+The agent treats the hub as untrusted input for writes:
+
+- **Read-only paths.** Before creating, changing or removing anything (including
+  the source of a move, rename or trash) the agent checks `read_only_paths` against
+  the path as sent and against the path with symlinks in its parent folders
+  resolved, and read-only paths that are themselves symlinks protect their target
+  too. Matching is by whole path segments, and case-insensitive on macOS and
+  Windows. Refusals are the error `read_only_path`.
+- **Paths.** `..` and `.` segments, empty segments, the filesystem root and drive
+  roots are refused. Names are checked for the node's OS (no `/`, control
+  characters, Windows-reserved characters or device names).
+- **Nothing is overwritten silently.** Creating a name that exists is a conflict
+  unless the request says to keep both or to replace, and "replace" moves the old
+  item to the trash first. Uploads and edits are written to a partial file, fsynced
+  and renamed into place, so a crash or a dropped connection never leaves a
+  truncated file under the real name. Uploads and copies are renamed into place
+  without overwriting; a quick edit replaces its file only if the file still
+  matches what the editor opened (unless the owner chooses to overwrite).
+- **Keepnet's own names** (`.keepnet-trash`, `.keepnet-partial*`) can't be created,
+  renamed to or targeted, and never show up in listings or the index.
+- **Bytes** for uploads and edits are fetched from the hub by the agent with its
+  own credential, by a one-time transfer id bound to that node.
+
+Limits worth knowing: the agent acts with its OS user's permissions, so anything
+that user can write outside `read_only_paths` is writable through Keepnet. A
+symlink swapped in by another local process between the check and the write
+(a race on the node itself) isn't defended against; the threat model is a
+compromised hub, not a hostile local user.
