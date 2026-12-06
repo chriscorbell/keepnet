@@ -40,6 +40,7 @@ const node: NodeSummary = {
   volumes: [],
   writable: true,
   read_only_paths: [],
+  transfers: true,
 }
 
 export const caps: PreviewCapabilities = {

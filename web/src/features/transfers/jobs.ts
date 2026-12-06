@@ -130,6 +130,12 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
         createdAt: t,
         finishedAt: null,
         canRetry: false,
+        serverId: null,
+        verification: null,
+        waitingFor: null,
+        canPause: false,
+        canResume: false,
+        notes: [],
       }
       entries.set(id, { job, controls, sampleAt: t, sampleBytes: 0 })
       order = [id, ...order]
@@ -173,6 +179,17 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
       publish()
       e.controls.retry()
     },
+
+    // M5 contract stubs; the transfers builder implements them.
+    pause(id) {
+      entries.get(id)?.controls.pause?.()
+    },
+
+    resume(id) {
+      entries.get(id)?.controls.resume?.()
+    },
+
+    syncServerJobs() {},
 
     remove(id) {
       if (!entries.delete(id)) return

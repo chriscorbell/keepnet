@@ -16,6 +16,7 @@ pub mod nodes;
 pub mod preview;
 pub mod state;
 pub mod tls;
+pub mod transfer_jobs;
 pub mod user;
 pub mod util;
 pub mod zipstream;
@@ -160,6 +161,8 @@ pub async fn start(config: Config) -> Result<RunningHub> {
     // upload sessions.
     http::trash::spawn_auto_purge(state.clone());
     http::upload::spawn_cleanup(state.clone());
+    // Copies and moves between nodes: resume what was left unfinished.
+    transfer_jobs::TransferJobs::spawn(state.clone());
 
     let shutdown = state.shutdown.clone();
     let make_service = app.into_make_service_with_connect_info::<SocketAddr>();

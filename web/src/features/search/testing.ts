@@ -20,6 +20,7 @@ export function node(name: string, online = true): NodeSummary {
     volumes: [],
     writable: online,
     read_only_paths: [],
+    transfers: true,
   }
 }
 

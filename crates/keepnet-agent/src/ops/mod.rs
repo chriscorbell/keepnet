@@ -3,6 +3,7 @@
 //! `write/` (M4), `hash.rs` (M5); the index lives in `crate::index` (M2).
 
 pub mod fs;
+pub mod hash;
 pub mod read;
 pub mod volumes;
 pub mod write;

@@ -595,6 +595,15 @@ impl Ctx {
             } => {
                 self.read_range(id, transfer_id, path, offset, length).await;
             }
+            // The fake agent never advertises `hash`.
+            AgentRequest::Hash(_) | AgentRequest::Tree { .. } => self.reply(
+                id,
+                false,
+                Err(ErrorBody::new(
+                    ErrorCode::Unsupported,
+                    "the fake agent can't hash",
+                )),
+            ),
         }
     }
 

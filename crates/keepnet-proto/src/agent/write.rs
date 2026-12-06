@@ -168,6 +168,115 @@ pub enum WriteRequest {
     PurgeExpired { max_age_ms: i64 },
     /// Delete everything in every trash folder. [`WriteResponse::Purged`].
     EmptyTrash,
+
+    // --- Receiving a copy from another node (M5; needs `hash` too) ---------
+    //
+    // A copy between nodes is built in a hidden *stage* next to the final
+    // target `path`: `<folder of path>/.keepnet-partial-<receive id>`, a file
+    // for a file item and a folder for a folder item. `receive_id` follows
+    // the upload id rules ([`valid_upload_id`]). Entries inside a folder
+    // stage are named by `rel`, a `/`-separated path below the item whose
+    // segments must be valid, non-internal names (`""` is the item itself).
+    // Nothing touches the target's name until `receive_finish` renames the
+    // complete stage into place, without overwriting anything. Every request
+    // checks `path` with the write guard (read-only paths are refused with
+    // `read_only_path`), exactly like an upload.
+    /// Prepare to receive the item `path` (`kind` is `file` or `dir`;
+    /// `size` is the file's size, 0 for a folder). With `ask` / `skip` and
+    /// `path` taken, answers [`WriteResponse::Conflict`] /
+    /// [`WriteResponse::Skipped`] and creates nothing. Otherwise creates
+    /// missing parent folders and the stage (reusing one that exists, to
+    /// resume) and answers [`WriteResponse::ReceiveState`]: the file stage's
+    /// length, or 0 for a folder. `replace` and `keep_both` are applied at
+    /// finish.
+    ReceiveOpen {
+        receive_id: String,
+        path: String,
+        kind: crate::fs::EntryKind,
+        #[serde(default)]
+        size: u64,
+        conflict: ConflictMode,
+    },
+    /// Create the folder `rel` inside a folder stage (its parent must
+    /// exist; one that exists already is fine). [`WriteResponse::Ack`].
+    ReceiveMkdir {
+        receive_id: String,
+        path: String,
+        rel: String,
+    },
+    /// Append `length` bytes pulled from `transfer_id` to the file `rel` of
+    /// the stage (`""` for a file item), at `offset`, which must be the
+    /// file's current length (`range_not_satisfiable` otherwise; a missing
+    /// file counts as length 0 and is created). First hashes the file's
+    /// first `offset` bytes from disk, then hashes the pulled bytes as they
+    /// are written, fsyncs, and answers [`WriteResponse::ReceiveHashed`]
+    /// with the new length and the BLAKE3 of the whole file. `length: 0`
+    /// pulls nothing (`transfer_id` may be empty) and just hashes. Progress
+    /// frames count the bytes hashed and received. If the bytes stop early,
+    /// what arrived stays (fsynced) and the request fails; the next chunk
+    /// resumes from the file's length.
+    ReceiveChunk {
+        receive_id: String,
+        path: String,
+        #[serde(default)]
+        rel: String,
+        transfer_id: String,
+        offset: u64,
+        length: u64,
+    },
+    /// The current length of the file `rel` of the stage:
+    /// [`WriteResponse::ReceiveState`], or `not_found` when it (or the
+    /// stage) doesn't exist.
+    ReceiveStatus {
+        receive_id: String,
+        path: String,
+        #[serde(default)]
+        rel: String,
+    },
+    /// Set the modification time and (on Unix) the permission bits of the
+    /// entry `rel` inside the stage (`""`: the stage itself). `mode` is
+    /// masked to `0o1777` (no setuid or setgid) and ignored on Windows.
+    /// [`WriteResponse::Ack`].
+    ReceiveMeta {
+        receive_id: String,
+        path: String,
+        #[serde(default)]
+        rel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mtime_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+    },
+    /// Remove the file `rel` from the stage (a copy that failed
+    /// verification); `""` truncates a file item's stage to 0 bytes. Fine
+    /// if it's already gone. [`WriteResponse::Ack`].
+    ReceiveDiscard {
+        receive_id: String,
+        path: String,
+        #[serde(default)]
+        rel: String,
+    },
+    /// Move the complete stage into place, like `upload_finish`: for a file
+    /// item, the stage must be exactly `size` bytes. Applies `conflict` to
+    /// `path` (`replace` trashes the existing item just before the rename,
+    /// failing with `cannot_trash` and changing nothing when it can't),
+    /// sets `mtime_ms` and `mode` on the item, fsyncs, and renames without
+    /// overwriting. Answers [`WriteResponse::Done`], or `Conflict` /
+    /// `Skipped` (the stage stays for `conflict` and is removed for `skip`).
+    ReceiveFinish {
+        receive_id: String,
+        path: String,
+        #[serde(default)]
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mtime_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+        conflict: ConflictMode,
+    },
+    /// Remove the stage and everything in it (fine if it's already gone).
+    /// [`WriteResponse::Ack`].
+    ReceiveAbort { receive_id: String, path: String },
 }
 
 /// Agent -> hub results of [`WriteRequest`]s.
@@ -210,6 +319,16 @@ pub enum WriteResponse {
         count: u64,
     },
     Ack,
+    /// `receive_open` / `receive_status`: the file holds `offset` bytes.
+    ReceiveState {
+        offset: u64,
+    },
+    /// `receive_chunk`: the file now holds `offset` bytes (fsynced), whose
+    /// BLAKE3 is `blake3` (lowercase hex).
+    ReceiveHashed {
+        offset: u64,
+        blake3: String,
+    },
 }
 
 /// What the agent writes to [`TRASH_META_FILE`] in each trash entry folder.
@@ -258,6 +377,40 @@ mod tests {
             r#"{"kind":"write","write_kind":"purged","count":3}"#
         );
         assert_eq!(r.capability(), CAP_FS_WRITE);
+    }
+
+    #[test]
+    fn receive_wire_shapes() {
+        let r = AgentRequest::Write(WriteRequest::ReceiveChunk {
+            receive_id: "abcdefghijklmnop".into(),
+            path: "/srv/data/photos".into(),
+            rel: "2024/a.jpg".into(),
+            transfer_id: "t".into(),
+            offset: 0,
+            length: 9,
+        });
+        let s = serde_json::to_string(&r).unwrap();
+        assert!(s.contains(r#""write_op":"receive_chunk""#), "{s}");
+        assert_eq!(serde_json::from_str::<AgentRequest>(&s).unwrap(), r);
+        // `rel` may be left out for a file item.
+        let r: WriteRequest = serde_json::from_str(
+            r#"{"write_op":"receive_status","receive_id":"abcdefghijklmnop","path":"/a"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            WriteRequest::ReceiveStatus {
+                receive_id: "abcdefghijklmnop".into(),
+                path: "/a".into(),
+                rel: String::new(),
+            }
+        );
+        let a = AgentResponse::Write(WriteResponse::ReceiveHashed {
+            offset: 9,
+            blake3: "00".repeat(32),
+        });
+        let s = serde_json::to_string(&a).unwrap();
+        assert!(s.contains(r#""write_kind":"receive_hashed""#), "{s}");
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub mod conflict;
 pub mod copy;
 pub mod fsutil;
 pub mod guard;
+pub mod receive;
 pub mod trash;
 pub mod upload;
 
@@ -367,6 +368,17 @@ async fn run(ctx: &Ctx, write: &Arc<WriteCtx>, work: &Work, req: WriteRequest) -
             let r = on_pool!(move |w: &WriteCtx, k: &Work| trash::empty(w, k)
                 .map(|count| WriteResponse::Purged { count }));
             Finished::of(r, |_| Vec::new())
+        }
+        req @ (WriteRequest::ReceiveOpen { .. }
+        | WriteRequest::ReceiveMkdir { .. }
+        | WriteRequest::ReceiveChunk { .. }
+        | WriteRequest::ReceiveStatus { .. }
+        | WriteRequest::ReceiveMeta { .. }
+        | WriteRequest::ReceiveDiscard { .. }
+        | WriteRequest::ReceiveFinish { .. }
+        | WriteRequest::ReceiveAbort { .. }) => {
+            let (result, changed) = receive::run(write, &pull, req, work).await;
+            Finished { result, changed }
         }
     }
 }

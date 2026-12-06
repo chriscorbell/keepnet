@@ -49,6 +49,9 @@ pub enum ErrorCode {
     /// The item has no trash on its filesystem (no writable volume root or
     /// home folder there); deleting it would be permanent.
     CannotTrash,
+    /// A copy between nodes arrived with a different BLAKE3 hash than the
+    /// source has (M5). The bad copy was discarded.
+    HashMismatch,
     /// The peer doesn't support this operation (or protocol version).
     Unsupported,
     /// The agent didn't answer in time.
@@ -86,7 +89,9 @@ impl ErrorCode {
             ErrorCode::NoSpace => 507,
             ErrorCode::Timeout => 504,
             ErrorCode::Cancelled => 499,
-            ErrorCode::Io | ErrorCode::Internal | ErrorCode::Unknown => 500,
+            ErrorCode::Io | ErrorCode::Internal | ErrorCode::HashMismatch | ErrorCode::Unknown => {
+                500
+            }
         }
     }
 }

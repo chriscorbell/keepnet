@@ -13,6 +13,7 @@ mod index;
 mod nodes;
 mod preview;
 mod search;
+mod transfers;
 
 pub use admin::*;
 pub use auth::*;
@@ -23,6 +24,7 @@ pub use index::*;
 pub use nodes::*;
 pub use preview::*;
 pub use search::*;
+pub use transfers::*;
 
 use crate::error::ErrorBody;
 use serde::{Deserialize, Serialize};

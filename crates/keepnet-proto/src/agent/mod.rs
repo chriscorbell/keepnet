@@ -24,10 +24,12 @@
 //! [`ErrorCode::Unsupported`](crate::ErrorCode::Unsupported).
 
 mod fs_ops;
+pub mod hash;
 pub mod index;
 pub mod write;
 
 pub use fs_ops::*;
+pub use hash::CAP_HASH;
 pub use index::CAP_INDEX;
 pub use write::CAP_FS_WRITE;
 
@@ -45,8 +47,8 @@ pub const CAP_FS_READ: &str = "fs.read";
 // [`index::CAP_INDEX`].
 // Capability "fs.write" (uploads, edits, mkdir, rename, copy/move in the
 // node, trash): see [`write::CAP_FS_WRITE`].
-// Reserved for later milestones:
-// "hash"      (M5: BLAKE3)
+// Capability "hash" (M5: BLAKE3, the source side of copies between nodes,
+// and with "fs.write" the receiving side): see [`hash::CAP_HASH`].
 
 /// WebSocket close code: the agent credential was revoked or is unknown.
 pub const CLOSE_REVOKED: u16 = 4001;

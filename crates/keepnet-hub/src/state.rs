@@ -36,6 +36,8 @@ pub struct AppState {
     /// Directory the web UI is served from, if any.
     pub ui_dir: Option<std::path::PathBuf>,
     pub previews: Previews,
+    /// Copies and moves between nodes (M5): the job runner.
+    pub transfer_jobs: crate::transfer_jobs::TransferJobs,
     setup_done: AtomicBool,
 }
 
@@ -51,8 +53,10 @@ impl AppState {
             db.clone(),
             config.preview_cache_mb.saturating_mul(1024 * 1024),
         );
+        let transfer_jobs = crate::transfer_jobs::TransferJobs::new(config.transfers.clone());
         Arc::new(AppState {
             previews,
+            transfer_jobs,
             config,
             cookie_secure,
             db,

@@ -16,6 +16,7 @@ pub mod preview_media;
 pub mod search;
 pub mod session;
 pub mod text;
+pub mod transfers;
 pub mod trash;
 pub mod ui;
 pub mod upload;
@@ -40,7 +41,8 @@ pub fn router(state: Shared) -> Router {
         .merge(fileops::routes())
         .merge(trash::routes())
         .merge(audit::routes())
-        .merge(library::routes());
+        .merge(library::routes())
+        .merge(transfers::routes());
     let json = json.layer(CompressionLayer::new());
 
     // Raw bytes and zips: never compressed.

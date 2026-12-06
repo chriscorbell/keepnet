@@ -51,6 +51,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 
 [dev-dependencies]
 keepnet-agent = { path = "../keepnet-agent" }
+blake3.workspace = true
 zip.workspace = true
 tokio-tungstenite.workspace = true
 reqwest = { workspace = true, features = ["multipart", "query"] }

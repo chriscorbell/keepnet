@@ -137,6 +137,7 @@ const node = (over: Partial<NodeSummary> = {}): NodeSummary => ({
   volumes: [],
   writable: true,
   read_only_paths: [],
+  transfers: true,
   ...over,
 })
 

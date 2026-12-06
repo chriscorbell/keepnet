@@ -1,7 +1,7 @@
 // Generated from crates/keepnet-proto. Do not edit by hand.
 // Regenerate: KEEPNET_UPDATE_TS=1 cargo test -p keepnet-proto --test ts_bindings
 
-export type ErrorCode = "invalid_request" | "unauthorized" | "forbidden" | "csrf_required" | "rate_limited" | "setup_required" | "already_set_up" | "invalid_token" | "node_not_found" | "node_offline" | "not_found" | "permission_denied" | "not_a_directory" | "is_a_directory" | "conflict" | "read_only_path" | "no_space" | "range_not_satisfiable" | "stale" | "cannot_trash" | "unsupported" | "timeout" | "cancelled" | "io" | "internal";
+export type ErrorCode = "invalid_request" | "unauthorized" | "forbidden" | "csrf_required" | "rate_limited" | "setup_required" | "already_set_up" | "invalid_token" | "node_not_found" | "node_offline" | "not_found" | "permission_denied" | "not_a_directory" | "is_a_directory" | "conflict" | "read_only_path" | "no_space" | "range_not_satisfiable" | "stale" | "cannot_trash" | "hash_mismatch" | "unsupported" | "timeout" | "cancelled" | "io" | "internal";
 
 export type ErrorBody = { code: ErrorCode, message: string, 
 /**
@@ -143,7 +143,13 @@ writable: boolean,
  * Wire paths the agent refuses to write under (from its config, while
  * online). Writes there are disabled in the UI.
  */
-read_only_paths: Array<string>, };
+read_only_paths: Array<string>, 
+/**
+ * Online and its agent supports verified copies between nodes (`hash`,
+ * M5). A node needs this to be a transfer's source, and this plus
+ * `writable` to be its destination.
+ */
+transfers: boolean, };
 
 export type ListResponse = { node: string, 
 /**
@@ -636,6 +642,127 @@ result?: string,
  */
 q?: string, };
 
+export type TransferKind = "copy" | "move";
+
+export type CreateTransferRequest = { kind: TransferKind, source_node: string, sources: Array<string>, dest_node: string, dest_dir: string, conflict?: ConflictMode, };
+
+export type TransferState = "queued" | "running" | "paused" | "waiting_node" | "needs_answer" | "done" | "failed" | "cancelled";
+
+export type TransferPhase = "scanning" | "checking" | "copying" | "verifying" | "finishing" | "trashing";
+
+export type TransferItemStatus = "pending" | "running" | "conflict" | "done" | "skipped" | "failed" | "cancelled";
+
+export type TransferFileError = { 
+/**
+ * `/`-separated path below the item.
+ */
+rel: string, error: ErrorBody, };
+
+export type TransferItem = { 
+/**
+ * Wire path on the source node.
+ */
+source: string, name: string, 
+/**
+ * `file` or `dir` (unknown until scanned: `file`).
+ */
+kind: EntryKind, status: TransferItemStatus, 
+/**
+ * The conflict mode in effect for this item.
+ */
+conflict: ConflictMode, 
+/**
+ * `done`: the copy's wire path on the destination node (a numbered name
+ * with `keep_both`).
+ */
+dest?: string, 
+/**
+ * `conflict` and `skipped`: the entry already at the destination.
+ */
+existing?: FileEntry, bytes_total: number, 
+/**
+ * Bytes copied and confirmed (fsynced) by the destination, plus the
+ * file in flight.
+ */
+bytes_done: number, 
+/**
+ * Files in the item (1 for a file item).
+ */
+files_total: number, 
+/**
+ * Files copied and verified.
+ */
+files_done: number, files_failed: number, 
+/**
+ * Symlinks and special files inside a folder, which aren't copied
+ * between nodes.
+ */
+left_out: number, 
+/**
+ * A move whose copy is done but whose source stayed where it was, and
+ * why (`read_only_path`, `cannot_trash`, `stale` when it changed after
+ * it was copied, `invalid_request` when entries were left out).
+ */
+source_kept?: ErrorBody, 
+/**
+ * `failed`: why.
+ */
+error?: ErrorBody, 
+/**
+ * Files inside a folder item that failed (at most `MAX_ITEM_FAILURES`).
+ */
+failures?: Array<TransferFileError>, };
+
+export type TransferJob = { id: string, kind: TransferKind, source_node: string, dest_node: string, dest_dir: string, state: TransferState, 
+/**
+ * While `running`.
+ */
+phase?: TransferPhase, 
+/**
+ * While `running`: the source wire path being worked on.
+ */
+current?: string, 
+/**
+ * `waiting_node`: the name of the node that is offline.
+ */
+waiting_for?: string, 
+/**
+ * Grows while folders are scanned.
+ */
+bytes_total: number, bytes_done: number, files_total: number, 
+/**
+ * Files copied and verified (equal BLAKE3 hashes on both nodes).
+ */
+files_done: number, 
+/**
+ * In request order.
+ */
+items: Array<TransferItem>, 
+/**
+ * `failed`: a summary. While retrying after a transient problem: the
+ * last one.
+ */
+error?: ErrorBody, created_at_ms: number, updated_at_ms: number, finished_at_ms?: number, };
+
+export type TransferList = { 
+/**
+ * Newest first: every unfinished job and the newest
+ * `MAX_FINISHED_TRANSFERS` finished ones.
+ */
+jobs: Array<TransferJob>, };
+
+export type TransferAnswer = { 
+/**
+ * The item's source wire path.
+ */
+source: string, 
+/**
+ * `replace`, `keep_both` or `skip` (`ask` is refused).
+ */
+conflict: ConflictMode, };
+
+export type ResolveTransferRequest = { answers: Array<TransferAnswer>, };
+
 export const CSRF_HEADER = "x-keepnet-csrf";
 export const CSRF_HEADER_VALUE = "1";
 export const SESSION_COOKIE = "keepnet_session";
@@ -646,6 +773,8 @@ export const SEARCH_MAX_QUERY_CHARS = 256;
 export const IGNORE_MAX_PATTERNS = 500;
 export const IGNORE_MAX_PATTERN_LEN = 1024;
 
+export const MAX_FINISHED_TRANSFERS = 100;
+export const MAX_ITEM_FAILURES = 20;
 export const MAX_BATCH_ITEMS = 1000;
 export const MAX_RECENT = 200;
 export const UPLOAD_CHUNK_BYTES = 8388608;
@@ -699,4 +828,12 @@ export const ROUTES = {
   pin: "/api/v1/pins/{id}",
   recent: "/api/v1/recent",
   audit: "/api/v1/audit",
+  transfers: "/api/v1/transfers",
+  transfersClear: "/api/v1/transfers/clear",
+  transfer: "/api/v1/transfers/{id}",
+  transferCancel: "/api/v1/transfers/{id}/cancel",
+  transferPause: "/api/v1/transfers/{id}/pause",
+  transferResume: "/api/v1/transfers/{id}/resume",
+  transferRetry: "/api/v1/transfers/{id}/retry",
+  transferResolve: "/api/v1/transfers/{id}/resolve",
 } as const;

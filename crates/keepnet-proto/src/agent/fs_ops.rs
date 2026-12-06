@@ -3,6 +3,7 @@
 //! Grouped by area. New areas (index, writes, hashing) add variants here,
 //! gated by a capability string in [`super::Hello::capabilities`].
 
+use super::hash::{HashRequest, HashResponse, TreeEntry};
 use super::index::{IndexRequest, IndexResponse};
 use super::write::{WriteRequest, WriteResponse};
 use crate::fs::{FileEntry, Volume};
@@ -41,6 +42,20 @@ pub enum AgentRequest {
     // --- fs.write --------------------------------------------------------
     /// A file change; see [`super::write`].
     Write(WriteRequest),
+
+    // --- hash (M5) ---------------------------------------------------------
+    /// BLAKE3 of a file, or the hashed source read of a copy; see
+    /// [`super::hash`].
+    Hash(HashRequest),
+    /// Everything below `path` for a copy between nodes: answered with
+    /// [`AgentResponse::Tree`] frames (`more: true` on all but the last, at
+    /// most [`super::hash::TREE_CHUNK_ENTRIES`] entries each, an empty
+    /// keepalive frame at least every 15 s while the walk is silent).
+    /// Pre-order: the item itself first (`rel: ""`), every folder before
+    /// its children. `path` itself is followed if it is a symlink (like
+    /// `stat`), links below it are reported and never followed. A folder
+    /// that can't be listed is reported with `error` and the walk goes on.
+    Tree { path: String },
 }
 
 impl AgentRequest {
@@ -53,6 +68,7 @@ impl AgentRequest {
             | AgentRequest::ReadRange { .. } => super::CAP_FS_READ,
             AgentRequest::Index(_) => super::index::CAP_INDEX,
             AgentRequest::Write(_) => super::write::CAP_FS_WRITE,
+            AgentRequest::Hash(_) | AgentRequest::Tree { .. } => super::hash::CAP_HASH,
         }
     }
 }
@@ -85,6 +101,12 @@ pub enum AgentResponse {
     Index(IndexResponse),
     /// An answer to [`AgentRequest::Write`] (or a progress frame).
     Write(WriteResponse),
+    /// An answer to [`AgentRequest::Hash`] (or a progress frame).
+    Hash(HashResponse),
+    /// A slice of an [`AgentRequest::Tree`] walk.
+    Tree {
+        entries: Vec<TreeEntry>,
+    },
 }
 
 /// Max entries per [`AgentResponse::DirChunk`] frame.

@@ -40,4 +40,9 @@ pub struct NodeSummary {
     /// online). Writes there are disabled in the UI.
     #[serde(default)]
     pub read_only_paths: Vec<String>,
+    /// Online and its agent supports verified copies between nodes (`hash`,
+    /// M5). A node needs this to be a transfer's source, and this plus
+    /// `writable` to be its destination.
+    #[serde(default)]
+    pub transfers: bool,
 }

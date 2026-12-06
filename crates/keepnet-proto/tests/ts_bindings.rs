@@ -98,6 +98,18 @@ fn generate() -> String {
     decl::<api::RecentItem>(&cfg, &mut out);
     decl::<api::RecordRecentRequest>(&cfg, &mut out);
     decl::<api::AuditQuery>(&cfg, &mut out);
+    // Transfers between nodes (M5).
+    decl::<api::TransferKind>(&cfg, &mut out);
+    decl::<api::CreateTransferRequest>(&cfg, &mut out);
+    decl::<api::TransferState>(&cfg, &mut out);
+    decl::<api::TransferPhase>(&cfg, &mut out);
+    decl::<api::TransferItemStatus>(&cfg, &mut out);
+    decl::<api::TransferFileError>(&cfg, &mut out);
+    decl::<api::TransferItem>(&cfg, &mut out);
+    decl::<api::TransferJob>(&cfg, &mut out);
+    decl::<api::TransferList>(&cfg, &mut out);
+    decl::<api::TransferAnswer>(&cfg, &mut out);
+    decl::<api::ResolveTransferRequest>(&cfg, &mut out);
 
     // Constants.
     let consts: &[(&str, &str)] = &[
@@ -124,7 +136,9 @@ fn generate() -> String {
         ignore::MAX_PATTERN_LEN
     ));
     out.push_str(&format!(
-        "export const MAX_BATCH_ITEMS = {};\nexport const MAX_RECENT = {};\nexport const UPLOAD_CHUNK_BYTES = {};\nexport const MAX_NAME_BYTES = {};\nexport const TRASH_DIR_NAME = {:?};\nexport const PARTIAL_PREFIX = {:?};\n\n",
+        "export const MAX_FINISHED_TRANSFERS = {};\nexport const MAX_ITEM_FAILURES = {};\nexport const MAX_BATCH_ITEMS = {};\nexport const MAX_RECENT = {};\nexport const UPLOAD_CHUNK_BYTES = {};\nexport const MAX_NAME_BYTES = {};\nexport const TRASH_DIR_NAME = {:?};\nexport const PARTIAL_PREFIX = {:?};\n\n",
+        api::MAX_FINISHED_TRANSFERS,
+        api::MAX_ITEM_FAILURES,
         api::MAX_BATCH_ITEMS,
         api::MAX_RECENT,
         api::UPLOAD_CHUNK_BYTES,
@@ -177,6 +191,14 @@ fn generate() -> String {
         ("pin", routes::PIN),
         ("recent", routes::RECENT),
         ("audit", routes::AUDIT),
+        ("transfers", routes::TRANSFERS),
+        ("transfersClear", routes::TRANSFERS_CLEAR),
+        ("transfer", routes::TRANSFER),
+        ("transferCancel", routes::TRANSFER_CANCEL),
+        ("transferPause", routes::TRANSFER_PAUSE),
+        ("transferResume", routes::TRANSFER_RESUME),
+        ("transferRetry", routes::TRANSFER_RETRY),
+        ("transferResolve", routes::TRANSFER_RESOLVE),
     ];
     out.push_str("/** API route templates; fill `{name}` and `{*path}` placeholders. */\n");
     out.push_str("export const ROUTES = {\n");

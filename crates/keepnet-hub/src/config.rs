@@ -40,6 +40,33 @@ pub struct Config {
     /// it more time than a loaded test machine might leave the defaults.
     #[serde(skip)]
     pub search_tuning: crate::index::search::Tuning,
+    /// Copies and moves between nodes (`[transfers]`).
+    pub transfers: TransfersConfig,
+}
+
+/// Limits for copies and moves between nodes (`[transfers]`, M5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TransfersConfig {
+    /// Files streaming between nodes at once, across every job
+    /// (`KEEPNET_TRANSFERS_MAX_ACTIVE`). At least 1.
+    pub max_active: usize,
+    /// Files streaming at once that involve any one node, as source or
+    /// destination (`KEEPNET_TRANSFERS_PER_NODE`). At least 1.
+    pub per_node: usize,
+    /// Bandwidth limit for all transfers together, in bytes per second; 0
+    /// is unlimited (`KEEPNET_TRANSFERS_MAX_BYTES_PER_SEC`).
+    pub max_bytes_per_sec: u64,
+}
+
+impl Default for TransfersConfig {
+    fn default() -> Self {
+        Self {
+            max_active: 4,
+            per_node: 2,
+            max_bytes_per_sec: 0,
+        }
+    }
 }
 
 /// The hub's own TLS certificate (`[tls]`). Both files are PEM and are
@@ -68,6 +95,7 @@ impl Default for Config {
             previews: Default::default(),
             tls: None,
             search_tuning: Default::default(),
+            transfers: TransfersConfig::default(),
         }
     }
 }

@@ -56,6 +56,7 @@ impl NodeRow {
             // Filled from the live connection by the caller (see `http::nodes`).
             writable: false,
             read_only_paths: Vec::new(),
+            transfers: false,
         }
     }
 }

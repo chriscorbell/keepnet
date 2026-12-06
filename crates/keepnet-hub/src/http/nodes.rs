@@ -54,6 +54,11 @@ pub fn live_summary(state: &Shared, row: &NodeRow, now: i64) -> keepnet_proto::a
         if summary.writable {
             summary.read_only_paths = agent.hello.read_only_paths.clone();
         }
+        summary.transfers = agent
+            .hello
+            .capabilities
+            .iter()
+            .any(|c| c == keepnet_proto::agent::CAP_HASH);
     }
     summary
 }

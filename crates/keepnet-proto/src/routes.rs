@@ -136,6 +136,36 @@ pub const RECENT: &str = "/api/v1/recent";
 /// GET `api::AuditQuery` as the query string -> `api::AuditList`.
 pub const AUDIT: &str = "/api/v1/audit";
 
+// --- Transfers between nodes (M5) -------------------------------------------
+//
+// Jobs live on the hub (see `api::TransferJob`). Every mutation is recorded
+// in the audit log. Poll `TRANSFERS` (about once a second while anything is
+// active) for live progress.
+
+/// GET -> `api::TransferList`; POST `api::CreateTransferRequest` ->
+/// `api::TransferJob` (201).
+pub const TRANSFERS: &str = "/api/v1/transfers";
+/// POST -> 204. Forgets every finished job (a failed one is cancelled first,
+/// which removes its partial data).
+pub const TRANSFERS_CLEAR: &str = "/api/v1/transfers/clear";
+/// GET -> `api::TransferJob`; DELETE -> 204 forgets a finished job (409
+/// `conflict` while it is unfinished; a failed one is cancelled first).
+pub const TRANSFER: &str = "/api/v1/transfers/{id}";
+/// POST -> `api::TransferJob`. Stops the job and removes its partial data on
+/// the destination (later, if the node is offline). Items already done stay.
+pub const TRANSFER_CANCEL: &str = "/api/v1/transfers/{id}/cancel";
+/// POST -> `api::TransferJob`. Stops the work in flight; what was confirmed
+/// stays. 409 `conflict` for a finished job.
+pub const TRANSFER_PAUSE: &str = "/api/v1/transfers/{id}/pause";
+/// POST -> `api::TransferJob`. Continues a paused job from the last
+/// confirmed byte.
+pub const TRANSFER_RESUME: &str = "/api/v1/transfers/{id}/resume";
+/// POST -> `api::TransferJob`. Runs the items of a failed or cancelled job
+/// that aren't done again, from where they stopped.
+pub const TRANSFER_RETRY: &str = "/api/v1/transfers/{id}/retry";
+/// POST `api::ResolveTransferRequest` -> `api::TransferJob`.
+pub const TRANSFER_RESOLVE: &str = "/api/v1/transfers/{id}/resolve";
+
 /// POST `api::CreateJoinTokenRequest` -> `api::JoinTokenResponse`.
 pub const ADMIN_JOIN_TOKENS: &str = "/api/v1/admin/join-tokens";
 /// PATCH `api::RenameNodeRequest` -> `api::NodeSummary`; DELETE -> 204
