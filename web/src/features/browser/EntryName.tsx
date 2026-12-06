@@ -2,6 +2,7 @@ import { Link2 } from 'lucide-react'
 import type { MouseEvent } from 'react'
 import { browseHref, rawHref } from '../../api/urls'
 import type { FileEntry } from '../../proto/generated'
+import { usePhone } from '../../ui/hooks'
 import { Link } from '../../ui/Link'
 import { CategoryIcon } from './icons'
 import { OFFLINE_TITLE } from './viewTypes'
@@ -23,6 +24,7 @@ interface Props {
  * "Save link as" and "Open in new tab".
  */
 export function EntryName({ node, entry, disabled, icon = true, iconSize = 18 }: Props) {
+  const phone = usePhone()
   const glyph = icon ? <CategoryIcon category={entry.category} size={iconSize} /> : null
   const tail = entry.is_symlink ? (
     <span
@@ -86,7 +88,8 @@ export function EntryName({ node, entry, disabled, icon = true, iconSize = 18 }:
         tabIndex={-1}
         onClick={(e) => {
           // Selection gestures and the second click of a double-click must not start more downloads.
-          if (isSelectionClick(e) || e.detail > 1) e.preventDefault()
+          // On a phone a tap opens quick look instead (its header has the download button).
+          if (isSelectionClick(e) || e.detail > 1 || phone) e.preventDefault()
         }}
       >
         {entry.name}

@@ -2,6 +2,8 @@ import { createContext, use, useCallback, useEffect, useMemo, useState, type Rea
 import { describeError, setSessionLostHandler } from '../../api/client'
 import * as api from '../../api/endpoints'
 import type { SessionInfo, UserInfo } from '../../proto/generated'
+import { resetCapabilities } from '../preview/capabilities'
+import { thumbQueue } from '../preview/thumbQueue'
 import { Button } from '../../ui/Button'
 import { EmptyState } from '../../ui/EmptyState'
 import { Spinner } from '../../ui/Spinner'
@@ -67,6 +69,16 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const user = info?.user ?? null
   const devMode = info?.dev_mode ?? false
   const version = info?.version ?? ''
+
+  // Whenever the session ends (sign-out, sign-out everywhere, an expired or revoked session), drop
+  // what it fetched: thumbnails are object URLs of that user's files, and the capabilities are
+  // theirs to ask for again.
+  const signedIn = user !== null
+  useEffect(() => {
+    if (signedIn) return
+    thumbQueue.clear()
+    resetCapabilities()
+  }, [signedIn])
 
   const value = useMemo<SessionValue | null>(
     () =>

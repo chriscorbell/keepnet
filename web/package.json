@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "description": "Keepnet web UI",
+  "packageManager": "pnpm@12.26.0+sha512.5b4e5e08e703dcbc8bfe091e747d1cf70b3449d96da39137b050cb4904f3eaa4ce3cf9e45fb09a3290a64f03d8e8b370f95b90ef9a937fd00fb39f83348345a9",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
@@ -14,8 +15,18 @@
     "e2e": "playwright test"
   },
   "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/language-data": "^6.5.2",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.2",
+    "@lezer/highlight": "^1.2.5",
     "@tanstack/react-virtual": "^3.14.32",
+    "dompurify": "^3.5.1",
     "lucide-react": "^1.87.0",
+    "marked": "^18.4.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

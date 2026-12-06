@@ -1,7 +1,24 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { setSessionLostHandler } from '../../api/client'
-import { AuthGate } from './session'
+import * as capabilities from '../preview/capabilities'
+import { thumbQueue } from '../preview/thumbQueue'
+import { AuthGate, useSession } from './session'
+
+vi.mock('../preview/capabilities', async (importOriginal) => {
+  const original = await importOriginal<typeof capabilities>()
+  return { ...original, resetCapabilities: vi.fn(original.resetCapabilities) }
+})
+
+function SignOutButtons() {
+  const { signOut, signOutAll } = useSession()
+  return (
+    <>
+      <button onClick={() => void signOut()}>Sign out</button>
+      <button onClick={() => void signOutAll()}>Sign out everywhere</button>
+    </>
+  )
+}
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -106,6 +123,52 @@ describe('AuthGate', () => {
     )
     await request('/api/v1/nodes').catch(() => undefined)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy())
+  })
+
+  it.each(['Sign out', 'Sign out everywhere'])('%s drops cached thumbnails and capabilities', async (label) => {
+    let signedIn = true
+    mockHub((_url, init) => {
+      if (init?.method === 'POST') {
+        signedIn = false
+        return json(200, {})
+      }
+      return json(200, signedIn ? session({ user: { username: 'owner' } }) : session())
+    })
+    const clear = vi.spyOn(thumbQueue, 'clear')
+    render(
+      <AuthGate>
+        <SignOutButtons />
+      </AuthGate>,
+    )
+    const button = await screen.findByRole('button', { name: label })
+    // The gate clears once while it first renders without a user; only what follows the click counts.
+    clear.mockClear()
+    vi.mocked(capabilities.resetCapabilities).mockClear()
+    fireEvent.click(button)
+    await screen.findByRole('button', { name: 'Sign in' })
+    expect(clear).toHaveBeenCalledTimes(1)
+    expect(capabilities.resetCapabilities).toHaveBeenCalledTimes(1)
+    clear.mockRestore()
+  })
+
+  it('also drops them when the session ends under the app (expired or revoked)', async () => {
+    let signedIn = true
+    mockHub(() => json(200, signedIn ? session({ user: { username: 'owner' } }) : session()))
+    render(<AuthGate>the app</AuthGate>)
+    await screen.findByText('the app')
+    const clear = vi.spyOn(thumbQueue, 'clear')
+    vi.mocked(capabilities.resetCapabilities).mockClear()
+
+    signedIn = false
+    const { request } = await import('../../api/client')
+    mockHub((url) =>
+      url.endsWith('/session') ? json(200, session()) : json(401, { error: { code: 'unauthorized', message: 'Sign in required.' } }),
+    )
+    await request('/api/v1/nodes').catch(() => undefined)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy())
+    expect(clear).toHaveBeenCalledTimes(1)
+    expect(capabilities.resetCapabilities).toHaveBeenCalledTimes(1)
+    clear.mockRestore()
   })
 
   it('re-enables the form and explains when the session cookie was not kept', async () => {

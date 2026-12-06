@@ -16,6 +16,7 @@ import { parentPath } from '../../app/paths'
 import type { FileEntry } from '../../proto/generated'
 import { EmptyState } from '../../ui/EmptyState'
 import { usePhone } from '../../ui/hooks'
+import { QuickLook } from '../preview/QuickLook'
 import { triggerDownload } from './download'
 import { applyDragPayload, buildDragPayload } from './dragOut'
 import { FileGrid } from './FileGrid'
@@ -50,6 +51,7 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
   const [sort, setSort] = useState<SortState>(loadSort)
   const [view, setView] = useState<ViewMode>(() => getViewMode(node, path))
   const [sel, setSel] = useState(emptySelection)
+  const [quickLook, setQuickLook] = useState(false)
   const phone = usePhone()
   const handle = useRef<ViewHandle>(null)
   const columns = useRef(1)
@@ -58,6 +60,9 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
   const order = useMemo(() => sorted.map((e) => e.path), [sorted])
   const focusIndex = useMemo(() => (sel.focus === null ? -1 : order.indexOf(sel.focus)), [order, sel.focus])
   const selection = useMemo(() => sorted.filter((e) => sel.selected.has(e.path)), [sorted, sel.selected])
+
+  // Quick look shows the file under the keyboard cursor, or a lone selected one.
+  const quickEntry = sorted[focusIndex] ?? (selection.length === 1 ? (selection[0] ?? null) : null)
 
   const dispatch = useCallback((action: SelectionAction) => setSel((s) => reduceSelection(s, action, order)), [order])
   const setColumns = useCallback((n: number) => {
@@ -72,12 +77,30 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
     [node, disabled],
   )
 
+  const closeQuickLook = useCallback(() => {
+    setQuickLook(false)
+    // The close button (or the overlay) held focus; the list is where the arrow keys should land.
+    document.querySelector<HTMLElement>('[data-focus-scope="files"]')?.focus({ preventScroll: true })
+  }, [])
+
+  const stepQuickLook = useCallback(
+    (delta: -1 | 1) => {
+      const next = focusIndex + delta
+      if (focusIndex < 0 || next < 0 || next >= order.length) return
+      dispatch({ type: 'moveTo', index: next, extend: false })
+      handle.current?.scrollToIndex(next)
+    },
+    [focusIndex, order.length, dispatch],
+  )
+
   const onEntryClick = useCallback(
     (e: MouseEvent, entry: FileEntry) => {
       const mode = e.shiftKey ? 'range' : e.ctrlKey || e.metaKey ? 'toggle' : 'replace'
       dispatch({ type: 'click', path: entry.path, mode })
+      // Phones have no Space key: tapping a file previews it.
+      if (phone && mode === 'replace' && entry.kind === 'file') setQuickLook(true)
     },
-    [dispatch],
+    [dispatch, phone],
   )
 
   const onEntryDragStart = useCallback(
@@ -110,7 +133,8 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
     const plain = !e.ctrlKey && !e.metaKey && !e.altKey
 
     if (e.key === 'Escape') {
-      if (sel.selected.size > 0) dispatch({ type: 'clear' })
+      if (quickLook) closeQuickLook()
+      else if (sel.selected.size > 0) dispatch({ type: 'clear' })
     } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'a') {
       if (!inScope) return
       e.preventDefault()
@@ -121,11 +145,13 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
       navigate(browseHref(node, parentPath(path)))
     } else if (NAV_KEYS.has(e.key) && plain && inScope) {
       e.preventDefault()
+      // In the list there are no columns, so with quick look open Left and Right go to the previous and next file.
+      const key = quickLook && view === 'list' && e.key === 'ArrowLeft' ? 'ArrowUp' : quickLook && view === 'list' && e.key === 'ArrowRight' ? 'ArrowDown' : e.key
       // A click on a name link or sort header leaves DOM focus there. Pull it back to the list so a
       // later Enter or Space acts on the keyboard cursor, not on whatever was clicked last.
       const scope = target?.closest<HTMLElement>('[data-focus-scope="files"]')
       if (scope && document.activeElement !== scope) scope.focus({ preventScroll: true })
-      const next = nextIndex(e.key as NavKey, focusIndex, {
+      const next = nextIndex(key as NavKey, focusIndex, {
         count: sorted.length,
         columns: view === 'grid' ? columns.current : 1,
         page: PAGE,
@@ -143,9 +169,14 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
         e.preventDefault()
         open(entry)
       }
-    } else if (e.key === ' ' && inScope && target?.closest('a, button') === null) {
-      // Reserved for quick look (M3). Don't let it scroll the page meanwhile.
+    } else if (e.key === ' ' && inScope && target?.closest('button') === null) {
+      // A click on a file name leaves focus on its link; Space there is still the list's Space, not
+      // a page scroll. Pull focus back to the list so the arrows that follow work from the cursor.
       e.preventDefault()
+      const scope = target?.closest<HTMLElement>('[data-focus-scope="files"]')
+      if (scope && document.activeElement !== scope) scope.focus({ preventScroll: true })
+      if (quickLook) closeQuickLook()
+      else if (quickEntry) setQuickLook(true)
     }
   })
 
@@ -192,19 +223,32 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
         disabled={disabled}
       />
       {banner}
-      {entries.length === 0 ? (
-        <EmptyState icon={FolderOpen} title="This folder is empty" testId="empty-folder" />
-      ) : view === 'list' ? (
-        <FileList
-          {...shared}
-          focusIndex={focusIndex}
-          sort={sort}
-          onSort={(key) => changeSort(toggleSort(sort, key))}
-          rowHeight={phone ? ROW_HEIGHT_PHONE : ROW_HEIGHT}
-        />
-      ) : (
-        <FileGrid {...shared} onColumns={setColumns} />
-      )}
+      <div className="folder-body">
+        {entries.length === 0 ? (
+          <EmptyState icon={FolderOpen} title="This folder is empty" testId="empty-folder" />
+        ) : view === 'list' ? (
+          <FileList
+            {...shared}
+            focusIndex={focusIndex}
+            sort={sort}
+            onSort={(key) => changeSort(toggleSort(sort, key))}
+            rowHeight={phone ? ROW_HEIGHT_PHONE : ROW_HEIGHT}
+          />
+        ) : (
+          <FileGrid {...shared} onColumns={setColumns} />
+        )}
+        {quickLook && entries.length > 0 && (
+          <QuickLook
+            node={node}
+            entry={quickEntry}
+            disabled={disabled}
+            canPrev={focusIndex > 0}
+            canNext={focusIndex >= 0 && focusIndex < order.length - 1}
+            onStep={stepQuickLook}
+            onClose={closeQuickLook}
+          />
+        )}
+      </div>
     </div>
   )
 }

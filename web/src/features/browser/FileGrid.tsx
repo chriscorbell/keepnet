@@ -2,6 +2,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { memo, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { formatSize } from '../../app/format'
 import type { FileEntry } from '../../proto/generated'
+import { Thumb, useThumbExtensions, wantsThumb } from '../preview/Thumb'
 import { EntryName } from './EntryName'
 import { CategoryIcon } from './icons'
 import type { EntryViewProps } from './viewTypes'
@@ -21,6 +22,8 @@ interface TileProps extends Pick<EntryViewProps, 'node' | 'onEntryClick' | 'onEn
   selected: boolean
   focused: boolean
   disabled: boolean
+  /** Extensions the hub can thumbnail, or null while that's unknown. */
+  thumbs: ReadonlySet<string> | null
 }
 
 const Tile = memo(function Tile(p: TileProps) {
@@ -40,9 +43,13 @@ const Tile = memo(function Tile(p: TileProps) {
       }}
       onDragStart={(e) => p.onEntryDragStart(e, entry)}
     >
-      {/* Thumbnail slot: M3 puts previews here. */}
       <div className="tile-thumb">
-        <CategoryIcon category={entry.category} size={44} strokeWidth={1.25} />
+        {(() => {
+          const icon = <CategoryIcon category={entry.category} size={44} strokeWidth={1.25} />
+          // Offline nodes too: the hub serves thumbnails it already has without the agent, and a miss
+          // (503) isn't remembered as a failure.
+          return wantsThumb(entry, p.thumbs) ? <Thumb node={p.node} entry={entry} fallback={icon} /> : icon
+        })()}
       </div>
       <div className="tile-name">
         <EntryName node={p.node} entry={entry} disabled={p.disabled} icon={false} />
@@ -73,6 +80,7 @@ export function FileGrid({
   const scrollRef = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(900)
   const columns = gridColumns(width)
+  const thumbs = useThumbExtensions()
 
   useEffect(() => {
     const el = scrollRef.current
@@ -128,6 +136,7 @@ export function FileGrid({
                     selected={selected.has(entry.path)}
                     focused={focusPath === entry.path}
                     disabled={disabled}
+                    thumbs={thumbs}
                     onEntryClick={onEntryClick}
                     onEntryOpen={onEntryOpen}
                     onEntryDragStart={onEntryDragStart}

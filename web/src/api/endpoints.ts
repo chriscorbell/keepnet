@@ -6,13 +6,15 @@ import type {
   LoginRequest,
   NodeList,
   NodeSummary,
+  PreviewCapabilities,
+  PreviewInfo,
   SessionInfo,
   SetupRequest,
   UploadProbeResponse,
 } from '../proto/generated'
 import { ROUTES } from '../proto/generated'
 import { request } from './client'
-import { listHref } from './urls'
+import { listHref, previewInfoHref } from './urls'
 
 export const getSession = (signal?: AbortSignal) =>
   request<SessionInfo>(ROUTES.session, { anonymous: true, signal })
@@ -55,3 +57,9 @@ export const listAudit = (opts: { limit?: number; before?: number } = {}) => {
 
 export const uploadProbe = (form: FormData, signal?: AbortSignal) =>
   request<UploadProbeResponse>(ROUTES.devUploadProbe, { method: 'POST', form, signal })
+
+export const getPreviewCapabilities = (signal?: AbortSignal) =>
+  request<PreviewCapabilities>(ROUTES.previewCapabilities, { signal })
+
+export const getPreviewInfo = (node: string, path: string, signal?: AbortSignal) =>
+  request<PreviewInfo>(previewInfoHref(node, path), { signal })

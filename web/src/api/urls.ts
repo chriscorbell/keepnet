@@ -66,6 +66,41 @@ export function rawHref(node: string, wirePath: string, opts: { download?: boole
   return opts.download ? `${base}?download=1` : base
 }
 
+/** Cache-busting version for converted and thumbnail URLs: changes when the file does. */
+export function versionParam(entry: { size: number; mtime_ms?: number }): string {
+  return `${entry.size}-${entry.mtime_ms ?? 0}`
+}
+
+function pathRoute(template: string, node: string, wirePath: string): string {
+  return fill(template, { node: encodeURIComponent(node), path: encodePath(wirePath).replace(/^\//, '') })
+}
+
+/** Hub URL of a file's thumbnail. The `v` value lets the hub and the browser cache it for good. */
+export function thumbHref(node: string, entry: { path: string; size: number; mtime_ms?: number }): string {
+  return `${pathRoute(ROUTES.nodeThumb, node, entry.path)}?v=${versionParam(entry)}`
+}
+
+/** Hub URL of the converted WebP of a HEIC, RAW, TIFF or PSD image. */
+export function previewImageHref(node: string, entry: { path: string; size: number; mtime_ms?: number }): string {
+  return `${pathRoute(ROUTES.nodePreviewImage, node, entry.path)}?v=${versionParam(entry)}`
+}
+
+/** Hub URL of the PDF a Word, Excel or PowerPoint file converts to. */
+export function previewPdfHref(node: string, entry: { path: string; size: number; mtime_ms?: number }): string {
+  return `${pathRoute(ROUTES.nodePreviewPdf, node, entry.path)}?v=${versionParam(entry)}`
+}
+
+/** Hub URL of a video or audio transcode that starts `startSeconds` into the file. */
+export function previewStreamHref(node: string, wirePath: string, startSeconds = 0): string {
+  const base = pathRoute(ROUTES.nodePreviewStream, node, wirePath)
+  return startSeconds > 0 ? `${base}?start=${Number(startSeconds.toFixed(3))}` : `${base}?start=0`
+}
+
+/** Hub URL of a file's preview info. */
+export function previewInfoHref(node: string, wirePath: string): string {
+  return `${fill(ROUTES.nodePreviewInfo, { node: encodeURIComponent(node) })}?path=${encodeURIComponent(wirePath)}`
+}
+
 /** Hub URL (relative) of a streamed zip of the given files and folders. */
 export function zipHref(node: string, wirePaths: readonly string[], name?: string): string {
   const base = fill(ROUTES.nodeZip, { node: encodeURIComponent(node) })
