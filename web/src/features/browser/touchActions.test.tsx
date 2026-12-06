@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FileEntry, NodeSummary } from '../../proto/generated'
@@ -11,6 +12,8 @@ const h = vi.hoisted(() => ({
   ops: { paste: vi.fn(), transfer: vi.fn(), trash: vi.fn(), mkdir: vi.fn(), rename: vi.fn() },
   notices: { error: vi.fn(), info: vi.fn() },
   recordRecent: vi.fn(),
+  /** What the quick look mock installs as its "discard unsaved edits?" guard. */
+  guard: vi.fn(),
 }))
 
 vi.mock('../fileops/useFileOps', () => ({ useFileOps: () => h.ops }))
@@ -34,7 +37,15 @@ vi.mock('../library/api', () => ({ recordRecent: h.recordRecent }))
 vi.mock('../library/pins', () => ({ usePins: () => ({ pins: [], status: 'ready', findPin: () => undefined, pin: vi.fn(), unpin: vi.fn() }) }))
 vi.mock('../upload/UploadButton', () => ({ UploadButton: () => null }))
 vi.mock('../preview/QuickLook', () => ({
-  QuickLook: ({ entry: e }: { entry: FileEntry | null }) => <div role="dialog" aria-label="Quick look">{e?.name}</div>,
+  QuickLook: ({ entry: e, guardRef }: { entry: FileEntry | null; guardRef: { current: ((action: () => void) => void) | null } }) => {
+    useEffect(() => {
+      guardRef.current = h.guard
+      return () => {
+        guardRef.current = null
+      }
+    }, [guardRef])
+    return <div role="dialog" aria-label="Quick look">{e?.name}</div>
+  },
 }))
 
 const json = (status: number, body: unknown) =>
@@ -98,6 +109,7 @@ beforeEach(() => {
       return json(404, { error: { code: 'not_found', message: 'nope' } })
     }),
   )
+  h.guard.mockImplementation((action: () => void) => action())
   h.ops.trash.mockResolvedValue(undefined)
   h.ops.transfer.mockResolvedValue(undefined)
   h.ops.rename.mockImplementation(async (_n: string, e: FileEntry, name: string) => ({ ...e, name, path: `/data/${name}` }))
@@ -147,13 +159,78 @@ describe('the actions menu', () => {
     expect(within(menu).getByRole('menuitem', { name: 'Open' })).toBeTruthy()
   })
 
-  it('Escape closes it and gives focus back to the button', async () => {
+  const filesScope = () => document.querySelector('[data-focus-scope="files"]')
+
+  it('focus moves into the menu when it opens', async () => {
     mount()
-    const button = await screen.findByRole('button', { name: 'Actions for b.txt' })
+    const menu = await openMenu('b.txt')
+    expect(document.activeElement).toBe(within(menu).getByRole('menuitem', { name: 'Open' }))
+    // The panel itself can hold focus too, so a click on its padding keeps the keys inside the menu.
+    expect(menu.parentElement?.getAttribute('tabindex')).toBe('-1')
+  })
+
+  it('Escape closes it and gives focus to the file list, not the Actions button', async () => {
+    mount()
     await openMenu('b.txt')
     fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Open' }), { key: 'Escape' })
     expect(screen.queryByRole('menu')).toBeNull()
-    expect(document.activeElement).toBe(button)
+    expect(document.activeElement).toBe(filesScope())
+  })
+
+  it('Tab, the backdrop and choosing an item also hand focus to the file list', async () => {
+    mount()
+    await openMenu('b.txt')
+    fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Open' }), { key: 'Tab' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(filesScope())
+
+    await openMenu('b.txt')
+    fireEvent.click(screen.getByRole('menu').parentElement!.parentElement!)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(filesScope())
+
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    fireEvent.click(item(await openMenu('b.txt'), 'Download'))
+    expect(document.activeElement).toBe(filesScope())
+    click.mockRestore()
+  })
+
+  it('after the menu closes, Space is the list\'s Space (quick look), not the Actions button\'s', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(screen.getAllByTestId('file-row').find((r) => r.getAttribute('data-path') === '/data/b.txt')!.querySelector('.cell-size')!)
+    await openMenu('b.txt')
+    fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Open' }), { key: 'Escape' })
+    fireEvent.keyDown(document.activeElement!, { key: ' ' })
+    expect((await screen.findByRole('dialog', { name: 'Quick look' })).textContent).toBe('b.txt')
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('while it is open the list keys do nothing, and Escape closes it even when focus left it', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+    fireEvent.click(screen.getAllByTestId('file-row')[0]!.querySelector('.cell-size')!)
+    await openMenu('b.txt')
+    ;(document.activeElement as HTMLElement).blur()
+    fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true })
+    expect(screen.getByTestId('selection-count').textContent).toBe('1 selected')
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    // The Escape went to the menu; select mode and the selection are still there.
+    expect(screen.getByRole('button', { name: 'Select' }).getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('selection-count').textContent).toBe('1 selected')
+    expect(document.activeElement).toBe(filesScope())
+  })
+
+  it('a file the hub only ever downloads has no Open in its menu', async () => {
+    folders['node-a /data'] = [entry('page.html', {}, '/data'), entry('plain.txt', {}, '/data')]
+    mount()
+    const html = await openMenu('page.html')
+    expect(within(html).queryByRole('menuitem', { name: 'Open' })).toBeNull()
+    expect(within(html).getByRole('menuitem', { name: 'Download' })).toBeTruthy()
+    fireEvent.keyDown(html, { key: 'Escape' })
+    expect(within(await openMenu('plain.txt')).getByRole('menuitem', { name: 'Open' })).toBeTruthy()
   })
 
   it('Rename opens the inline field for that row', async () => {
@@ -208,6 +285,29 @@ describe('the actions menu', () => {
     fireEvent.click(item(await openMenu('a.png'), 'Select'))
     expect(screen.getByRole('button', { name: 'Select', pressed: true })).toBeTruthy()
     expect(screen.getByTestId('selection-count').textContent).toBe('1 selected')
+  })
+})
+
+describe('unsaved edits in quick look', () => {
+  it('menu "Select" on another row asks first, and does nothing when the edits are kept', async () => {
+    mount()
+    fireEvent.click(item(await openMenu('b.txt'), 'Quick look'))
+    await screen.findByRole('dialog', { name: 'Quick look' })
+    // The previewer is editing b.txt and refuses to leave it until the user decides.
+    let proceed: (() => void) | undefined
+    h.guard.mockImplementation((action: () => void) => {
+      proceed = action
+    })
+    fireEvent.click(item(await openMenu('a.png'), 'Select'))
+    expect(h.guard).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('button', { name: 'Select', pressed: false })).toBeTruthy()
+    expect(screen.queryByTestId('selection-bar')).toBeNull()
+    expect(screen.getByRole('dialog', { name: 'Quick look' }).textContent).toBe('b.txt')
+
+    // Discarding the edits lets it through.
+    act(() => proceed!())
+    expect(screen.getByTestId('selection-count').textContent).toBe('1 selected')
+    expect(screen.getByRole('dialog', { name: 'Quick look' }).textContent).toBe('a.png')
   })
 })
 
@@ -267,6 +367,43 @@ describe('select mode', () => {
     }
   })
 
+  it('a double click does not open anything in select mode, but still does outside it', async () => {
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.doubleClick(rowFor('b.txt').querySelector('.cell-size')!)
+    expect(click).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+    fireEvent.doubleClick(rowFor('b.txt').querySelector('.cell-size')!)
+    expect(click).toHaveBeenCalledTimes(1)
+    click.mockRestore()
+  })
+
+  it('the same in the grid', async () => {
+    window.localStorage.setItem('keepnet:view:node-a:/data', 'grid')
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    mount()
+    const tiles = await screen.findAllByTestId('file-tile')
+    const tile = tiles.find((t) => t.getAttribute('data-path') === '/data/b.txt')!
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+    fireEvent.doubleClick(tile.querySelector('.tile-meta')!)
+    expect(click).not.toHaveBeenCalled()
+    click.mockRestore()
+  })
+
+  it("the bar's Download is off for a lone item that is neither a file nor a folder", async () => {
+    folders['node-a /data'] = [...base(), entry('pipe', { kind: 'other' }, '/data')]
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+    fireEvent.click(rowFor('pipe').querySelector('.cell-size')!)
+    const download = within(screen.getByTestId('selection-bar')).getByRole('button', { name: 'Download' })
+    expect(download.getAttribute('aria-disabled')).toBe('true')
+    expect(download.getAttribute('aria-description')).toMatch(/can't be downloaded/)
+    fireEvent.click(rowFor('b.txt').querySelector('.cell-size')!)
+    expect(within(screen.getByTestId('selection-bar')).getByRole('button', { name: 'Download' }).getAttribute('aria-disabled')).toBeNull()
+  })
+
   it('Escape leaves select mode', async () => {
     mount()
     await screen.findAllByTestId('file-row')
@@ -287,6 +424,22 @@ describe('select mode', () => {
     fireEvent.click(rowFor('a.png'))
     expect(screen.queryByRole('dialog', { name: 'Quick look' })).toBeNull()
     expect(screen.getByTestId('selection-count').textContent).toBe('2 selected')
+  })
+})
+
+describe('select mode on a phone with quick look open', () => {
+  it('the selection bar steps out of the way of the full-screen preview and comes back', async () => {
+    setPhone(true)
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+    expect(screen.getByTestId('selection-bar')).toBeTruthy()
+    fireEvent.click(item(await openMenu('b.txt'), 'Quick look'))
+    await screen.findByRole('dialog', { name: 'Quick look' })
+    expect(screen.queryByTestId('selection-bar')).toBeNull()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Quick look' })).toBeNull())
+    expect(screen.getByTestId('selection-bar')).toBeTruthy()
   })
 })
 

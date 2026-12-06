@@ -14,6 +14,7 @@ import { useEffect, useLayoutEffect, useId, useRef, useState, type CSSProperties
 import { createPortal } from 'react-dom'
 import { useMediaQuery, usePhone } from '../../ui/hooks'
 import type { EntryAction, EntryMenuItem } from './entryMenu'
+import { focusFiles } from './viewTypes'
 
 const ICONS: Record<EntryAction, LucideIcon> = {
   open: FolderOpen,
@@ -36,7 +37,7 @@ export function useSheetMenus(): boolean {
 interface Props {
   /** The entry's name, shown on the sheet and in the menu's accessible name. */
   name: string
-  /** The button that opened the menu: the popover sits under it and focus returns to it. */
+  /** The button that opened the menu: the popover sits under it. */
   anchor: HTMLElement | null
   items: readonly EntryMenuItem[]
   onSelect: (action: EntryAction) => void
@@ -69,13 +70,18 @@ export function EntryMenu({ name, anchor, items, onSelect, onClose }: Props) {
     setStyle({ top, left })
   }, [sheet, anchor, items.length])
 
+  // Focus goes into the menu: the first usable item, or the panel itself so keys (Escape) still land here.
   useEffect(() => {
-    list.current?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')?.focus({ preventScroll: true })
+    const first = list.current?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')
+    ;(first ?? panel.current)?.focus({ preventScroll: true })
   }, [])
 
+  // When the menu goes away, focus goes to the list, not back to the "Actions" button: that button
+  // would swallow Enter and Space (Space would open the menu again) and quick look would stop
+  // answering the keyboard until an arrow key.
   const close = () => {
     onClose()
-    if (anchor?.isConnected) anchor.focus({ preventScroll: true })
+    focusFiles()
   }
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -85,7 +91,8 @@ export function EntryMenu({ name, anchor, items, onSelect, onClose }: Props) {
       e.stopPropagation()
       close()
     } else if (e.key === 'Tab') {
-      onClose()
+      e.preventDefault()
+      close()
     } else if (nodes.length > 0 && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End')) {
       e.preventDefault()
       const next =
@@ -96,7 +103,7 @@ export function EntryMenu({ name, anchor, items, onSelect, onClose }: Props) {
 
   return createPortal(
     <div className={`entry-menu-backdrop${sheet ? ' is-sheet' : ''}`} onClick={(e) => e.target === e.currentTarget && close()}>
-      <div ref={panel} className={`entry-menu${sheet ? ' is-sheet' : ''}`} style={style} onKeyDown={onKeyDown}>
+      <div ref={panel} className={`entry-menu${sheet ? ' is-sheet' : ''}`} style={style} tabIndex={-1} onKeyDown={onKeyDown}>
         {sheet && (
           <div className="entry-menu-head" id={id}>
             {name}
@@ -117,7 +124,7 @@ export function EntryMenu({ name, anchor, items, onSelect, onClose }: Props) {
                 aria-description={item.reason ?? undefined}
                 onClick={() => {
                   if (item.reason) return
-                  onClose()
+                  close()
                   onSelect(item.action)
                 }}
               >

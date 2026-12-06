@@ -53,7 +53,8 @@ const Tile = memo(function Tile(p: TileProps) {
       draggable={entry.kind !== 'other' && !p.disabled && !renaming}
       onClick={(e) => p.onEntryClick(e, entry)}
       onDoubleClick={(e) => {
-        if (!(e.target as HTMLElement).closest('a, input')) p.onEntryOpen(entry)
+        // In select mode two quick taps are two toggles, not an "open".
+        if (!p.selectMode && !(e.target as HTMLElement).closest('a, input')) p.onEntryOpen(entry)
       }}
       onDragStart={(e) => p.onEntryDragStart(e, entry)}
       onDragEnd={p.onEntryDragEnd}

@@ -667,6 +667,9 @@
   background: var(--bg-raised);
   box-shadow: var(--shadow);
 }
+.entry-menu:focus {
+  outline: none;
+}
 .entry-menu.is-sheet {
   position: relative;
   width: 100%;

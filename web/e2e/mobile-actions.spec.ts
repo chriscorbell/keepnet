@@ -249,10 +249,10 @@ test.describe("copy to another node", () => {
     await expect(picker).toBeVisible();
     await expectNoOverflow(page);
 
-    // An offline node can't be chosen; node-b can.
+    // node-b is online, so it can be chosen. (That an offline node can't be is covered by the unit
+    // test: another spec takes node-c down, and this one must not depend on when that happens.)
     const select = picker.getByRole("combobox", { name: "Destination node" });
-    const offline = select.locator("option", { hasText: "offline" });
-    for (const o of await offline.all()) await expect(o).toBeDisabled();
+    await expect(select.locator("option", { hasText: "node-b" })).toBeEnabled();
     await select.selectOption("node-b");
 
     // Walk to the landing folder from node-b's root.
@@ -322,8 +322,9 @@ test.describe("select mode", () => {
     await expectNoOverflow(page);
     await expectTouchTargets(bar);
 
-    // Deselect one, select all, then trash two of them from the bar.
-    await rowFor(page, path.join(scratch, "two.txt")).tap({ position: { x: 150, y: 20 } });
+    // Deselect one (a different row than the last tap, so two taps are never read as a double
+    // click), select all, then trash two of them from the bar.
+    await rowFor(page, path.join(scratch, "one.txt")).tap({ position: { x: 150, y: 20 } });
     await expect(page.getByTestId("selection-count")).toHaveText("1 selected");
     await bar.getByRole("button", { name: "Select all", exact: true }).tap();
     await expect(page.getByTestId("selection-count")).toHaveText("3 selected");

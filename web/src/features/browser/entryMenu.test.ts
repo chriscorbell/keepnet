@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { entryMenuItems } from './entryMenu'
+import { forcesDownload } from './mime'
 
 const free = { download: null, change: null, copy: null }
 const labels = (kind: Parameters<typeof entryMenuItems>[0], reasons = free) => entryMenuItems(kind, reasons).map((i) => i.label)
@@ -32,5 +33,27 @@ describe('entryMenuItems', () => {
     expect(reason('Copy to…')).toBeNull()
     expect(reason('Rename')).toBe('node-a is offline.')
     expect(entryMenuItems('dir', { download: 'x', change: 'x', copy: null })[0]?.reason).toBeNull()
+  })
+})
+
+describe('files the hub only downloads', () => {
+  it('forcesDownload follows the hub: script-capable types, any case', () => {
+    for (const name of ['a.html', 'A.HTM', 'x.svg', 'feed.rss', 'app.js', 'm.xml']) expect(forcesDownload(name), name).toBe(true)
+    for (const name of ['a.txt', 'photo.png', 'doc.pdf', 'html', '.html', 'x.htmlx']) expect(forcesDownload(name), name).toBe(false)
+  })
+
+  it('their menu has no Open, but still Quick look and Download', () => {
+    expect(entryMenuItems('file', free, 'index.html').map((i) => i.label)).toEqual([
+      'Quick look',
+      'Download',
+      'Select',
+      'Rename',
+      'Copy to…',
+      'Move to…',
+      'Move to trash',
+    ])
+    expect(entryMenuItems('file', free, 'notes.txt')[0]?.label).toBe('Open')
+    // A folder called "x.html" is still a folder.
+    expect(entryMenuItems('dir', free, 'x.html')[0]?.label).toBe('Open')
   })
 })

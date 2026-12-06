@@ -49,3 +49,8 @@ export interface EntryRename {
 
 export const noop = (): void => undefined
 export const refuseRename = (): Promise<boolean> => Promise.resolve(false)
+
+/** Gives the keyboard back to the file list (the files scope), where the arrows, Enter and Space act. */
+export function focusFiles(): void {
+  document.querySelector<HTMLElement>('[data-focus-scope="files"]')?.focus({ preventScroll: true })
+}

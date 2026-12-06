@@ -41,12 +41,13 @@ import { fileShortcut, isApplePlatform, type FileShortcut } from './shortcuts'
 import { sortEntries, toggleSort, type SortKey, type SortState } from './sort'
 import { Toolbar } from './Toolbar'
 import { getViewMode, loadSort, saveSort, setViewMode, type ViewMode } from './viewPrefs'
-import { offlineTitle, type RenameState, type ViewHandle } from './viewTypes'
+import { focusFiles, offlineTitle, type RenameState, type ViewHandle } from './viewTypes'
 import { planZip, ZIP_TOO_LARGE_TITLE } from './zipPlan'
 
 export const ROW_HEIGHT = 36
 export const ROW_HEIGHT_PHONE = 48
 const PAGE = 15
+const NOT_DOWNLOADABLE = "This item isn't a file or a folder, so it can't be downloaded."
 
 function isEditable(el: Element | null): boolean {
   if (!(el instanceof HTMLElement)) return false
@@ -284,6 +285,10 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       return
     }
     const only = items.length === 1 ? items[0] : undefined
+    if (only?.kind === 'other') {
+      notices.error(NOT_DOWNLOADABLE)
+      return
+    }
     if (only?.kind === 'file') {
       triggerDownload(rawHref(node, only.path, { download: true }), only.name)
       recordRecent(node, only.path, 'downloaded')
@@ -325,8 +330,11 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         downloadEntries([entry])
         break
       case 'select':
-        setSelectMode(true)
-        dispatch({ type: 'click', path: entry.path, mode: 'replace' })
+        // It moves the keyboard cursor (and with it the quick look entry): ask about unsaved edits first.
+        guarded(() => {
+          setSelectMode(true)
+          dispatch({ type: 'click', path: entry.path, mode: 'replace' })
+        })
         break
       case 'rename':
         startRename(entry)
@@ -347,7 +355,13 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     () => (selectMode && (selection.length > 1 || selection[0]?.kind === 'dir') ? planZip(node, selection, { path, total: entries.length }) : null),
     [selectMode, selection, node, path, entries.length],
   )
-  const bulkDownloadReason = disabled ? offlineTitle(node) : bulkZip && !bulkZip.ok ? ZIP_TOO_LARGE_TITLE : null
+  const bulkDownloadReason = disabled
+    ? offlineTitle(node)
+    : selection.length === 1 && selection[0]?.kind === 'other'
+      ? NOT_DOWNLOADABLE
+      : bulkZip && !bulkZip.ok
+        ? ZIP_TOO_LARGE_TITLE
+        : null
 
   /** The entry F2 renames: the one under the keyboard cursor, or a lone selected one. */
   const renameTarget = sorted[focusIndex] ?? (selection.length === 1 ? selection[0] : undefined)
@@ -392,7 +406,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const closeQuickLook = useCallback(() => {
     setQuickLook(false)
     // The close button (or the overlay) held focus; the list is where the arrow keys should land.
-    document.querySelector<HTMLElement>('[data-focus-scope="files"]')?.focus({ preventScroll: true })
+    focusFiles()
   }, [])
 
   const stepQuickLook = useCallback(
@@ -445,6 +459,16 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
 
   const onKey = useEffectEvent((e: KeyboardEvent) => {
     if (e.defaultPrevented) return
+    // The actions menu has the keyboard while it is open. If focus slipped out of it, Escape still
+    // closes it, and no other key may act on the list underneath.
+    if (menu) {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setMenu(null)
+        focusFiles()
+      }
+      return
+    }
     const target = e.target instanceof Element ? e.target : null
     if (isEditable(target) || target?.closest('[role="dialog"], [role="menu"]')) return
     const inScope = target === null || target === document.body || target.closest('[data-focus-scope="files"]') !== null
@@ -519,6 +543,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     return () => window.removeEventListener('keydown', handler)
   }, [])
 
+  const onEntryMenu = useCallback((entry: FileEntry, anchor: HTMLElement) => setMenu({ entry, anchor }), [])
+
   const changeView = (mode: ViewMode) => {
     setView(mode)
     setViewMode(node, path, mode)
@@ -542,7 +568,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     onRenameCommit: commitRename,
     onRenameCancel: cancelRename,
     selectMode,
-    onEntryMenu: (entry: FileEntry, anchor: HTMLElement) => setMenu({ entry, anchor }),
+    onEntryMenu,
     menuPath: menu?.entry.path ?? null,
     ref: handle,
   }
@@ -605,7 +631,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
           />
         )}
       </div>
-      {selectMode && (
+      {/* On a phone quick look covers the screen; the bar (above the transfers pill) would draw over it. */}
+      {selectMode && !(quickLook && phone) && (
         <SelectionBar
           count={selection.length}
           total={sorted.length}
@@ -622,11 +649,15 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         <EntryMenu
           name={menu.entry.name}
           anchor={menu.anchor}
-          items={entryMenuItems(menu.entry.kind, {
-            download: disabled ? offlineTitle(node) : null,
-            change: entryReason(menu.entry),
-            copy: offlineReason,
-          })}
+          items={entryMenuItems(
+            menu.entry.kind,
+            {
+              download: disabled ? offlineTitle(node) : null,
+              change: entryReason(menu.entry),
+              copy: offlineReason,
+            },
+            menu.entry.name,
+          )}
           onSelect={(action) => runEntryAction(menu.entry, action)}
           onClose={() => setMenu(null)}
         />

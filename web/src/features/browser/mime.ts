@@ -41,3 +41,20 @@ export function mimeFromName(name: string): string {
   if (dot <= 0) return 'application/octet-stream'
   return TYPES.get(name.slice(dot + 1).toLowerCase()) ?? 'application/octet-stream'
 }
+
+/**
+ * Extensions of types the hub always serves as a download, never inline: the ones that can carry
+ * script when a browser renders them (HTML, XML flavors, SVG, JavaScript). This mirrors
+ * `is_script_capable` in the hub's download route; anything missing here only costs an Open that
+ * saves the file instead of showing it.
+ */
+const SCRIPT_CAPABLE = new Set([
+  'html', 'htm', 'xhtml', 'xht', 'shtml', 'xml', 'xsl', 'xslt', 'xsd', 'svg', 'svgz', 'js', 'mjs', 'cjs',
+  'rss', 'atom', 'rdf', 'mathml', 'kml', 'gpx', 'dtd',
+])
+
+/** True when opening this file in a tab would only download it. */
+export function forcesDownload(name: string): boolean {
+  const dot = name.lastIndexOf('.')
+  return dot > 0 && SCRIPT_CAPABLE.has(name.slice(dot + 1).toLowerCase())
+}

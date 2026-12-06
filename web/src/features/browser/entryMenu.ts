@@ -1,4 +1,5 @@
 import type { EntryKind } from '../../proto/generated'
+import { forcesDownload } from './mime'
 
 /** What the per-entry actions menu offers. The labels are what screen readers and tests see. */
 export type EntryAction = 'open' | 'quickLook' | 'download' | 'select' | 'rename' | 'copyTo' | 'moveTo' | 'trash'
@@ -24,8 +25,10 @@ export interface EntryMenuReasons {
 /**
  * The items of the actions menu for one entry. Folders open and download as a zip; files open in
  * a tab, preview, and download; anything else (sockets, devices) can only be renamed or trashed.
+ * A file the hub never shows in a tab (HTML, SVG and other types that can run script are always
+ * sent as a download) has no Open: it would only open an empty tab; Download says what happens.
  */
-export function entryMenuItems(kind: EntryKind, reasons: EntryMenuReasons): EntryMenuItem[] {
+export function entryMenuItems(kind: EntryKind, reasons: EntryMenuReasons, name = ''): EntryMenuItem[] {
   const item = (action: EntryAction, label: string, reason: string | null, danger = false): EntryMenuItem => ({
     action,
     label,
@@ -43,7 +46,7 @@ export function entryMenuItems(kind: EntryKind, reasons: EntryMenuReasons): Entr
   }
   if (kind === 'file') {
     return [
-      item('open', 'Open', reasons.download),
+      ...(forcesDownload(name) ? [] : [item('open', 'Open', reasons.download)]),
       item('quickLook', 'Quick look', null),
       item('download', 'Download', reasons.download),
       item('select', 'Select', null),
