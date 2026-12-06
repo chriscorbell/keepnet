@@ -1,11 +1,17 @@
 import { Clock, Compass, Plus } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { RecentItem } from '../../proto/generated'
+import { browseHref, rawHref } from '../../api/urls'
+import { navigate } from '../../app/location'
+import { parentPath } from '../../app/paths'
+import type { FileEntry, RecentItem } from '../../proto/generated'
 import { EmptyState } from '../../ui/EmptyState'
 import { useDocumentTitle, useNow, useTapOpens } from '../../ui/hooks'
 import { Link } from '../../ui/Link'
 import { Spinner } from '../../ui/Spinner'
+import { triggerDownload } from '../browser/download'
+import type { EntryAction, EntryMenuItem } from '../browser/entryMenu'
 import { useNotices } from '../fileops/FileOpsProvider'
+import { recordRecent } from '../library/api'
 import { usePins } from '../library/pins'
 import { useRecent } from '../library/recent'
 import { useNodes } from '../nodes/nodes'
@@ -199,6 +205,22 @@ export function HomePage() {
     )
   }
 
+  // The viewer's "⋯" menu: what the cards' own menu offers (Quick look being what is on screen).
+  const viewerMenu: EntryMenuItem[] = [
+    { action: 'showInFolder', label: 'Show in folder', reason: null },
+    { action: 'download', label: 'Download', reason: selectedOnline ? null : `${selected?.node ?? 'This machine'} is offline. Downloads need it online.` },
+  ]
+  const onViewerAction = (entry: FileEntry, action: EntryAction) => {
+    if (!selected) return
+    if (action === 'showInFolder') {
+      closeQuickLook()
+      navigate(browseHref(selected.node, parentPath(entry.path)))
+    } else if (action === 'download') {
+      triggerDownload(rawHref(selected.node, entry.path, { download: true }), entry.name)
+      recordRecent(selected.node, entry.path, 'downloaded')
+    }
+  }
+
   const qlEntry = selected
     ? (entries.entryOf(selected) ?? (!selectedOnline || unknownKey === itemKey(selected) ? fallbackEntry(selected) : null))
     : null
@@ -227,6 +249,8 @@ export function HomePage() {
           onStep={step}
           onClose={closeQuickLook}
           guardRef={guardRef}
+          menuItems={viewerMenu}
+          onMenuAction={onViewerAction}
         />
       )}
     </div>

@@ -266,6 +266,8 @@ test("Go to folder: Cmd/Ctrl+Shift+G, subfolder suggestions, Tab completes and E
   await input.press("Enter");
   await expect(page).toHaveURL(new RegExp(`${browseUrl("node-a", DOCS)}$`));
   await expect(dialog).toHaveCount(0);
+  // The new folder's view takes the shortcut once its listing is up.
+  await expect(row(page, path.join(DOCS, "reports"))).toBeVisible();
 
   // Hidden folders are offered only when shown or asked for with a dot.
   await page.keyboard.press("ControlOrMeta+Shift+g");

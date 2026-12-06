@@ -61,10 +61,15 @@ test("the palette opens from anywhere, ranks results, and Enter opens the folder
   await expect(hit.locator("mark").first()).toHaveText("q1");
   await expect(page.getByTestId("search-status")).toContainText(/\d+ results?/);
 
+  // A file hit opens its folder with the file selected and open in the viewer.
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Search" })).toHaveCount(0);
   await expect(page).toHaveURL(new RegExp(`${browseUrl("node-a", `${DOCS}/reports/2024`)}$`));
   await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("2024");
+  await expect(page.getByRole("dialog", { name: "Quick look: q1 report.txt" })).toBeVisible();
+  await expect(page.locator(`[data-testid="file-row"][data-path="${DOCS}/reports/2024/q1 report.txt"]`)).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("quicklook")).toHaveCount(0);
 
   // It reopens from anywhere, and Escape closes it.
   await openPalette(page);
@@ -156,6 +161,8 @@ test("the Search button opens the palette on a phone", async ({ page }) => {
   await input.fill("about.txt");
   await expect(row(page, `${DOCS}/about.txt`)).toBeVisible();
   await row(page, `${DOCS}/about.txt`).click();
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Search" })).toHaveCount(0);
   await expect(page).toHaveURL(new RegExp(`${browseUrl("node-a", DOCS)}$`));
+  // The file opened in the viewer, full screen.
+  await expect(page.getByRole("dialog", { name: "Quick look: about.txt" })).toBeVisible();
 });

@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   FileArchive,
+  Info,
   LayoutGrid,
   List,
   ListChecks,
@@ -81,6 +82,8 @@ interface Props {
   selectMode: boolean
   onToggleSelect: () => void
   viewOptions: ViewOptionsState
+  /** The Details pane toggle; left out where the pane has no room (a phone). */
+  details?: { open: boolean; onToggle: () => void }
 }
 
 /**
@@ -187,7 +190,7 @@ function ViewOptionsButton({ options }: { options: ViewOptionsState }) {
   )
 }
 
-export function Toolbar({ node, path, total, zipTotal, selection, view, onView, sort, onSortKey, onSortDir, onReload, disabled, actions, selectMode, onToggleSelect, viewOptions }: Props) {
+export function Toolbar({ node, path, total, zipTotal, selection, view, onView, sort, onSortKey, onSortDir, onReload, disabled, actions, selectMode, onToggleSelect, viewOptions, details }: Props) {
   const only = selection.length === 1 ? selection[0] : undefined
   const asZip = selection.length > 1 || only?.kind === 'dir'
   // Rebuilding a multi-thousand-path URL on every render is wasteful, so keep it until the selection changes.
@@ -323,19 +326,19 @@ export function Toolbar({ node, path, total, zipTotal, selection, view, onView, 
         (asZip ? (
           disabled || zip === null || !zip.ok ? (
             <span
-              className="tool-link is-disabled"
+              className="tool-link is-zip is-disabled"
               data-testid="download-zip"
               aria-disabled="true"
               aria-description={disabled ? offlineTitle(node) : ZIP_TOO_LARGE_TITLE}
               title={disabled ? offlineTitle(node) : ZIP_TOO_LARGE_TITLE}
             >
               <FileArchive size={16} aria-hidden="true" />
-              Download as zip
+              <span className="tool-link-text">Download as zip</span>
             </span>
           ) : (
-            <a className="tool-link" data-testid="download-zip" href={zip.href} download={zip.name} title={`Download as zip (${mod}Enter)`}>
+            <a className="tool-link is-zip" data-testid="download-zip" href={zip.href} download={zip.name} aria-label="Download as zip" title={`Download as zip (${mod}Enter)`}>
               <FileArchive size={16} aria-hidden="true" />
-              Download as zip
+              <span className="tool-link-text">Download as zip</span>
             </a>
           )
         ) : (
@@ -350,7 +353,7 @@ export function Toolbar({ node, path, total, zipTotal, selection, view, onView, 
               title={offlineTitle(node)}
             >
               <Download size={16} aria-hidden="true" />
-              Download
+              <span className="tool-link-text">Download</span>
             </span>
           ) : (
             <a
@@ -358,14 +361,28 @@ export function Toolbar({ node, path, total, zipTotal, selection, view, onView, 
               data-testid="download-file"
               href={rawHref(node, only.path, { download: true })}
               download={only.name}
+              aria-label="Download"
               title={`Download (${mod}Enter)`}
               onClick={() => recordRecent(node, only.path, 'downloaded')}
             >
               <Download size={16} aria-hidden="true" />
-              Download
+              <span className="tool-link-text">Download</span>
             </a>
           ))
         ))}
+      {details && (
+        <button
+          type="button"
+          className="tool-btn"
+          data-testid="details-toggle"
+          aria-label="Details"
+          aria-pressed={details.open}
+          title="Details"
+          onClick={details.onToggle}
+        >
+          <Info size={16} aria-hidden="true" />
+        </button>
+      )}
     </div>
   )
 }

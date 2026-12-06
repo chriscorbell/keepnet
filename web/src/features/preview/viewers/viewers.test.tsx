@@ -60,7 +60,7 @@ describe('ImageViewer', () => {
     expect(screen.getByTestId('image-viewer').className).not.toContain('is-actual')
     fireEvent.click(screen.getByTestId('image-zoom'))
     expect(screen.getByTestId('image-viewer').className).toContain('is-actual')
-    expect(screen.getByTestId('image-zoom').getAttribute('aria-label')).toBe('Fit to panel')
+    expect(screen.getByTestId('image-zoom').getAttribute('aria-label')).toBe('Fit to window')
     fireEvent.click(img)
     expect(screen.getByTestId('image-viewer').className).not.toContain('is-actual')
   })

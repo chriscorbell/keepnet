@@ -8,6 +8,8 @@ import { forcesDownload } from './mime'
 export type EntryAction =
   | 'open'
   | 'quickLook'
+  | 'showInFolder'
+  | 'details'
   | 'download'
   | 'select'
   | 'rename'
@@ -70,26 +72,37 @@ const item = (action: EntryAction, label: string, reason: string | null, danger 
   ...extra,
 })
 
-export function entryMenuItems(kind: EntryKind, reasons: EntryMenuReasons, name = ''): EntryMenuItem[] {
+export function entryMenuItems(kind: EntryKind, reasons: EntryMenuReasons, name = '', opts: { details?: boolean } = {}): EntryMenuItem[] {
   const tail = [
     item('rename', 'Rename', reasons.change),
     item('copyTo', 'Copy to…', reasons.copy),
     item('moveTo', 'Move to…', reasons.change),
     item('trash', 'Move to trash', reasons.change, true),
   ]
+  // On a phone the Details pane has no room beside the list: the menu opens it as a sheet.
+  const details = opts.details ? [item('details', 'Details', null, false, { testId: 'action-details' })] : []
   if (kind === 'dir') {
-    return [item('open', 'Open', null), item('download', 'Download', reasons.download), item('select', 'Select', null), ...tail]
+    return [item('open', 'Open', null), item('download', 'Download', reasons.download), ...details, item('select', 'Select', null), ...tail]
   }
   if (kind === 'file') {
     return [
       ...(forcesDownload(name) ? [] : [item('open', 'Open', reasons.download)]),
       item('quickLook', 'Quick look', null),
       item('download', 'Download', reasons.download),
+      ...details,
       item('select', 'Select', null),
       ...tail,
     ]
   }
-  return [item('select', 'Select', null), tail[0]!, tail[3]!]
+  return [...details, item('select', 'Select', null), tail[0]!, tail[3]!]
+}
+
+/**
+ * The "⋯" menu of the viewer: the file's row menu without what is already on screen (Quick look,
+ * Select, and Open, which is the header's "Open in a new tab"; Details is the viewer's own button, and its sheet on a phone is added by the viewer).
+ */
+export function viewerMenuItems(reasons: EntryMenuReasons, name: string): EntryMenuItem[] {
+  return entryMenuItems('file', reasons, name).filter((i) => i.action !== 'quickLook' && i.action !== 'select' && i.action !== 'open')
 }
 
 /**

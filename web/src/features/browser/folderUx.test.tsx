@@ -229,6 +229,7 @@ describe('type to select', () => {
     mount()
     await screen.findAllByTestId('file-row')
     press('ArrowDown')
+    press('ArrowDown') // the first entry is a folder, which Space leaves alone
     press(' ')
     expect(screen.getByTestId('quicklook')).toBeTruthy()
   })

@@ -14,7 +14,7 @@ import {
 } from 'react'
 import { describeError } from '../../api/client'
 import { browseHref, rawHref } from '../../api/urls'
-import { navigate } from '../../app/location'
+import { navigate, useLocationKey } from '../../app/location'
 import { baseName, parentPath } from '../../app/paths'
 import { setStartFolder, updatePrefs, usePrefs } from '../../app/prefs'
 import { confirmDiscardEdits, editWithin } from '../../app/unsaved'
@@ -31,17 +31,19 @@ import { useFileOps } from '../fileops/useFileOps'
 import { recordRecent } from '../library/api'
 import { useNodeList } from '../nodes/nodes'
 import { startPathOf } from '../nodes/startFolder'
+import { useDetailsOpen, setDetailsOpen } from '../details/state'
 import { QuickLook } from '../preview/QuickLook'
 import { pickUpload } from '../upload/pick'
 import { triggerDownload } from './download'
 import { applyDragPayload, buildDragPayload } from './dragOut'
 import { DestinationPicker } from './DestinationPicker'
-import { entryMenuItems, folderMenuItems, selectionMenuItems, type EntryAction, type StartFolderItem } from './entryMenu'
+import { entryMenuItems, folderMenuItems, selectionMenuItems, viewerMenuItems, type EntryAction, type StartFolderItem } from './entryMenu'
 import { EntryMenu, type MenuPoint } from './EntryMenu'
 import { FileGrid } from './FileGrid'
 import { FileList } from './FileList'
 import { setFolderActionTarget, type FolderAction } from './folderActions'
 import { isHidden, visibleEntries } from './hidden'
+import { DetailsPane, DetailsSheet } from './lazyDetails'
 import { LoadBoundary } from './LoadBoundary'
 import { newFolderName, validateName } from './newFolder'
 import { clickMode, emptySelection, NAV_KEYS, nextIndex, reduceSelection, type NavKey, type SelectionAction } from './selection'
@@ -107,7 +109,12 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const view = resolveView(prefs, summary.id, path, autoView)
   const showHidden = prefs.show_hidden
   const [sel, setSel] = useState(emptySelection)
+  /** The viewer (quick look) is open on the file under the keyboard cursor. */
   const [quickLook, setQuickLook] = useState(false)
+  /** The Details pane beside the list (not on a phone), kept in the owner's prefs. */
+  const [detailsOpen] = useDetailsOpen()
+  /** The entry whose Details sheet is open (a phone's actions menu). */
+  const [detailsEntry, setDetailsEntry] = useState<FileEntry | null>(null)
   /** Select mode: the touch way to pick several entries. Taps toggle, checkboxes show, the selection bar has the actions. */
   const [selectMode, setSelectMode] = useState(false)
   /** The actions menu that is open, if any. */
@@ -137,14 +144,23 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const nodeList = useNodeList()
   const notices = useNotices()
 
+  // Changes whenever the listing does, so the Details pane asks again about the folder itself.
+  const revision = useMemo(() => `${entries.length}-${entries.reduce((m, e) => Math.max(m, e.mtime_ms ?? 0), 0)}`, [entries])
   const visible = useMemo(() => visibleEntries(entries, showHidden), [entries, showHidden])
   const sorted = useMemo(() => sortEntries(visible, sort), [visible, sort])
   const order = useMemo(() => sorted.map((e) => e.path), [sorted])
   const focusIndex = useMemo(() => (sel.focus === null ? -1 : order.indexOf(sel.focus)), [order, sel.focus])
   const selection = useMemo(() => sorted.filter((e) => sel.selected.has(e.path)), [sorted, sel.selected])
 
-  // Quick look shows the file under the keyboard cursor, or a lone selected one.
+  // The viewer shows the file under the keyboard cursor, or a lone selected one.
   const quickEntry = sorted[focusIndex] ?? (selection.length === 1 ? (selection[0] ?? null) : null)
+  // Its neighbors are the next files in the list's order: folders (and anything that isn't a file) are skipped.
+  const neighbor = (delta: -1 | 1): number => {
+    for (let i = focusIndex + delta; focusIndex >= 0 && i >= 0 && i < sorted.length; i += delta) if (sorted[i]?.kind === 'file') return i
+    return -1
+  }
+  const prevFileIndex = neighbor(-1)
+  const nextFileIndex = neighbor(1)
 
   const dispatch = useCallback((action: SelectionAction) => setSel((s) => reduceSelection(s, action, order)), [order])
   const setColumns = useCallback((n: number) => {
@@ -357,6 +373,13 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     else setPicker({ op, entries: items })
   }
 
+  const closeQuickLook = useCallback(() => {
+    setQuickLook(false)
+    setFocusEditorPath(null)
+    // The close button (or the viewer) held focus; the list is where the arrow keys should land.
+    focusFiles()
+  }, [])
+
   const runEntryAction = (entry: FileEntry, action: EntryAction) => {
     switch (action) {
       case 'open':
@@ -374,6 +397,9 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         break
       case 'download':
         downloadEntries([entry])
+        break
+      case 'details':
+        setDetailsEntry(entry)
         break
       case 'select':
         // It moves the keyboard cursor (and with it the quick look entry): ask about unsaved edits first.
@@ -396,6 +422,31 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         break
       default:
         runFolderAction(action)
+    }
+  }
+
+  /** What the viewer's "⋯" menu asks for the file it shows (Details is the viewer's own). */
+  const runViewerAction = (entry: FileEntry, action: EntryAction) => {
+    switch (action) {
+      case 'download':
+        downloadEntries([entry])
+        break
+      case 'rename':
+        // The name is edited in the list: leave the viewer first (through the unsaved-edits check).
+        guarded(() => {
+          closeQuickLook()
+          startRename(entry)
+        })
+        break
+      case 'copyTo':
+        openPicker('copy', [entry])
+        break
+      case 'moveTo':
+        openPicker('move', [entry])
+        break
+      case 'trash':
+        trashEntries([entry])
+        break
     }
   }
 
@@ -598,6 +649,26 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     [node, guarded, order],
   )
 
+  // A link with `?open=<path>` (a search hit on a file) opens that file here in the viewer, once.
+  // The hint is taken out of the address as it is used, so this runs once per link.
+  const locationKey = useLocationKey()
+  useEffect(() => {
+    const q = locationKey.indexOf('?')
+    if (q === -1) return
+    const params = new URLSearchParams(locationKey.slice(q))
+    const wanted = params.get('open')
+    if (wanted === null) return
+    params.delete('open')
+    const rest = params.toString()
+    navigate(`${locationKey.slice(0, q)}${rest ? `?${rest}` : ''}`, { replace: true })
+    const found = sorted.find((x) => x.path === wanted && x.kind === 'file')
+    if (!found) return
+    guarded(() => {
+      reveal(found.path)
+      setQuickLook(true)
+    })
+  })
+
   // The editor takes the keyboard only when the new file first opens: stepping away and back to it
   // later leaves the keyboard with the list.
   const focusEditorSeen = useRef(false)
@@ -610,21 +681,14 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     else if (focusEditorSeen.current) setFocusEditorPath(null)
   }, [focusEditorPath, quickEntry?.path])
 
-  const closeQuickLook = useCallback(() => {
-    setQuickLook(false)
-    setFocusEditorPath(null)
-    // The close button (or the overlay) held focus; the list is where the arrow keys should land.
-    focusFiles()
-  }, [])
-
   const stepQuickLook = useCallback(
     (delta: -1 | 1) => {
-      const next = focusIndex + delta
-      if (focusIndex < 0 || next < 0 || next >= order.length) return
+      const next = delta < 0 ? prevFileIndex : nextFileIndex
+      if (next < 0) return
       dispatch({ type: 'moveTo', index: next, extend: false })
       handle.current?.scrollToIndex(next)
     },
-    [focusIndex, order.length, dispatch],
+    [prevFileIndex, nextFileIndex, dispatch],
   )
 
   const onEntryClick = useCallback(
@@ -678,6 +742,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       }
       return
     }
+    // The viewer is modal and has the keyboard (its own listener handles Escape, Space and the arrows).
+    if (quickLook) return
     const target = e.target instanceof Element ? e.target : null
     if (isEditable(target) || target?.closest('[role="dialog"], [role="menu"]')) return
     const inScope = target === null || target === document.body || target.closest('[data-focus-scope="files"]') !== null
@@ -734,8 +800,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     }
 
     if (e.key === 'Escape') {
-      if (quickLook) guarded(closeQuickLook)
-      else if (selectMode) exitSelectMode()
+      if (selectMode) exitSelectMode()
       else if (sel.selected.size > 0) dispatch({ type: 'clear' })
     } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'a') {
       if (!inScope) return
@@ -747,8 +812,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       navigate(browseHref(node, parentPath(path)))
     } else if (NAV_KEYS.has(e.key) && plain && inScope) {
       e.preventDefault()
-      // In the list there are no columns, so with quick look open Left and Right go to the previous and next file.
-      const key = quickLook && view === 'list' && e.key === 'ArrowLeft' ? 'ArrowUp' : quickLook && view === 'list' && e.key === 'ArrowRight' ? 'ArrowDown' : e.key
+      const key = e.key
       // A click on a name link or sort header leaves DOM focus there. Pull it back to the list so a
       // later Enter or Space acts on the keyboard cursor, not on whatever was clicked last.
       const scope = target?.closest<HTMLElement>('[data-focus-scope="files"]')
@@ -783,8 +847,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       e.preventDefault()
       const scope = target?.closest<HTMLElement>('[data-focus-scope="files"]')
       if (scope && document.activeElement !== scope) scope.focus({ preventScroll: true })
-      if (quickLook) guarded(closeQuickLook)
-      else if (quickEntry) setQuickLook(true)
+      // Only a file opens (a folder's Space does nothing; Enter or a double-click goes into it).
+      if (quickEntry?.kind === 'file') setQuickLook(true)
     }
   })
 
@@ -864,6 +928,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         selectMode={selectMode}
         onToggleSelect={() => (selectMode ? exitSelectMode() : setSelectMode(true))}
         viewOptions={{ showHidden, defaultView: prefs.default_view ?? 'auto', startFolder, onAction: runViewOption }}
+        details={phone ? undefined : { open: detailsOpen, onToggle: () => setDetailsOpen(!detailsOpen) }}
         actions={{
           writeReason,
           selectionReason,
@@ -896,20 +961,45 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         ) : (
           <FileGrid {...shared} onColumns={setColumns} />
         )}
-        {quickLook && visible.length > 0 && (
-          <QuickLook
-            node={node}
-            entry={quickEntry}
-            disabled={disabled}
-            canPrev={focusIndex > 0}
-            canNext={focusIndex >= 0 && focusIndex < order.length - 1}
-            onStep={stepQuickLook}
-            onClose={closeQuickLook}
-            guardRef={quickLookGuard}
-            autoFocusEditor={focusEditorPath !== null && focusEditorPath === quickEntry?.path}
-          />
+        {detailsOpen && !phone && (
+          <div className="folder-details" data-testid="details-slot">
+            <DetailsPane node={summary} folder={path} selection={selection} revision={revision} onClose={() => setDetailsOpen(false)} />
+          </div>
         )}
       </div>
+      {quickLook && visible.length > 0 && (
+        <QuickLook
+          node={node}
+          entry={quickEntry?.kind === 'file' ? quickEntry : null}
+          disabled={disabled}
+          canPrev={prevFileIndex >= 0}
+          canNext={nextFileIndex >= 0}
+          onStep={stepQuickLook}
+          onClose={closeQuickLook}
+          onGone={closeQuickLook}
+          guardRef={quickLookGuard}
+          autoFocusEditor={focusEditorPath !== null && focusEditorPath === quickEntry?.path}
+          menuItems={
+            quickEntry?.kind === 'file'
+              ? viewerMenuItems(
+                  { download: disabled ? offlineTitle(node) : null, change: entryReason(quickEntry), copy: offlineReason },
+                  quickEntry.name,
+                )
+              : undefined
+          }
+          onMenuAction={runViewerAction}
+        />
+      )}
+      {detailsEntry && (
+        <DetailsSheet
+          node={summary}
+          entry={detailsEntry}
+          onClose={() => {
+            setDetailsEntry(null)
+            focusFiles()
+          }}
+        />
+      )}
       {/* On a phone quick look covers the screen; the bar (above the transfers pill) would draw over it. */}
       {selectMode && !(quickLook && phone) && (
         <SelectionBar
@@ -937,6 +1027,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
               copy: offlineReason,
             },
             menu.entry.name,
+            { details: phone },
           )}
           onSelect={(action) => runEntryAction(menu.entry, action)}
           onClose={() => setMenu(null)}

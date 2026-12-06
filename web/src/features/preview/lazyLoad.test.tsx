@@ -52,11 +52,11 @@ describe('lazy viewers', () => {
     expect(await screen.findByTestId('image-viewer')).toBeTruthy()
     expect(loaded).toEqual({ pdf: 0, text: 0, markdown: 0 })
 
-    press('ArrowDown')
+    press('ArrowRight')
     expect(await screen.findByTestId('text-viewer')).toBeTruthy()
     expect(loaded).toEqual({ pdf: 0, text: 1, markdown: 0 })
 
-    press('ArrowDown')
+    press('ArrowRight')
     expect(await screen.findByTestId('pdf-viewer')).toBeTruthy()
     expect(loaded).toEqual({ pdf: 1, text: 1, markdown: 0 })
   })

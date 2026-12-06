@@ -36,7 +36,7 @@ function usePinchToggle(stage: { current: HTMLElement | null }, setActual: (valu
 
 /**
  * Shows an image through a plain `<img>`, never inline: an SVG's scripts don't run there. The
- * default is fit-to-panel; the button (or a click) switches to actual size with scrolling.
+ * default is fit-to-window; the button (or a click) switches to actual size with scrolling.
  */
 export function ImageViewer({ node, entry, info, src }: ViewerProps) {
   // The viewer is keyed by file, so this state resets when the cursor moves.
@@ -63,8 +63,9 @@ export function ImageViewer({ node, entry, info, src }: ViewerProps) {
 
   const Icon = actual ? Minimize2 : Maximize2
   return (
-    <div className={`imgview${actual ? ' is-actual' : ''}${loaded ? ' is-loaded' : ''}`} data-testid="image-viewer">
-      <div ref={stage} className="imgview-stage">
+    // The empty space around a fitted picture is the viewer's backdrop (a click there closes it).
+    <div className={`imgview${actual ? ' is-actual' : ''}${loaded ? ' is-loaded' : ''}`} data-testid="image-viewer" data-backdrop={actual ? undefined : ''}>
+      <div ref={stage} className="imgview-stage" data-backdrop={actual ? undefined : ''}>
         <img
           src={src}
           alt={entry.name}
@@ -80,8 +81,8 @@ export function ImageViewer({ node, entry, info, src }: ViewerProps) {
         className="imgview-zoom"
         onClick={() => setActual((a) => !a)}
         aria-pressed={actual}
-        aria-label={actual ? 'Fit to panel' : 'Show actual size'}
-        title={actual ? 'Fit to panel' : 'Actual size'}
+        aria-label={actual ? 'Fit to window' : 'Show actual size'}
+        title={actual ? 'Fit to window' : 'Actual size'}
         data-testid="image-zoom"
       >
         <Icon size={16} aria-hidden="true" />

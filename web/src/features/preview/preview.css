@@ -1,44 +1,36 @@
-/* Quick look */
+/* Quick look: a large pop-over viewer over the whole window (full screen on a phone) */
 .ql {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  background: var(--bg-elev);
-  outline: none;
-  animation: ql-in 140ms var(--ease);
-}
-.ql.is-panel {
-  flex: none;
-  width: clamp(320px, 42%, 640px);
-  border-left: 1px solid var(--border);
-}
-.ql.is-overlay {
+  --ql-scrim: rgb(6 8 12 / 0.94);
   position: fixed;
   top: var(--ql-top, 0px);
   left: 0;
   right: 0;
-  /* The visible height: --ql-height follows the visual viewport while an on-screen keyboard is up. */
-  /* No dvh (older browsers): the bottom edge holds the box to the screen. */
+  /* The visible height: --ql-height follows the visual viewport while an on-screen keyboard is up.
+     No dvh (older browsers): the bottom edge holds the box to the screen. */
   bottom: 0;
   z-index: 90;
-  animation-name: ql-fade;
-  /* The header owns the top inset; the sides and bottom pad the whole panel. A keyboard that is up
-     covers the home indicator, so its inset isn't kept then (--ql-pad-bottom). */
-  padding: 0 var(--safe-right) var(--ql-pad-bottom, var(--safe-bottom)) var(--safe-left);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--ql-scrim);
+  color: var(--text);
+  outline: none;
   overscroll-behavior: contain;
+  animation: ql-fade 140ms var(--ease);
+}
+:root[data-theme='light'] .ql {
+  --ql-scrim: rgb(14 18 28 / 0.92);
 }
 @supports (height: 100dvh) {
-  .ql.is-overlay {
+  .ql {
     bottom: auto;
     height: var(--ql-height, 100dvh);
   }
 }
-@keyframes ql-in {
-  from {
-    opacity: 0;
-    transform: translateX(8px);
-  }
+/* The transfers pill would sit on the viewer's own controls: it goes behind it while the viewer is open. */
+body:has(.ql) .transfers {
+  z-index: 85;
 }
 @keyframes ql-fade {
   from {
@@ -57,24 +49,48 @@
   flex: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 48px;
-  padding: 0 8px 0 14px;
+  gap: 6px;
+  min-height: 56px;
+  padding: 0 10px 0 8px;
+  background: var(--bg-elev);
   border-bottom: 1px solid var(--border);
 }
+.ql-head .icon-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+}
 .ql-title {
+  flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-weight: 600;
+  gap: 10px;
+  padding-left: 4px;
+}
+.ql-title > svg {
+  flex: none;
+}
+.ql-titles {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
 }
 .ql-name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 600;
+}
+.ql-where {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+  font-size: 12px;
 }
 .ql-actions {
   flex: none;
@@ -82,16 +98,61 @@
   align-items: center;
   gap: 2px;
 }
-.ql-actions .icon-btn:disabled {
-  opacity: 0.35;
-  cursor: default;
+.ql-actions .icon-btn[aria-pressed='true'] {
+  background: var(--accent-bg);
+  color: var(--accent);
 }
-.ql-body {
+
+.ql-main {
   flex: 1;
   min-height: 0;
   display: flex;
+}
+/* The area around the content is the backdrop: a click there closes the viewer (unless typing would be lost). */
+.ql-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  padding: 20px 76px 24px;
+}
+.ql-card {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  max-width: 1240px;
+  display: flex;
   flex-direction: column;
   overflow: auto;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+/* A picture floats on the backdrop; a video player takes all the room. */
+.ql-card:has(.imgview) {
+  max-width: none;
+  overflow: hidden;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+/* A video sits on black, centered, in either theme (its own controls are light on dark). */
+.ql-card:has(.mv.is-video) {
+  max-width: none;
+  background: #000;
+  border-color: transparent;
+  color-scheme: dark;
+  --text: #e6e9ef;
+  --text-dim: #9ba4b3;
+  --text-faint: #6c7584;
+  --bg-hover: #181c22;
+  --border-strong: #333a47;
+}
+.ql-card .mv.is-video {
+  justify-content: center;
 }
 .ql-center {
   flex: 1;
@@ -100,18 +161,120 @@
   padding: 24px;
   text-align: center;
 }
-.ql.is-overlay .icon-btn {
+
+.ql-arrow {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-top: -22px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--bg-elev);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  transition: opacity var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+.ql-arrow:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.ql-arrow.is-prev {
+  left: 16px;
+}
+.ql-arrow.is-next {
+  right: 16px;
+}
+.ql-arrow:disabled {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ql-details {
+  flex: none;
+  width: clamp(300px, 26vw, 380px);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  background: var(--bg-elev);
+  border-left: 1px solid var(--border);
+}
+
+/* A phone: the viewer is the whole page. The arrows move into the top bar. */
+.ql.is-phone {
+  /* The top bar owns the top inset; the sides and bottom pad the whole viewer. A keyboard that is up
+     covers the home indicator, so its inset isn't kept then (--ql-pad-bottom). */
+  padding: 0 var(--safe-right) var(--ql-pad-bottom, var(--safe-bottom)) var(--safe-left);
+  background: var(--bg-elev);
+}
+.ql.is-phone .ql-head {
+  min-height: calc(56px + var(--safe-top));
+  padding-top: var(--safe-top);
+  padding-right: 4px;
+}
+.ql.is-phone .ql-stage {
+  padding: 0;
+}
+.ql.is-phone .ql-card {
+  max-width: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.ql.is-phone .ql-arrow {
+  position: static;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.ql.is-phone .ql-arrow:disabled {
+  opacity: 0.35;
+  pointer-events: auto;
+}
+.ql.is-phone .ql-where {
+  display: none;
+}
+/* Touch targets: 44 px on a phone and on any touch screen. */
+.ql.is-phone .icon-btn,
+.ql .icon-btn.ql-arrow {
   width: var(--touch-target);
   height: var(--touch-target);
 }
-.ql.is-overlay .ql-head {
-  min-height: calc(56px + var(--safe-top));
-  padding-top: var(--safe-top);
+@media (pointer: coarse) {
+  .ql .icon-btn {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
 }
 /* A phone on its side is short: keep the header to one touch target tall. */
 @media (max-height: 500px) {
-  .ql.is-overlay .ql-head {
+  .ql-head {
+    min-height: calc(var(--touch-target) + 4px);
+  }
+  .ql.is-phone .ql-head {
     min-height: calc(var(--touch-target) + 4px + var(--safe-top));
+  }
+  .ql-stage {
+    padding: 8px 60px 8px;
+  }
+  .ql.is-phone .ql-stage {
+    padding: 0;
+  }
+}
+/* A touch phone turned sideways is wider than the phone breakpoint but just as short: no side gutters for arrows. */
+@media (pointer: coarse) and (max-height: 500px) {
+  .ql-stage {
+    padding: 0 56px;
+  }
+  .ql-arrow.is-prev {
+    left: 6px;
+  }
+  .ql-arrow.is-next {
+    right: 6px;
   }
 }
 
@@ -152,7 +315,6 @@
   flex: 1;
   min-height: 0;
   display: flex;
-  background: color-mix(in srgb, var(--bg) 70%, transparent);
 }
 .imgview-stage {
   flex: 1;
@@ -355,7 +517,7 @@
 }
 
 @media (max-width: 767px) {
-  .ql-body .meta {
+  .ql-card .meta {
     padding-bottom: 40px;
   }
   .meta-row {
@@ -364,7 +526,7 @@
 }
 @media (max-height: 500px) {
   /* Sideways: the icon and name sit beside the facts instead of above them. */
-  .ql.is-overlay .meta {
+  .ql .meta {
     padding-top: 16px;
     padding-bottom: 24px;
   }

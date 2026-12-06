@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { entryMenuItems, folderMenuItems, newMenuItems, NO_FOLDER_REASON, selectionMenuItems, viewOptionsItems } from './entryMenu'
+import { entryMenuItems, folderMenuItems, newMenuItems, NO_FOLDER_REASON, selectionMenuItems, viewerMenuItems, viewOptionsItems } from './entryMenu'
 import { forcesDownload } from './mime'
 
 const free = { download: null, change: null, copy: null }
@@ -12,6 +12,19 @@ describe('entryMenuItems', () => {
 
   it('a folder has no quick look', () => {
     expect(labels('dir')).toEqual(['Open', 'Download', 'Select', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+  })
+
+  it('a phone adds Details right after Download, files and folders alike', () => {
+    const l = (kind: Parameters<typeof entryMenuItems>[0]) => entryMenuItems(kind, free, 'a.txt', { details: true }).map((i) => i.label)
+    expect(l('file')).toEqual(['Open', 'Quick look', 'Download', 'Details', 'Select', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(l('dir')).toEqual(['Open', 'Download', 'Details', 'Select', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(entryMenuItems('file', free, 'a.txt', { details: true }).find((i) => i.action === 'details')?.testId).toBe('action-details')
+  })
+
+  it('the viewer menu is the file menu without Open, Quick look and Select', () => {
+    expect(viewerMenuItems(free, 'a.txt').map((i) => i.label)).toEqual(['Download', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    const offline = viewerMenuItems({ download: 'node-a is offline.', change: 'read-only', copy: null }, 'a.txt')
+    expect(offline.map((i) => i.reason)).toEqual(['node-a is offline.', 'read-only', null, 'read-only', 'read-only'])
   })
 
   it('anything else can only be renamed or trashed (and selected)', () => {

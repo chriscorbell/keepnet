@@ -15,6 +15,7 @@ import {
   FolderSearch,
   FolderUp,
   Home,
+  Info,
   LayoutGrid,
   List,
   Pencil,
@@ -31,6 +32,8 @@ import { focusFiles } from './viewTypes'
 const ICONS: Record<EntryAction, LucideIcon> = {
   open: FolderOpen,
   quickLook: Eye,
+  showInFolder: FolderOpen,
+  details: Info,
   download: Download,
   select: CheckSquare,
   rename: Pencil,
@@ -82,6 +85,8 @@ interface Props {
   items: readonly EntryMenuItem[]
   onSelect: (action: EntryAction) => void
   onClose: () => void
+  /** Where the keyboard goes when the menu closes; the file list when this isn't given (the viewer gives itself). */
+  restoreFocus?: () => void
 }
 
 /**
@@ -90,7 +95,7 @@ interface Props {
  * outside the (virtualized, scrolling) list so rows can come and go under it. On a phone it is a
  * bottom sheet with 44 px rows; with a mouse it is a popover next to the button or the pointer.
  */
-export function EntryMenu({ name, label, anchor, at = null, items, onSelect, onClose }: Props) {
+export function EntryMenu({ name, label, anchor, at = null, items, onSelect, onClose, restoreFocus = focusFiles }: Props) {
   const sheet = useSheetMenus() && !at
   const id = useId()
   const list = useRef<HTMLDivElement>(null)
@@ -133,7 +138,7 @@ export function EntryMenu({ name, label, anchor, at = null, items, onSelect, onC
   // answering the keyboard until an arrow key.
   const close = () => {
     onClose()
-    focusFiles()
+    restoreFocus()
   }
 
   const onKeyDown = (e: KeyboardEvent) => {

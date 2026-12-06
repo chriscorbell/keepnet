@@ -22,6 +22,8 @@ vi.mock('../preview/QuickLook', () => ({
     canNext: boolean
     onStep: (d: -1 | 1) => void
     onClose: () => void
+    menuItems?: { action: string; label: string; reason: string | null }[]
+    onMenuAction?: (entry: { name: string; path: string }, action: string) => void
   }) => (
     <section aria-label="Quick look" data-testid="quicklook" data-disabled={p.disabled ? 'true' : 'false'}>
       <span data-testid="ql-entry">{p.entry ? `${p.node}:${p.entry.name}:${p.entry.size}` : 'none'}</span>
@@ -34,6 +36,11 @@ vi.mock('../preview/QuickLook', () => ({
       <button type="button" onClick={p.onClose}>
         Close
       </button>
+      {p.menuItems?.map((m) => (
+        <button key={m.action} type="button" aria-disabled={m.reason ? true : undefined} onClick={() => p.entry && p.onMenuAction?.({ name: p.entry.name, path: `/${p.entry.name}` }, m.action)}>
+          {`menu: ${m.label}`}
+        </button>
+      ))}
     </section>
   ),
 }))
@@ -231,6 +238,25 @@ describe('Recent files', () => {
     fireEvent.doubleClick(openButton('report.txt'))
     expect((await screen.findByTestId('ql-entry')).textContent).toBe('node-a:report.txt:1234')
     expect(screen.getByTestId('quicklook').getAttribute('data-disabled')).toBe('false')
+  })
+
+  it('the viewer’s menu has Show in folder and Download; Show in folder leaves for the folder', async () => {
+    mount()
+    await screen.findAllByTestId('recent-card')
+    fireEvent.doubleClick(openButton('report.txt'))
+    await screen.findByTestId('ql-entry')
+    expect(screen.getByRole('button', { name: 'menu: Download' }).getAttribute('aria-disabled')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'menu: Show in folder' }))
+    expect(screen.queryByTestId('quicklook')).toBeNull()
+    expect(window.location.pathname).toMatch(/^\/n\/node-a\//)
+  })
+
+  it('an offline machine’s file can’t be downloaded from the viewer’s menu', async () => {
+    mount()
+    await screen.findAllByTestId('recent-card')
+    fireEvent.doubleClick(openButton('notes.md'))
+    await screen.findByTestId('ql-entry')
+    expect(screen.getByRole('button', { name: 'menu: Download' }).getAttribute('aria-disabled')).toBe('true')
   })
 
   it('Enter opens quick look, and Escape closes it', async () => {

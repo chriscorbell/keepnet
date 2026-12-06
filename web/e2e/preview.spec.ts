@@ -110,7 +110,7 @@ async function openFolder(page: Page, dir: string) {
   await expect(page.getByTestId("file-list")).toBeVisible();
 }
 
-test("Space opens quick look, arrows move it, Escape closes it before clearing the selection", async ({ page }) => {
+test("Space opens the viewer, Left/Right step through the files, Escape closes it before clearing the selection", async ({ page }) => {
   await openFolder(page, DIR);
   await selectRow(page, PNG);
   await page.keyboard.press("Space");
@@ -123,8 +123,8 @@ test("Space opens quick look, arrows move it, Escape closes it before clearing t
   await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(96);
   expect(await img.getAttribute("src")).toContain(`/raw/${encodeWirePath(PNG)}`);
 
-  // Down: the next file; the panel follows. Left/Right step through the list too.
-  await page.keyboard.press("ArrowDown");
+  // Right: the next file; the cursor in the list behind it follows. Left goes back.
+  await page.keyboard.press("ArrowRight");
   await expect(quickName(page)).toHaveText("b-note.txt");
   await expect(row(page, TEXT)).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("ArrowLeft");
@@ -132,14 +132,14 @@ test("Space opens quick look, arrows move it, Escape closes it before clearing t
   await page.keyboard.press("ArrowRight");
   await expect(quickName(page)).toHaveText("b-note.txt");
 
-  // Escape closes the panel first and keeps the selection; a second Escape clears it.
+  // Escape closes the viewer first and keeps the selection; a second Escape clears it.
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("quicklook")).toHaveCount(0);
   await expect(row(page, TEXT)).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("Escape");
   await expect(row(page, TEXT)).toHaveAttribute("aria-selected", "false");
 
-  // Space toggles it off again, too.
+  // Space closes it again, too.
   await selectRow(page, PNG);
   await page.keyboard.press("Space");
   await expect(page.getByTestId("quicklook")).toBeVisible();
@@ -157,18 +157,23 @@ test("a text file opens in quick look with its header actions and no error", asy
   // The viewer chunk loads lazily; whatever it shows, it isn't the error/metadata fallback.
   await expect(panel.locator(".spinner")).toHaveCount(0, { timeout: 20_000 });
   await expect(page.getByTestId("preview-message")).toHaveCount(0);
-  await expect(panel.locator(".ql-body")).not.toBeEmpty();
+  await expect(panel.locator(".ql-card")).not.toBeEmpty();
   await page.getByRole("button", { name: "Close quick look" }).click();
   await expect(panel).toHaveCount(0);
 });
 
-test("a folder opens the metadata panel, with a zip download", async ({ page }) => {
+test("a folder never opens in the viewer: Space does nothing, and stepping skips it", async ({ page }) => {
   await openFolder(page, DIR);
   await selectRow(page, FOLDER);
   await page.keyboard.press("Space");
-  await expect(quickName(page)).toHaveText("zz-folder");
-  await expect(page.getByTestId("preview-metadata")).toContainText(FOLDER);
-  await expect(page.getByTestId("preview-download-button")).toHaveAttribute("href", /\/zip\?path=/);
+  await expect(page.getByTestId("quicklook")).toHaveCount(0);
+  // The folder sorts first: from the first file, Left has nowhere to go.
+  await selectRow(page, PNG);
+  await page.keyboard.press("Space");
+  await expect(quickName(page)).toHaveText("a-pic.png");
+  await expect(page.getByTestId("quicklook-prev")).toBeDisabled();
+  await page.keyboard.press("ArrowLeft");
+  await expect(quickName(page)).toHaveText("a-pic.png");
 });
 
 test("a Word file shows the hub's reason when Office previews are off", async ({ page }) => {
@@ -243,9 +248,9 @@ test("a WebM video direct-plays in quick look and seeks", async ({ page }) => {
   // Still direct: no fallback happened.
   await expect(viewer).toHaveAttribute("data-mode", "direct");
 
-  // The video owns Space while it has focus; the file list doesn't move.
+  // The video owns the arrow keys while it has focus; the viewer doesn't step.
   await video.focus();
-  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowRight");
   await expect(quickName(page)).toHaveText(path.basename(VIDEO));
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("quicklook")).toHaveCount(0);

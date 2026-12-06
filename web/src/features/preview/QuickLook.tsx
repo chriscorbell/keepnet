@@ -1,11 +1,14 @@
-import { ChevronLeft, ChevronRight, Download, ExternalLink, Eye, X } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { rawHref, zipHref } from '../../api/urls'
+import { ChevronLeft, ChevronRight, Download, ExternalLink, Eye, Info, MoreVertical, X } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react'
+import { rawHref } from '../../api/urls'
 import { parentPath } from '../../app/paths'
 import { registerUnsavedEdit } from '../../app/unsaved'
-import { PHONE_QUERY, useMediaQuery } from '../../ui/hooks'
+import { usePhone } from '../../ui/hooks'
 import type { FileEntry } from '../../proto/generated'
 import { CategoryIcon } from '../browser/icons'
+import { EntryMenu } from '../browser/EntryMenu'
+import type { EntryAction, EntryMenuItem } from '../browser/entryMenu'
+import { DetailsPane, DetailsSheet } from '../browser/lazyDetails'
 import { notifyFolderChanged } from '../fileops/changes'
 import { useConfirm } from '../fileops/FileOpsProvider'
 import { writeBlockReason } from '../fileops/permissions'
@@ -30,9 +33,12 @@ function isEditable(el: Element | null): boolean {
   return el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
 }
 
+/** The Details side panel stays open (or closed) from one file, and one opening, to the next. */
+let detailsWanted = false
+
 interface Props {
   node: string
-  /** The entry under the keyboard cursor, or null when there isn't one. */
+  /** The file to show, or null while it is being looked up (or after it went away). */
   entry: FileEntry | null
   /** The node is offline. */
   disabled: boolean
@@ -42,38 +48,35 @@ interface Props {
   onClose: () => void
   /**
    * Filled with a function that runs an action after asking to discard unsaved edits (if any), for
-   * the file list's own ways of leaving the file (arrow keys, clicks, Escape and Space there).
+   * the file list's own ways of leaving the file (clicks and shortcuts there).
    */
   guardRef?: { current: ((action: () => void) => void) | null }
   /** The file was just created: its editor takes the keyboard when it opens. */
   autoFocusEditor?: boolean
+  /** The "⋯" menu: the same actions as the file's row. Left out: no menu button. */
+  menuItems?: readonly EntryMenuItem[]
+  onMenuAction?: (entry: FileEntry, action: EntryAction) => void
+  /** The file is gone from the list it was opened from (and has no unsaved edits): the owner of the list closes the viewer. */
+  onGone?: () => void
 }
 
-/**
- * The quick look panel. On a desktop it sits beside the file list and follows the cursor; on a
- * phone it covers the screen. The file list keeps keyboard focus on a desktop, so arrows keep
- * moving through files; focus inside a viewer (marked `data-quicklook-content`) keeps its own keys.
- */
 /** "Node is offline." -> "node is offline", for the middle of a sentence. */
 function phrase(reason: string): string {
   const trimmed = reason.replace(/\.$/, '')
   return /^[A-Z][a-z]/.test(trimmed) ? trimmed.charAt(0).toLowerCase() + trimmed.slice(1) : trimmed
 }
 
-/** A touch phone turned sideways is wider than the phone breakpoint but just as short: it gets the full-screen layout too. */
-export const OVERLAY_QUERY = `${PHONE_QUERY}, (pointer: coarse) and (max-height: 500px)`
-
 /**
  * While an on-screen keyboard is up the visual viewport is shorter than the layout viewport (and can
- * be scrolled down). Keeps the overlay's box on the visible part, so the header and a viewer's own
+ * be scrolled down). Keeps the viewer's box on the visible part, so the top bar and a viewer's own
  * bars (the editor's save bar) stay above the keyboard. Sets `--ql-top` and `--ql-height` on the
  * element; both are unset when nothing covers the page.
  */
-function useVisibleViewport(ref: { current: HTMLElement | null }, active: boolean) {
+function useVisibleViewport(ref: { current: HTMLElement | null }) {
   useEffect(() => {
     const el = ref.current
     const vv = window.visualViewport
-    if (!active || !el || !vv) return
+    if (!el || !vv) return
     const apply = () => {
       if (vv.scale <= 1.01 && window.innerHeight - vv.height > 80) {
         el.style.setProperty('--ql-top', `${Math.max(0, vv.offsetTop)}px`)
@@ -95,16 +98,37 @@ function useVisibleViewport(ref: { current: HTMLElement | null }, active: boolea
       el.style.removeProperty('--ql-height')
       el.style.removeProperty('--ql-pad-bottom')
     }
-  }, [ref, active])
+  }, [ref])
 }
 
-export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: step, onClose: close, guardRef, autoFocusEditor = false }: Props) {
-  const phone = useMediaQuery(OVERLAY_QUERY)
+/**
+ * The quick look viewer: a large pop-over over the whole window (a full-screen page on a phone),
+ * the way Google Drive opens a file. A top bar (close, the file's name and place, download, Details,
+ * the actions menu), the content large in the middle, arrows to the neighbors on the sides, and an
+ * optional Details panel beside the content. It is modal: focus moves in, Tab stays inside, and
+ * Escape or Space close it and give the keyboard back to where it was. Arrows and Space inside a
+ * viewer that uses them itself (the editor, the PDF reader, a player; marked
+ * `data-quicklook-content`) stay with it.
+ */
+export function QuickLook({
+  node,
+  entry,
+  disabled,
+  canPrev,
+  canNext,
+  onStep: step,
+  onClose: close,
+  guardRef,
+  autoFocusEditor = false,
+  menuItems,
+  onMenuAction,
+  onGone,
+}: Props) {
+  const phone = usePhone()
   const { nodes } = useNodes()
   const confirm = useConfirm()
   const caps = usePreviewCapabilities()
   const root = useRef<HTMLElement>(null)
-  const isFile = entry?.kind === 'file'
   // After a quick-edit save the folder reloads and this file's size and mtime change. That's our own
   // write, not a change on disk, so the viewer keeps the entry it opened with (no re-fetch, no
   // remount that would drop the cursor and anything typed since).
@@ -116,12 +140,14 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
   // Unsaved edits in the text viewer: closing or moving on asks first. While they exist the viewer
   // keeps the file it opened (a reload that changes its size or time must not remount the editor and
   // lose the text; a save then gets the hub's `stale` answer and the editor offers the way out), and
-  // it stays mounted when the node drops (Save is switched off instead).
+  // it stays mounted when the node drops or the file leaves the list (Save is switched off instead).
   const [dirty, setDirty] = useState(false)
   const [editing, setEditing] = useState<FileEntry | null>(null)
   if (dirty && editing === null && savedEntry) setEditing(savedEntry)
   else if (!dirty && editing !== null) setEditing(null)
-  const viewEntry = editing && entry && editing.path === entry.path ? editing : savedEntry
+  const viewEntry = editing && (entry === null || editing.path === entry.path) ? editing : savedEntry
+  const shown = viewEntry ?? entry
+  const isFile = shown?.kind === 'file'
   const info = usePreviewInfo(node, viewEntry, isFile && (!disabled || dirty))
 
   const onDirtyChange = useCallback((value: boolean) => setDirty(value), [])
@@ -132,7 +158,7 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
     if (editingPath === null || editingName === null) return
     return registerUnsavedEdit({ node, path: editingPath, name: editingName })
   }, [node, editingPath, editingName])
-  const entryName = entry?.name ?? 'this file'
+  const entryName = shown?.name ?? 'this file'
   const guard = useCallback(
     async (action: () => void) => {
       if (dirty) {
@@ -158,13 +184,22 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
   const onClose = () => void guard(close)
   const onStep = (delta: -1 | 1) => void guard(() => step(delta))
 
+  // The file left its list (trashed, moved away, renamed): nothing to show, unless it holds typing.
+  const gone = useRef(onGone)
+  useEffect(() => {
+    gone.current = onGone
+  })
+  useEffect(() => {
+    if (entry === null && !dirty) gone.current?.()
+  }, [entry, dirty])
+
   // Saving a quick edit: the hub refuses when the file changed on disk since it was loaded.
-  const entryPath = entry?.path ?? null
+  const entryPath = shown?.path ?? null
   const summary = nodes.find((n) => n.name === node)
   const blocked = isFile && entryPath !== null ? (writeBlockReason(summary, entryPath) ?? (disabled ? 'This node is offline.' : null)) : null
   const writable = isFile && entryPath !== null && blocked === null
   // Typing has started: the editor keeps its text and its Save button even if saving becomes impossible.
-  const canSave = writable || (dirty && isFile && entryPath !== null)
+  const canSave = writable || (dirty && shown?.kind === 'file' && entryPath !== null)
   const onSave = useCallback<NonNullable<ViewerProps['onSave']>>(
     async (text, baseline, opts) => {
       if (entryPath === null) throw new Error('Nothing to save.')
@@ -182,132 +217,246 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
     if (shownPath !== null) recordRecent(node, shownPath, 'previewed')
   }, [node, shownPath])
 
-  // A full-screen overlay is modal: focus moves in, and goes back to where it was on close.
+  // Modal: focus moves in (the editor of a new file takes it itself) and goes back to where it was on close.
   useEffect(() => {
-    if (!phone) return
     const previous = document.activeElement as HTMLElement | null
-    root.current?.focus({ preventScroll: true })
-    return () => previous?.focus?.({ preventScroll: true })
-  }, [phone])
-
-  useVisibleViewport(root, phone)
-
-  const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
-    if (e.defaultPrevented) return
-    const target = e.target instanceof Element ? e.target : null
-    if (e.key === 'Escape') {
-      // A viewer that used Escape itself (closing its search box, say) has already prevented it.
-      e.preventDefault()
-      onClose()
-      return
+    if (!autoFocusEditor) root.current?.focus({ preventScroll: true })
+    return () => {
+      if (previous?.isConnected) previous.focus?.({ preventScroll: true })
     }
-    if (phone && e.key === 'Tab' && root.current) {
-      const items = [...root.current.querySelectorAll<HTMLElement>(FOCUSABLE)]
-      const first = items[0]
-      const last = items[items.length - 1]
-      if (!first || !last) return
-      if (e.shiftKey && (document.activeElement === first || document.activeElement === root.current)) {
+    // Only when the viewer opens; a later `autoFocusEditor` change must not steal focus again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useVisibleViewport(root)
+
+  // The keyboard. A window listener, not a handler on the element, so keys still work when focus
+  // fell to the page (a button that just turned disabled). Keys that start in another dialog or a
+  // menu (portaled out of the viewer) are theirs.
+  const keys = useRef<(e: KeyboardEvent) => void>(() => undefined)
+  useEffect(() => {
+    keys.current = (e) => {
+      if (e.defaultPrevented) return
+      const el = root.current
+      if (!el) return
+      const target = e.target instanceof Element ? e.target : null
+      const inside = target !== null && el.contains(target)
+      const lost = target === null || target === document.body || target === document.documentElement
+      if (!inside && !lost) return
+      if (e.key === 'Escape') {
+        // A viewer that used Escape itself (closing its search box, say) has already prevented it.
         e.preventDefault()
-        last.focus()
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault()
-        first.focus()
+        onClose()
+        return
       }
-      return
+      if (e.key === 'Tab') {
+        const items = [...el.querySelectorAll<HTMLElement>(FOCUSABLE)]
+        const first = items[0]
+        const last = items[items.length - 1]
+        if (!first || !last) return
+        const active = document.activeElement
+        if (e.shiftKey && (active === first || active === el || lost)) {
+          e.preventDefault()
+          last.focus()
+        } else if (!e.shiftKey && (active === last || lost)) {
+          e.preventDefault()
+          first.focus()
+        }
+        return
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
+      if (isEditable(target) || target?.closest(CONTENT_SELECTOR)) return
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        if (canPrev) onStep(-1)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        if (canNext) onStep(1)
+      } else if (e.key === ' ' && !target?.closest('button, a[href], summary, [role="menuitem"]')) {
+        e.preventDefault()
+        if (!e.repeat) onClose()
+      }
     }
-    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
-    if (isEditable(target) || target?.closest(CONTENT_SELECTOR)) return
-    // Arrow keys while focus sits on the panel itself (or its header): go to the neighbor.
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-      e.preventDefault()
-      if (canPrev) onStep(-1)
-    } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-      e.preventDefault()
-      if (canNext) onStep(1)
-    }
+  })
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => keys.current(e)
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [])
+
+  // A click on the empty space around the content (the backdrop) closes it, unless typing would be
+  // lost: then nothing happens. A drag that starts on the content and ends outside isn't a click on it.
+  const pressedBackdrop = useRef(false)
+  const isBackdrop = (e: MouseEvent) => e.target instanceof HTMLElement && e.target.hasAttribute('data-backdrop')
+  const onStageMouseDown = (e: MouseEvent) => {
+    pressedBackdrop.current = isBackdrop(e)
+  }
+  const onStageClick = (e: MouseEvent) => {
+    const started = pressedBackdrop.current
+    pressedBackdrop.current = false
+    if (!started || !isBackdrop(e) || dirty) return
+    onClose()
   }
 
-  const name = entry?.name ?? 'Nothing selected'
+  const [details, setDetails] = useState(detailsWanted)
+  const [sheet, setSheet] = useState(false)
+  const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null)
+  const toggleDetails = () => {
+    detailsWanted = !details
+    setDetails(!details)
+  }
+
+  const name = shown?.name ?? 'Opening…'
   const offline = disabled
   const infoKind = info.status === 'ready' ? info.info.kind : null
   const download =
-    entry && !offline && entry.kind !== 'other'
-      ? entry.kind === 'dir'
-        ? { href: zipHref(node, [entry.path], `${entry.name}.zip`), name: `${entry.name}.zip`, label: 'Download as zip' }
-        : { href: rawHref(node, entry.path, { download: true }), name: entry.name, label: 'Download' }
-      : null
-  const openRaw = entry && !offline && entry.kind === 'file' && infoKind !== null && canOpenRaw(infoKind)
+    shown && !offline && shown.kind === 'file' ? { href: rawHref(node, shown.path, { download: true }), name: shown.name, label: 'Download' } : null
+  const openRaw = shown && !offline && shown.kind === 'file' && infoKind !== null && canOpenRaw(infoKind)
+  const folder = shown ? parentPath(shown.path) : null
 
-  const label = entry ? `Quick look: ${entry.name}` : 'Quick look'
-  const common = {
-    ref: root as React.Ref<never>,
-    className: `ql ${phone ? 'is-overlay' : 'is-panel'}`,
-    'aria-label': label,
-    tabIndex: -1,
-    onKeyDown,
-    'data-testid': 'quicklook',
+  // A phone has no room for the Details panel beside the content: its menu opens the sheet instead.
+  const base = menuItems ?? []
+  const detailsItem: EntryMenuItem = { action: 'details', label: 'Details', reason: null, testId: 'action-details' }
+  const items: readonly EntryMenuItem[] =
+    phone && shown
+      ? base.some((i) => i.action === 'download')
+        ? base.flatMap((i) => (i.action === 'download' ? [i, detailsItem] : [i]))
+        : [detailsItem, ...base]
+      : base
+  const onMenuSelect = (action: EntryAction) => {
+    if (action === 'details') setSheet(true)
+    else if (shown) onMenuAction?.(shown, action)
   }
 
-  const content = (
-    <>
+  const prev = (
+    <button type="button" className="icon-btn ql-arrow is-prev" aria-label="Previous file" title="Previous (←)" disabled={!canPrev} onClick={() => onStep(-1)} data-testid="quicklook-prev">
+      <ChevronLeft size={phone ? 18 : 22} aria-hidden="true" />
+    </button>
+  )
+  const next = (
+    <button type="button" className="icon-btn ql-arrow is-next" aria-label="Next file" title="Next (→)" disabled={!canNext} onClick={() => onStep(1)} data-testid="quicklook-next">
+      <ChevronRight size={phone ? 18 : 22} aria-hidden="true" />
+    </button>
+  )
+
+  return (
+    <section
+      ref={root}
+      className={`ql${phone ? ' is-phone' : ''}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label={shown ? `Quick look: ${shown.name}` : 'Quick look'}
+      tabIndex={-1}
+      data-testid="quicklook"
+    >
       <header className="ql-head">
+        <button type="button" className="icon-btn" aria-label="Close quick look" title="Close (Esc)" onClick={onClose} data-testid="quicklook-close">
+          <X size={20} aria-hidden="true" />
+        </button>
         <span className="ql-title">
-          {entry ? <CategoryIcon category={entry.category} size={18} /> : <Eye size={18} aria-hidden="true" />}
-          <span className="ql-name" title={name} data-testid="quicklook-name">
-            {name}
+          {shown ? <CategoryIcon category={shown.category} size={20} /> : <Eye size={20} aria-hidden="true" />}
+          <span className="ql-titles">
+            <span className="ql-name" title={name} data-testid="quicklook-name">
+              {name}
+            </span>
+            {folder !== null && (
+              <span className="ql-where" title={`${node}:${folder}`} data-testid="quicklook-where">
+                {node} · {folder}
+              </span>
+            )}
           </span>
         </span>
         <span className="ql-actions">
-          <button type="button" className="icon-btn" aria-label="Previous file" title="Previous (←)" disabled={!canPrev} onClick={() => onStep(-1)} data-testid="quicklook-prev">
-            <ChevronLeft size={18} aria-hidden="true" />
-          </button>
-          <button type="button" className="icon-btn" aria-label="Next file" title="Next (→)" disabled={!canNext} onClick={() => onStep(1)} data-testid="quicklook-next">
-            <ChevronRight size={18} aria-hidden="true" />
-          </button>
-          {download && (
+          {phone && (
+            <>
+              {prev}
+              {next}
+            </>
+          )}
+          {!phone && download && (
             <a className="icon-btn" href={download.href} download={download.name} aria-label={download.label} title={download.label} data-testid="quicklook-download">
-              <Download size={17} aria-hidden="true" />
+              <Download size={19} aria-hidden="true" />
             </a>
           )}
-          {openRaw && entry && (
-            <a className="icon-btn" href={rawHref(node, entry.path)} target="_blank" rel="noopener noreferrer" aria-label="Open in a new tab" title="Open in a new tab" data-testid="quicklook-open-raw">
-              <ExternalLink size={17} aria-hidden="true" />
+          {!phone && openRaw && shown && (
+            <a className="icon-btn" href={rawHref(node, shown.path)} target="_blank" rel="noopener noreferrer" aria-label="Open in a new tab" title="Open in a new tab" data-testid="quicklook-open-raw">
+              <ExternalLink size={19} aria-hidden="true" />
             </a>
           )}
-          <button type="button" className="icon-btn" aria-label="Close quick look" title="Close (Esc)" onClick={onClose} data-testid="quicklook-close">
-            <X size={18} aria-hidden="true" />
-          </button>
+          {!phone && summary && (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Details"
+              aria-pressed={details}
+              title="Details"
+              onClick={toggleDetails}
+              data-testid="viewer-details-toggle"
+            >
+              <Info size={19} aria-hidden="true" />
+            </button>
+          )}
+          {items.length > 0 && shown && (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="More actions"
+              aria-haspopup="menu"
+              aria-expanded={menuAnchor !== null}
+              title="More actions"
+              onClick={(e) => setMenuAnchor(e.currentTarget)}
+              data-testid="quicklook-menu"
+            >
+              <MoreVertical size={19} aria-hidden="true" />
+            </button>
+          )}
         </span>
       </header>
-      <div className="ql-body">
-        {entry ? (
-          <PreviewBody
-            node={node}
-            entry={viewEntry ?? entry}
-            info={info}
-            capabilities={caps}
-            offline={offline}
-            onSave={canSave ? onSave : undefined}
-            readOnlyReason={blocked ? phrase(blocked) : null}
-            saveBlockedReason={dirty ? blocked : null}
-            keepViewer={dirty}
-            onDirtyChange={onDirtyChange}
-            autoFocusEditor={autoFocusEditor}
-          />
-        ) : (
-          <div className="ql-center muted">Select a file to preview it.</div>
+      <div className="ql-main">
+        <div className="ql-stage" data-backdrop="" onMouseDown={onStageMouseDown} onClick={onStageClick}>
+          <div className="ql-card">
+            {shown ? (
+              <PreviewBody
+                node={node}
+                entry={shown}
+                info={info}
+                capabilities={caps}
+                offline={offline}
+                onSave={canSave ? onSave : undefined}
+                readOnlyReason={blocked ? phrase(blocked) : null}
+                saveBlockedReason={dirty ? blocked : null}
+                keepViewer={dirty}
+                onDirtyChange={onDirtyChange}
+                autoFocusEditor={autoFocusEditor}
+              />
+            ) : (
+              <div className="ql-center muted">Opening the file…</div>
+            )}
+          </div>
+          {!phone && (
+            <>
+              {prev}
+              {next}
+            </>
+          )}
+        </div>
+        {!phone && details && summary && shown && (
+          <div className="ql-details" data-testid="viewer-details">
+            <DetailsPane variant="viewer" node={summary} folder={folder ?? '/'} selection={[shown]} revision={`${entry?.size ?? shown.size}-${entry?.mtime_ms ?? shown.mtime_ms ?? 0}`} onClose={toggleDetails} />
+          </div>
         )}
       </div>
-    </>
-  )
-
-  // A modal dialog on a phone, a complementary region beside the list elsewhere. The list's key
-  // handler ignores events inside dialogs, so the overlay handles its own keys above. One element
-  // either way: switching (a keyboard making a sideways tablet short, say) must not remount the
-  // viewer and lose an edit in progress.
-  return (
-    <section {...common} role={phone ? 'dialog' : 'complementary'} aria-modal={phone ? true : undefined}>
-      {content}
+      {menuAnchor && shown && (
+        <EntryMenu
+          name={shown.name}
+          anchor={menuAnchor}
+          items={items}
+          onSelect={onMenuSelect}
+          onClose={() => setMenuAnchor(null)}
+          restoreFocus={() => root.current?.focus({ preventScroll: true })}
+        />
+      )}
+      {sheet && summary && shown && <DetailsSheet node={summary} entry={shown} onClose={() => setSheet(false)} />}
     </section>
   )
 }

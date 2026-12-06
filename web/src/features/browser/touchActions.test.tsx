@@ -39,14 +39,31 @@ vi.mock('../fileops/dnd', () => ({
 vi.mock('../library/api', () => ({ recordRecent: h.recordRecent }))
 vi.mock('../library/pins', () => ({ usePins: () => ({ pins: [], status: 'ready', findPin: () => undefined, pin: vi.fn(), unpin: vi.fn() }) }))
 vi.mock('../upload/UploadButton', () => ({ UploadButton: () => null }))
+vi.mock('../details/DetailsSheet', () => ({
+  DetailsSheet: ({ entry, onClose }: { entry: { name: string }; onClose: () => void }) => (
+    <div role="dialog" aria-label={`Details of ${entry.name}`} data-testid="details-sheet">
+      <button type="button" onClick={onClose}>
+        Close sheet
+      </button>
+    </div>
+  ),
+}))
 vi.mock('../preview/QuickLook', () => ({
-  QuickLook: ({ entry: e, guardRef }: { entry: FileEntry | null; guardRef: { current: ((action: () => void) => void) | null } }) => {
+  QuickLook: ({ entry: e, guardRef, onClose }: { entry: FileEntry | null; guardRef: { current: ((action: () => void) => void) | null }; onClose: () => void }) => {
     useEffect(() => {
       guardRef.current = h.guard
       return () => {
         guardRef.current = null
       }
     }, [guardRef])
+    // The real viewer owns Escape and Space while it is open.
+    useEffect(() => {
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape' || ev.key === ' ') onClose()
+      }
+      window.addEventListener('keydown', onKey)
+      return () => window.removeEventListener('keydown', onKey)
+    }, [onClose])
     return <div role="dialog" aria-label="Quick look">{e?.name}</div>
   },
 }))
@@ -154,6 +171,29 @@ describe('the actions menu', () => {
       'Move to…',
       'Move to trash',
     ])
+  })
+
+  it('has no Details item with a mouse (the pane is beside the list), but a phone does, opening a sheet', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    expect(screen.queryByTestId('details-toggle')).not.toBeNull()
+    expect(within(await openMenu('b.txt')).queryByRole('menuitem', { name: 'Details' })).toBeNull()
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+    cleanup()
+    setPhone(true)
+    mount()
+    await screen.findAllByTestId('file-row')
+    // No pane toggle on a phone: the actions menu has Details instead, right after Download.
+    expect(screen.queryByTestId('details-toggle')).toBeNull()
+    const menu = await openMenu('b.txt')
+    const labels = within(menu).getAllByRole('menuitem').map((i) => i.textContent)
+    expect(labels.slice(labels.indexOf('Download'), labels.indexOf('Download') + 2)).toEqual(['Download', 'Details'])
+    fireEvent.click(screen.getByTestId('action-details'))
+    const sheet = await screen.findByRole('dialog', { name: 'Details of b.txt' })
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Close sheet' }))
+    expect(screen.queryByTestId('details-sheet')).toBeNull()
+    // A folder's menu has it too.
+    expect(within(await openMenu('docs')).getByRole('menuitem', { name: 'Details' })).toBeTruthy()
   })
 
   it('a folder has no quick look', async () => {

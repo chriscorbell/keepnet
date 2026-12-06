@@ -444,12 +444,8 @@ test("navigation: previous and next by tap, then close", async ({ page }, testIn
   await expect(quickName(page)).toHaveText("a-pic.png");
   const next = page.getByTestId("quicklook-next");
   const prev = page.getByTestId("quicklook-prev");
-  // Folders sort first, so the folder is the file before the picture.
-  await prev.tap();
-  await expect(quickName(page)).toHaveText("zz-folder");
+  // Folders sort first, but the viewer steps through files only: nothing comes before the picture.
   await expect(prev).toBeDisabled();
-  await next.tap();
-  await expect(quickName(page)).toHaveText("a-pic.png");
   await next.tap();
   await expect(quickName(page)).toHaveText("b-note.txt");
   await next.tap();
