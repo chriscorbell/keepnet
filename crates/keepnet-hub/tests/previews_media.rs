@@ -13,6 +13,7 @@ use common::{Hub, error_code, join_within, within};
 use keepnet_agent::JoinOptions;
 use keepnet_hub::Config;
 use keepnet_hub::preview::cache::{CacheKey, Lookup, Variant};
+use keepnet_hub::preview::hls::{self, HlsProfile};
 use keepnet_hub::preview::tools::Tools;
 use keepnet_hub::preview::{pdf, video};
 use keepnet_proto::api::{CreateJoinTokenRequest, HwAccel, JoinTokenResponse, NodeList};
@@ -1235,6 +1236,16 @@ async fn missing_tools_answer_501() {
 
     let resp = env.get("preview/stream", "media/clip.mkv", "").await;
     assert_eq!(error_code(resp).await, (501, "unsupported".to_string()));
+    // HLS needs ffmpeg and ffprobe too, for the playlist and for any part
+    // that isn't cached.
+    for query in ["", "?v=1-2&p=sw&part=0"] {
+        let resp = env.get("preview/hls", "media/clip.mkv", query).await;
+        assert_eq!(
+            error_code(resp).await,
+            (501, "unsupported".to_string()),
+            "{query}"
+        );
+    }
     let resp = env.get("preview/pdf", "docs/report.docx", "").await;
     assert_eq!(error_code(resp).await, (501, "unsupported".to_string()));
 
@@ -1729,5 +1740,1058 @@ async fn a_full_office_queue_answers_429_and_a_departed_client_leaves_nothing() 
         1,
         "the conversion slot is free again"
     );
+    env.finish().await;
+}
+
+// --- HLS (fMP4 segments made on demand) -----------------------------------------
+
+const SEGMENT: f64 = hls::SEGMENT_SECS;
+/// One frame of the 24000/1001 test video.
+const FRAME: f64 = 1001.0 / 24000.0;
+
+/// An MKV of `secs` seconds: mpeg4 video at 24000/1001 fps and 44.1 kHz PCM.
+/// `noisy` makes the picture expensive to encode (big segments). Returns its
+/// absolute path.
+fn make_video(env: &Env, tools: &Tools, name: &str, secs: u32, noisy: bool) -> String {
+    let out = env.work.path().join(name);
+    let size = if noisy { "640x360" } else { "320x180" };
+    let noise = if noisy { ",noise=alls=60:allf=t+u" } else { "" };
+    let status = Command::new(&tools.video.ffmpeg.as_ref().unwrap().program)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!(
+            "testsrc2=size={size}:rate=24000/1001:duration={secs}{noise}"
+        ))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!(
+            "sine=frequency=440:sample_rate=44100:duration={secs}"
+        ))
+        // (PCM audio: AAC in a source starts before time 0, and ffmpeg then
+        // shifts the video by a few frames, which has nothing to do with HLS.)
+        .args([
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "4",
+            "-c:a",
+            "pcm_s16le",
+            "-shortest",
+        ])
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(status.success(), "making the test video");
+    out.to_str().unwrap().to_string()
+}
+
+/// A FLAC file of `secs` seconds.
+fn make_audio(env: &Env, tools: &Tools, name: &str, secs: u32) -> String {
+    let out = env.work.path().join(name);
+    let status = Command::new(&tools.video.ffmpeg.as_ref().unwrap().program)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!(
+            "sine=frequency=330:sample_rate=44100:duration={secs}"
+        ))
+        .args(["-c:a", "flac"])
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(status.success(), "making the test audio");
+    out.to_str().unwrap().to_string()
+}
+
+/// An ffmpeg stand-in that logs each run (pid, then arguments) and runs the
+/// real one at full speed.
+fn logging_ffmpeg(dir: &Path, log: &Path) -> Option<PathBuf> {
+    let real = on_path("ffmpeg")?;
+    Some(write_script(
+        dir,
+        "ffmpeg-wrapper",
+        &format!(
+            "echo \"$$ $*\" >> '{log}'\nexec '{real}' \"$@\"",
+            log = log.display(),
+            real = real.display()
+        ),
+    ))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Packet {
+    pts: f64,
+    key: bool,
+}
+
+/// The packets of one stream (`v:0`, `a:0`) of a local file.
+fn packets(tools: &Tools, file: &Path, stream: &str) -> Vec<Packet> {
+    let out = Command::new(&tools.video.ffprobe.as_ref().unwrap().program)
+        .args(["-v", "error", "-select_streams", stream])
+        .args(["-show_entries", "packet=pts_time,flags", "-of", "json"])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ffprobe: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    v["packets"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|p| Packet {
+                    pts: p["pts_time"].as_str().unwrap().parse().unwrap(),
+                    key: p["flags"].as_str().unwrap().contains('K'),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every consecutive gap between packet times, in order.
+fn gaps(list: &[Packet]) -> Vec<f64> {
+    list.windows(2).map(|w| w[1].pts - w[0].pts).collect()
+}
+
+/// A playlist, parsed.
+struct Playlist {
+    text: String,
+    profile: String,
+    /// The query of the init segment and of each media segment.
+    init: String,
+    segments: Vec<String>,
+    durations: Vec<f64>,
+}
+
+fn query_of(uri: &str) -> String {
+    format!("?{}", uri.split_once('?').expect("a query").1)
+}
+
+async fn fetch_playlist(env: &Env, rel: &str) -> Playlist {
+    let resp = env.get("preview/hls", rel, "").await;
+    assert_eq!(resp.status(), 200, "playlist of {rel}");
+    assert_eq!(
+        resp.headers()["content-type"],
+        "application/vnd.apple.mpegurl"
+    );
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    assert!(resp.headers().contains_key("content-security-policy"));
+    let text = resp.text().await.unwrap();
+    assert!(text.starts_with("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:7\n"));
+    assert!(text.contains("#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n"));
+    assert!(text.contains("#EXT-X-INDEPENDENT-SEGMENTS\n"));
+    assert!(text.ends_with("#EXT-X-ENDLIST\n"));
+    let init = text
+        .lines()
+        .find_map(|l| l.strip_prefix("#EXT-X-MAP:URI=\""))
+        .map(|l| query_of(l.trim_end_matches('"')))
+        .expect("an init segment");
+    let segments: Vec<String> = text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(query_of)
+        .collect();
+    let durations: Vec<f64> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("#EXTINF:"))
+        .map(|l| l.trim_end_matches(',').parse().unwrap())
+        .collect();
+    assert_eq!(segments.len(), durations.len());
+    let profile = init
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("p="))
+        .unwrap()
+        .to_string();
+    // The relative URIs resolve to the playlist's own route: the file name,
+    // percent-encoded, and nothing else in the path.
+    let name = rel.rsplit('/').next().unwrap();
+    let encoded = hls::encode_name(name);
+    assert!(
+        text.contains(&format!("\"./{encoded}?v=")),
+        "{encoded} in {text}"
+    );
+    Playlist {
+        text,
+        profile,
+        init,
+        segments,
+        durations,
+    }
+}
+
+async fn fetch_part(env: &Env, rel: &str, query: &str, mime: &str) -> Vec<u8> {
+    let resp = env.get("preview/hls", rel, query).await;
+    assert_eq!(resp.status(), 200, "{rel}{query}");
+    assert_eq!(resp.headers()["content-type"], mime);
+    assert_eq!(resp.headers()["cache-control"], "private, max-age=3600");
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    assert!(resp.headers().contains_key("content-security-policy"));
+    let body = resp.bytes().await.unwrap().to_vec();
+    assert!(body.len() > 100, "{rel}{query}: {} bytes", body.len());
+    body
+}
+
+fn write_concat(env: &Env, name: &str, parts: &[&[u8]]) -> PathBuf {
+    let path = env.work.path().join(name);
+    std::fs::write(&path, parts.concat()).unwrap();
+    path
+}
+
+fn hls_key(env: &Env, entry: &FileEntry, variant: Variant) -> CacheKey {
+    CacheKey::new(
+        &env.node_id,
+        &entry.path,
+        entry.size,
+        entry.mtime_ms,
+        variant,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_playlist_and_segments_play_continuously() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    let Some(wrapper) = logging_ffmpeg(dir.path(), &log) else {
+        skip("ffmpeg");
+        return;
+    };
+    let env = setup_with(|c| {
+        c.previews.ffmpeg = wrapper.to_str().unwrap().into();
+        c.previews.hw_accel = "none".into();
+    })
+    .await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    let rel = make_video(&env, &tools, "movie file (1).mkv", 32, false);
+    let source = ffprobe_file(&tools, Path::new(&rel));
+    let secs = duration_of(&source);
+    let count = hls::segment_count(hls::playlist_duration(secs, Some(24000.0 / 1001.0))) as usize;
+    assert!((5..=6).contains(&count), "{secs} s");
+    // (the playlist drops a sliver of under a tenth of a second at the end)
+
+    // The playlist: one entry per 6.4 s, the last one shorter, and URIs that
+    // carry the file's version, the profile and the part.
+    let pl = fetch_playlist(&env, &rel).await;
+    assert_eq!(pl.profile, "sw");
+    assert_eq!(pl.segments.len(), count);
+    assert!(pl.durations[..count - 1].iter().all(|d| *d == 6.4));
+    let total: f64 = pl.durations.iter().sum();
+    assert!((total - secs).abs() < 0.11, "{total} vs {secs}");
+    let entry = env.entry(&rel).await;
+    let version = format!("{}-{}", entry.size, entry.mtime_ms.unwrap());
+    assert!(pl.init.starts_with(&format!("?v={version}&p=sw&part=init")));
+    assert!(pl.segments[2].ends_with("&part=2"));
+    // The same playlist again (the probe is remembered).
+    assert_eq!(fetch_playlist(&env, &rel).await.text, pl.text);
+
+    // Every segment, in order, from one ffmpeg run.
+    let init = fetch_part(&env, &rel, &pl.init, "video/mp4").await;
+    assert_eq!(&init[4..8], b"ftyp");
+    assert!(contains(&init, b"moov") && !contains(&init, b"moof"));
+    let mut segments = Vec::new();
+    for q in &pl.segments {
+        segments.push(fetch_part(&env, &rel, q, "video/mp4").await);
+    }
+    assert_eq!(transcode_lines(&log).len(), 1, "one run for the whole file");
+    for (n, seg) in segments.iter().enumerate() {
+        assert_eq!(&seg[4..8], b"moof", "segment {n} starts with a fragment");
+        // Every segment stands alone after the init segment, starts with a
+        // keyframe, and starts where the playlist says.
+        let file = write_concat(&env, &format!("seg-{n}.mp4"), &[&init, seg]);
+        let video = packets(&tools, &file, "v:0");
+        assert!(video[0].key, "segment {n} starts with a keyframe");
+        let want = n as f64 * SEGMENT;
+        // (The keyframe is the first frame at or after the boundary, so up to
+        // a frame late, and ffmpeg's muxer shifts the video by one AAC frame.)
+        assert!(
+            video[0].pts >= want - 0.01 && video[0].pts <= want + FRAME + 0.03,
+            "segment {n} starts at {} s, expected {want} s",
+            video[0].pts
+        );
+        // (Audio is muxed behind the video keyframe, a few AAC frames later.)
+        let audio = packets(&tools, &file, "a:0");
+        assert!(
+            (audio[0].pts - want).abs() <= 0.1,
+            "segment {n} audio starts at {} s",
+            audio[0].pts
+        );
+    }
+
+    // Played back to back, it is one continuous video.
+    let mut parts: Vec<&[u8]> = vec![&init];
+    parts.extend(segments.iter().map(Vec::as_slice));
+    let whole = write_concat(&env, "whole.mp4", &parts);
+    let video = packets(&tools, &whole, "v:0");
+    assert!(video.iter().filter(|p| p.key).count() >= count);
+    // (The first frame is shown for a frame and a half: ffmpeg shifts what
+    // follows it by one AAC frame.)
+    for (i, gap) in gaps(&video).iter().enumerate() {
+        let high = if i == 0 { 1.6 } else { 1.5 } * FRAME;
+        assert!(
+            *gap > 0.0 && *gap <= high,
+            "video gap {gap} s after frame {i}"
+        );
+    }
+    let last = video.last().unwrap().pts + FRAME;
+    assert!(
+        (last - secs).abs() < 0.2,
+        "video ends at {last} s of {secs}"
+    );
+    let audio = packets(&tools, &whole, "a:0");
+    for (i, gap) in gaps(&audio).iter().enumerate() {
+        assert!(
+            (0.015..=0.03).contains(gap),
+            "audio gap {gap} s after packet {i}"
+        );
+    }
+    let probe = ffprobe_file(&tools, &whole);
+    assert_eq!(streams_of(&probe, "video")[0]["codec_name"], "h264");
+    assert_eq!(streams_of(&probe, "audio")[0]["codec_name"], "aac");
+    assert_eq!(streams_of(&probe, "audio")[0]["sample_rate"], "48000");
+    assert!((duration_of(&probe) - secs).abs() < 0.2);
+    let decoded = Command::new(&tools.video.ffmpeg.as_ref().unwrap().program)
+        .args(["-v", "error", "-i"])
+        .arg(&whole)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        decoded.status.success() && decoded.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+
+    // Everything is cached: the second time needs no ffmpeg (and no agent).
+    let lines = transcode_lines(&log).len();
+    let again = fetch_part(&env, &rel, &pl.segments[3], "video/mp4").await;
+    assert_eq!(again, segments[3]);
+    assert_eq!(transcode_lines(&log).len(), lines);
+
+    // Parts answer Range (a player may ask for a piece of one), from the
+    // cache as well as when they are made.
+    let url = format!("{}{}", env.url("preview/hls", &rel), pl.segments[3]);
+    let ranged = |range: &'static str| {
+        let (hub, url, cookie) = (&env.hub, url.clone(), env.cookie.clone());
+        async move {
+            hub.http
+                .get(hub.url(&url))
+                .header("cookie", cookie)
+                .header("range", range)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let whole = &segments[3];
+    let resp = ranged("bytes=100-299").await;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.headers()["accept-ranges"], "bytes");
+    assert_eq!(
+        resp.headers()["content-range"],
+        format!("bytes 100-299/{}", whole.len())
+    );
+    assert_eq!(resp.headers()["content-type"], "video/mp4");
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), &whole[100..300]);
+    let resp = ranged("bytes=-64").await;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(
+        resp.bytes().await.unwrap().as_ref(),
+        &whole[whole.len() - 64..]
+    );
+    let resp = ranged("bytes=999999999-").await;
+    assert_eq!(resp.status(), 416);
+    assert_eq!(
+        resp.headers()["content-range"],
+        format!("bytes */{}", whole.len())
+    );
+    let plain = env.get("preview/hls", &rel, &pl.segments[3]).await;
+    assert_eq!(plain.status(), 200);
+    assert_eq!(plain.headers()["accept-ranges"], "bytes");
+    let state = env.hub.hub.state();
+    common::eventually(10, "the finished run to release its slot and lease", || {
+        state.previews.transcode_slots.available_permits() == state.previews.config.max_transcodes
+            && state.previews.source.lease_count() == 0
+    })
+    .await;
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_far_seek_starts_the_run_at_the_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    let Some(wrapper) = logging_ffmpeg(dir.path(), &log) else {
+        skip("ffmpeg");
+        return;
+    };
+    let env = setup_with(|c| {
+        c.previews.ffmpeg = wrapper.to_str().unwrap().into();
+        c.previews.hw_accel = "none".into();
+    })
+    .await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    let rel = make_video(&env, &tools, "seek.mkv", 32, false);
+    let pl = fetch_playlist(&env, &rel).await;
+    let entry = env.entry(&rel).await;
+    let cache = &env.hub.hub.state().previews.cache;
+    let miss = |n: u32| {
+        let key = hls_key(&env, &entry, Variant::HlsSegment(HlsProfile::Software, n));
+        async move { matches!(cache.get(&key).await, Lookup::Miss) }
+    };
+
+    // On a fresh hub, segment 4 first: one ffmpeg that seeks to 25.6 s, and
+    // none of the segments before it are made.
+    let seg4 = fetch_part(&env, &rel, &pl.segments[4], "video/mp4").await;
+    let lines = transcode_lines(&log);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("-ss 25.600"), "{}", lines[0]);
+    for n in 0..4 {
+        assert!(miss(n).await, "segment {n} must not have been made");
+    }
+    assert!(!miss(4).await);
+    let init = fetch_part(&env, &rel, &pl.init, "video/mp4").await;
+    assert_eq!(
+        transcode_lines(&log).len(),
+        1,
+        "the init came from the same run"
+    );
+
+    // Its timestamps are where the file is, not where the run began.
+    let file = write_concat(&env, "seg4.mp4", &[&init, &seg4]);
+    let video = packets(&tools, &file, "v:0");
+    assert!(video[0].key);
+    assert!(
+        video[0].pts >= 4.0 * SEGMENT - 0.01 && video[0].pts <= 4.0 * SEGMENT + FRAME + 0.03,
+        "{}",
+        video[0].pts
+    );
+    assert!((packets(&tools, &file, "a:0")[0].pts - 4.0 * SEGMENT).abs() <= 0.1);
+
+    // Segment 3 comes from another run (it is before this one's start) and
+    // joins segment 4 without a gap or an overlap.
+    let seg3 = fetch_part(&env, &rel, &pl.segments[3], "video/mp4").await;
+    let lines = transcode_lines(&log);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].contains("-ss 19.200"), "{}", lines[1]);
+    let joined = write_concat(&env, "joined.mp4", &[&init, &seg3, &seg4]);
+    let video = packets(&tools, &joined, "v:0");
+    // ffmpeg shows the first frame after an input seek for two frames (it
+    // lands between two frames of the source's grid), so the file's first gap
+    // is 2.5 frames. Every other gap is a frame or so, except where the
+    // second run takes over: its first frame is on the boundary and the
+    // first run's last frame can be up to two frames past it, so the
+    // segments overlap by up to 2 frames (a player's buffer replaces the
+    // overlapped frames).
+    let alone = write_concat(&env, "seg3.mp4", &[&init, &seg3]);
+    let at_seam = packets(&tools, &alone, "v:0").len();
+    for (i, gap) in gaps(&video).iter().enumerate().skip(1) {
+        let (low, high) = if i + 1 == at_seam {
+            eprintln!("video gap at the seam: {gap:.4} s");
+            (-2.2 * FRAME, 1.6 * FRAME)
+        } else {
+            (0.0, 1.6 * FRAME)
+        };
+        assert!(
+            *gap > low && *gap <= high,
+            "video gap {gap} s after frame {i} across the two runs"
+        );
+    }
+    let audio = packets(&tools, &joined, "a:0");
+    let at_seam = packets(&tools, &alone, "a:0").len();
+    for (i, gap) in gaps(&audio).iter().enumerate() {
+        if i + 1 == at_seam {
+            eprintln!("audio gap at the seam: {gap:.4} s");
+        }
+        assert!(
+            *gap > if i + 1 == at_seam { -0.1 } else { 0.0 } && *gap < 0.1,
+            "audio gap {gap} s after packet {i} across the two runs"
+        );
+    }
+    let decoded = Command::new(&tools.video.ffmpeg.as_ref().unwrap().program)
+        .args(["-v", "error", "-i"])
+        .arg(&joined)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        decoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+    env.finish().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_idle_runs_are_killed_and_a_far_seek_replaces_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    let Some(wrapper) = logging_ffmpeg(dir.path(), &log) else {
+        skip("ffmpeg");
+        return;
+    };
+    // One slot: a replacement run can only start after the old one let go.
+    let env = setup_with(|c| {
+        c.previews.ffmpeg = wrapper.to_str().unwrap().into();
+        c.previews.max_transcodes = 1;
+        c.previews.hw_accel = "none".into();
+    })
+    .await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    let state = env.hub.hub.state();
+    state.previews.hls.set_run_idle(Duration::from_millis(1500));
+    let rel = make_video(&env, &tools, "long.mkv", 70, false);
+    let pl = fetch_playlist(&env, &rel).await;
+    assert!(pl.segments.len() >= 10);
+
+    // Segment 0: the run stays up (throttled a couple of segments ahead).
+    fetch_part(&env, &rel, &pl.segments[0], "video/mp4").await;
+    assert_eq!(state.previews.source.lease_count(), 1);
+    assert_eq!(state.previews.transcode_slots.available_permits(), 0);
+    let first = last_logged_pid(&log);
+    assert!(running(first));
+
+    // A seek far ahead replaces it: the old ffmpeg is gone and a new one
+    // started at that segment, with only one slot to share.
+    fetch_part(&env, &rel, &pl.segments[8], "video/mp4").await;
+    let lines = transcode_lines(&log);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].contains("-ss 51.200"), "{}", lines[1]);
+    assert!(!running(first), "the replaced run was killed");
+    assert_eq!(state.previews.source.lease_count(), 1);
+    let second = last_logged_pid(&log);
+    assert_ne!(first, second);
+    assert!(running(second));
+
+    // Nobody asks for anything: the run is killed and frees what it held.
+    common::eventually(15, "the idle run to be killed", || !running(second)).await;
+    common::eventually(5, "the source lease to be removed", || {
+        state.previews.source.lease_count() == 0
+    })
+    .await;
+    common::eventually(5, "the transcode slot to be freed", || {
+        state.previews.transcode_slots.available_permits() == 1
+    })
+    .await;
+
+    // The stream resumes where it was asked to: a new run (the segments
+    // before it are cached, so only a later one needs ffmpeg).
+    let before = transcode_lines(&log).len();
+    fetch_part(&env, &rel, &pl.segments[8], "video/mp4").await;
+    assert_eq!(transcode_lines(&log).len(), before, "cached");
+    fetch_part(&env, &rel, &pl.segments[5], "video/mp4").await;
+    assert_eq!(transcode_lines(&log).len(), before + 1);
+    assert!(transcode_lines(&log).last().unwrap().contains("-ss 32.000"));
+    common::eventually(15, "the idle run to be killed again", || {
+        state.previews.transcode_slots.available_permits() == 1
+            && state.previews.source.lease_count() == 0
+    })
+    .await;
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_segments_are_evicted_under_a_tiny_cache_and_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    let Some(wrapper) = logging_ffmpeg(dir.path(), &log) else {
+        skip("ffmpeg");
+        return;
+    };
+    let env = setup_with(|c| {
+        c.previews.ffmpeg = wrapper.to_str().unwrap().into();
+        c.preview_cache_mb = 1;
+        c.previews.hw_accel = "none".into();
+    })
+    .await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    let rel = make_video(&env, &tools, "noisy.mkv", 32, true);
+    let pl = fetch_playlist(&env, &rel).await;
+    let entry = env.entry(&rel).await;
+    let cache = &env.hub.hub.state().previews.cache;
+    let key = |n: u32| hls_key(&env, &entry, Variant::HlsSegment(HlsProfile::Software, n));
+
+    let mut total = 0;
+    let mut first = Vec::new();
+    for (n, q) in pl.segments.iter().enumerate() {
+        let body = fetch_part(&env, &rel, q, "video/mp4").await;
+        total += body.len();
+        if n == 0 {
+            first = body;
+        }
+    }
+    assert!(
+        total > 2 * 1024 * 1024,
+        "the test video is too small to need eviction: {total} bytes"
+    );
+    // The limit is 1 MB: the oldest segments are gone, the last one is not.
+    assert_eq!(cache.get(&key(0)).await, Lookup::Miss);
+    assert!(matches!(
+        cache.get(&key(pl.segments.len() as u32 - 1)).await,
+        Lookup::Hit(_)
+    ));
+    assert!(cache.used_bytes().await <= 1024 * 1024 + first.len() as u64);
+
+    // Asking for an evicted one makes it again.
+    let runs = transcode_lines(&log).len();
+    let again = fetch_part(&env, &rel, &pl.segments[0], "video/mp4").await;
+    assert_eq!(&again[4..8], b"moof");
+    assert!(transcode_lines(&log).len() > runs, "ffmpeg ran again");
+    assert!(
+        (again.len() as f64 - first.len() as f64).abs() < first.len() as f64 * 0.2,
+        "the same segment again: {} vs {} bytes",
+        again.len(),
+        first.len()
+    );
+    let init = fetch_part(&env, &rel, &pl.init, "video/mp4").await;
+    assert_eq!(&init[4..8], b"ftyp");
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_needs_the_session_cookie() {
+    let env = setup_with(|c| c.previews.hw_accel = "none".into()).await;
+    let Some(_tools) = video_tools(&env).await else {
+        return;
+    };
+    let rel = "media/clip.mkv";
+    let pl = fetch_playlist(&env, rel).await;
+    for query in ["", pl.init.as_str(), pl.segments[0].as_str()] {
+        let url = format!("{}{query}", env.url("preview/hls", rel));
+        let anon = env.hub.req(Method::GET, &url, None).send().await.unwrap();
+        assert_eq!(
+            error_code(anon).await,
+            (401, "unauthorized".to_string()),
+            "{query}"
+        );
+        // A wrong cookie is no better.
+        let wrong = env
+            .hub
+            .req(Method::GET, &url, Some("keepnet_session=nope"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 401, "{query}");
+        // And with the cookie (no CSRF header, as a media element sends it).
+        let ok = env
+            .hub
+            .http
+            .get(env.hub.url(&url))
+            .header("cookie", &env.cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200, "{query}");
+    }
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_audio_only_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    let Some(wrapper) = logging_ffmpeg(dir.path(), &log) else {
+        skip("ffmpeg");
+        return;
+    };
+    let env = setup_with(|c| {
+        c.previews.ffmpeg = wrapper.to_str().unwrap().into();
+        c.previews.hw_accel = "none".into();
+    })
+    .await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    let rel = make_audio(&env, &tools, "tone.flac", 20);
+    let pl = fetch_playlist(&env, &rel).await;
+    assert_eq!(pl.profile, "audio");
+    assert_eq!(pl.segments.len(), 4);
+    assert!(pl.segments.iter().all(|q| q.contains("&p=audio&part=")));
+
+    let init = fetch_part(&env, &rel, &pl.init, "audio/mp4").await;
+    assert_eq!(&init[4..8], b"ftyp");
+    let mut segments = Vec::new();
+    for q in &pl.segments {
+        segments.push(fetch_part(&env, &rel, q, "audio/mp4").await);
+    }
+    assert_eq!(transcode_lines(&log).len(), 1);
+    let mut parts: Vec<&[u8]> = vec![&init];
+    parts.extend(segments.iter().map(Vec::as_slice));
+    let whole = write_concat(&env, "whole-audio.mp4", &parts);
+    let probe = ffprobe_file(&tools, &whole);
+    assert!(streams_of(&probe, "video").is_empty());
+    assert_eq!(streams_of(&probe, "audio")[0]["codec_name"], "aac");
+    assert_eq!(streams_of(&probe, "audio")[0]["sample_rate"], "48000");
+    let audio = packets(&tools, &whole, "a:0");
+    for (i, gap) in gaps(&audio).iter().enumerate() {
+        assert!(
+            (0.015..=0.03).contains(gap),
+            "audio gap {gap} s after packet {i}"
+        );
+    }
+    let end = audio.last().unwrap().pts + 1024.0 / 48000.0;
+    assert!((end - 20.0).abs() < 0.2, "ends at {end} s");
+
+    // A seek into the middle of another copy: its timestamps are the file's.
+    let other = env.work.path().join("tone2.flac");
+    std::fs::copy(&rel, &other).unwrap();
+    let other = other.to_str().unwrap().to_string();
+    let pl2 = fetch_playlist(&env, &other).await;
+    // (The segment first: with the init segment first, a run from the start
+    // would be close enough to serve segment 2 as well.)
+    let seg2 = fetch_part(&env, &other, &pl2.segments[2], "audio/mp4").await;
+    let init2 = fetch_part(&env, &other, &pl2.init, "audio/mp4").await;
+    let lines = transcode_lines(&log);
+    assert!(lines.last().unwrap().contains("-ss 12.800"));
+    let file = write_concat(&env, "audio-seg2.mp4", &[&init2, &seg2]);
+    let first = packets(&tools, &file, "a:0")[0].pts;
+    assert!((first - 2.0 * SEGMENT).abs() < 0.1, "{first}");
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_refuses_stale_and_malformed_requests() {
+    let env = setup_with(|c| c.previews.hw_accel = "none".into()).await;
+    let Some(_tools) = video_tools(&env).await else {
+        return;
+    };
+    let rel = "media/clip.mkv";
+    let pl = fetch_playlist(&env, rel).await;
+    assert_eq!(pl.segments.len(), 1, "6 s is one segment");
+    let version = pl.init.split('&').next().unwrap().to_string(); // ?v=...
+
+    // Malformed: 400 before anything is looked up.
+    for bad in [
+        format!("{version}&p=sw&part=x"),
+        format!("{version}&p=sw&part=-1"),
+        format!("{version}&p=sw&part="),
+        format!("{version}&p=sw&part=1.5"),
+        format!("{version}&p=sw&part=0x1"),
+        "?p=sw&part=0".to_string(),
+        format!("{version}&part=0"),
+        format!("{version}&p=zz&part=0"),
+        format!("{version}&p=&part=0"),
+        "?v=abc&p=sw&part=0".to_string(),
+        "?v=1&p=sw&part=0".to_string(),
+    ] {
+        let resp = env.get("preview/hls", rel, &bad).await;
+        assert_eq!(
+            error_code(resp).await,
+            (400, "invalid_request".to_string()),
+            "{bad}"
+        );
+    }
+    // A segment past the end.
+    for n in [1, 2, 99, 999_999_999] {
+        let resp = env
+            .get("preview/hls", rel, &format!("{version}&p=sw&part={n}"))
+            .await;
+        assert_eq!(
+            error_code(resp).await,
+            (400, "invalid_request".to_string()),
+            "part {n}"
+        );
+    }
+    // The file isn't what the URL says (changed since the playlist), or the
+    // profile doesn't fit it.
+    for stale in [
+        "?v=1-2&p=sw&part=0".to_string(),
+        "?v=1-2&p=sw&part=init".to_string(),
+        format!("{version}&p=audio&part=0"),
+        format!("{version}&p=vaapi&part=0"),
+        format!("{version}&p=qsv&part=init"),
+    ] {
+        let resp = env.get("preview/hls", rel, &stale).await;
+        assert_eq!(
+            error_code(resp).await,
+            (409, "conflict".to_string()),
+            "{stale}"
+        );
+    }
+    // Only video and audio, and not folders.
+    for (other, code) in [
+        ("docs/report.docx", (400, "invalid_request")),
+        ("media", (400, "is_a_directory")),
+    ] {
+        for query in ["", "?v=1-2&p=sw&part=0"] {
+            let resp = env.get("preview/hls", other, query).await;
+            assert_eq!(
+                error_code(resp).await,
+                (code.0, code.1.to_string()),
+                "{other}{query}"
+            );
+        }
+    }
+    // The right request still works afterwards.
+    fetch_part(&env, rel, &pl.segments[0], "video/mp4").await;
+    let state = env.hub.hub.state();
+    common::eventually(10, "everything to be released", || {
+        state.previews.transcode_slots.available_permits() == state.previews.config.max_transcodes
+            && state.previews.source.lease_count() == 0
+    })
+    .await;
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_hardware_that_fails_is_not_retried_in_software_but_the_next_playlist_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    let Some(wrapper) = broken_hardware_ffmpeg(
+        dir.path(),
+        &log,
+        r#"echo "Failed to initialise VAAPI connection" >&2; exit 1"#,
+    ) else {
+        skip("ffmpeg");
+        return;
+    };
+    let env = setup_with(hardware_env(&wrapper)).await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    assert_eq!(tools.video.hw_accel, HwAccel::Vaapi);
+    let rel = "media/clip.mkv";
+
+    let pl = fetch_playlist(&env, rel).await;
+    assert_eq!(pl.profile, "vaapi");
+    // The hardware run fails: an error, and no silent switch to software
+    // (the init the player holds names the hardware encoder's stream).
+    let resp = env.get("preview/hls", rel, &pl.segments[0]).await;
+    assert_eq!(error_code(resp).await, (500, "io".to_string()));
+    let lines = transcode_lines(&log);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("h264_vaapi"));
+    let state = env.hub.hub.state();
+    assert_eq!(state.previews.source.lease_count(), 0);
+    assert_eq!(
+        state.previews.transcode_slots.available_permits(),
+        state.previews.config.max_transcodes
+    );
+
+    // A failure alone doesn't take hardware away from the playlist the
+    // player already holds: asking again tries the encoder again. New
+    // playlists are software for now, though.
+    let pl_new = fetch_playlist(&env, rel).await;
+    assert_eq!(pl_new.profile, "sw", "a recent failure");
+    let resp = env.get("preview/hls", rel, &pl.segments[0]).await;
+    assert_eq!(error_code(resp).await, (500, "io".to_string()));
+    assert_eq!(transcode_lines(&log).len(), 2);
+    // After three failures in a row hardware is given up for good, and the
+    // old playlist's parts are a conflict (the player reloads).
+    let resp = env.get("preview/hls", rel, &pl.segments[0]).await;
+    assert_eq!(error_code(resp).await, (500, "io".to_string()));
+    let resp = env.get("preview/hls", rel, &pl.segments[0]).await;
+    assert_eq!(error_code(resp).await, (409, "conflict".to_string()));
+    assert_eq!(transcode_lines(&log).len(), 3);
+    let pl = fetch_playlist(&env, rel).await;
+    assert_eq!(pl.profile, "sw");
+    fetch_part(&env, rel, &pl.init, "video/mp4").await;
+    fetch_part(&env, rel, &pl.segments[0], "video/mp4").await;
+    let lines = transcode_lines(&log);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[3].contains("libx264") && !lines[3].contains("vaapi"));
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_a_source_problem_is_not_the_encoders_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    // Dies the way a bad input does, which software would too.
+    let Some(wrapper) = broken_hardware_ffmpeg(
+        dir.path(),
+        &log,
+        r#"echo "Invalid data found when processing input" >&2; exit 1"#,
+    ) else {
+        skip("ffmpeg");
+        return;
+    };
+    let env = setup_with(hardware_env(&wrapper)).await;
+    let Some(_tools) = video_tools(&env).await else {
+        return;
+    };
+    let rel = "media/clip.mkv";
+    let pl = fetch_playlist(&env, rel).await;
+    assert_eq!(pl.profile, "vaapi");
+    // Five failed runs: still not counted against hardware (three would
+    // give it up), and the next playlist still uses it.
+    for _ in 0..5 {
+        let resp = env.get("preview/hls", rel, &pl.segments[0]).await;
+        assert_eq!(error_code(resp).await, (500, "io".to_string()));
+    }
+    assert_eq!(transcode_lines(&log).len(), 5);
+    assert_eq!(fetch_playlist(&env, rel).await.profile, "vaapi");
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_requests_at_once_share_one_run_and_a_wait_outlasts_the_idle_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    let Some(wrapper) = logging_ffmpeg(dir.path(), &log) else {
+        skip("ffmpeg");
+        return;
+    };
+    let env = setup_with(|c| {
+        c.previews.ffmpeg = wrapper.to_str().unwrap().into();
+        c.previews.max_transcodes = 2;
+        c.previews.hw_accel = "none".into();
+    })
+    .await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    let state = env.hub.hub.state();
+
+    // A player asks for the next few segments at once: one run serves all of
+    // them (none of them is far enough ahead to be worth starting over).
+    let rel = make_video(&env, &tools, "busy.mkv", 40, true);
+    let pl = fetch_playlist(&env, &rel).await;
+    fetch_part(&env, &rel, &pl.init, "video/mp4").await;
+    let all = futures_util::future::join_all(
+        pl.segments[..4]
+            .iter()
+            .map(|q| env.get("preview/hls", &rel, q)),
+    )
+    .await;
+    for (i, resp) in all.into_iter().enumerate() {
+        assert_eq!(resp.status(), 200, "segment {i}");
+        assert!(resp.bytes().await.unwrap().len() > 100, "segment {i}");
+    }
+    let lines = transcode_lines(&log);
+    assert_eq!(lines.len(), 1, "one run for requests at once: {lines:?}");
+
+    // A run is only idle when nobody is waiting on it: with an idle time
+    // shorter than it takes to make a segment, the request still gets its
+    // segment instead of finding the run killed under it.
+    state.previews.hls.set_run_idle(Duration::from_millis(100));
+    let other = make_video(&env, &tools, "slow.mkv", 20, true);
+    let pl = fetch_playlist(&env, &other).await;
+    let seg = fetch_part(&env, &other, &pl.segments[0], "video/mp4").await;
+    assert_eq!(&seg[4..8], b"moof");
+    assert_eq!(transcode_lines(&log).len(), 2, "no restarts");
+    // Afterwards, with nobody asking, it is idle as usual.
+    common::eventually(10, "the idle run to be killed", || {
+        state.previews.transcode_slots.available_permits() == 1
+    })
+    .await;
+    env.finish().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_cached_parts_keep_the_run_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    let Some(wrapper) = logging_ffmpeg(dir.path(), &log) else {
+        skip("ffmpeg");
+        return;
+    };
+    let env = setup_with(|c| {
+        c.previews.ffmpeg = wrapper.to_str().unwrap().into();
+        c.previews.hw_accel = "none".into();
+    })
+    .await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    let state = env.hub.hub.state();
+    state.previews.hls.set_run_idle(Duration::from_millis(1500));
+    let rel = make_video(&env, &tools, "hits.mkv", 70, false);
+    let pl = fetch_playlist(&env, &rel).await;
+    fetch_part(&env, &rel, &pl.segments[0], "video/mp4").await;
+    let pid = last_logged_pid(&log);
+    assert!(running(pid));
+    // A player that has the next segments buffered keeps asking for the
+    // cached ones for a while (a seek back, a resume): that is activity, and
+    // the run isn't killed for being idle while it goes on (each request is
+    // a cache hit, so none of them reaches the run).
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        fetch_part(&env, &rel, &pl.segments[0], "video/mp4").await;
+        assert!(
+            running(pid),
+            "the run was killed while its stream was in use"
+        );
+    }
+    assert_eq!(transcode_lines(&log).len(), 1);
+    // Without any request it goes after the idle time.
+    common::eventually(15, "the idle run to be killed", || !running(pid)).await;
+    env.finish().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_hls_run_gives_its_slot_to_another_file_and_to_a_progressive_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    let Some(wrapper) = logging_ffmpeg(dir.path(), &log) else {
+        skip("ffmpeg");
+        return;
+    };
+    // One slot, and the default minute of idle time for a run.
+    let env = setup_with(|c| {
+        c.previews.ffmpeg = wrapper.to_str().unwrap().into();
+        c.previews.max_transcodes = 1;
+        c.previews.hw_accel = "none".into();
+    })
+    .await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    let state = env.hub.hub.state();
+    let one = make_video(&env, &tools, "one.mkv", 40, false);
+    let two = make_video(&env, &tools, "two.mkv", 40, false);
+    let pl_one = fetch_playlist(&env, &one).await;
+    let pl_two = fetch_playlist(&env, &two).await;
+
+    // The first file is watched for a moment and then paused: its run is
+    // parked on the only slot.
+    fetch_part(&env, &one, &pl_one.segments[0], "video/mp4").await;
+    let first = last_logged_pid(&log);
+    assert!(running(first));
+    assert_eq!(state.previews.transcode_slots.available_permits(), 0);
+
+    // Another file doesn't wait out the 20 s slot wait for a 429: it takes
+    // the slot of the run that is only parked, once that has been quiet for a
+    // few seconds.
+    let started = Instant::now();
+    fetch_part(&env, &two, &pl_two.segments[0], "video/mp4").await;
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(12), "waited {waited:?}");
+    assert!(!running(first), "the parked run was stopped");
+    let second = last_logged_pid(&log);
+    assert_ne!(first, second);
+    assert!(running(second));
+    assert_eq!(state.previews.source.lease_count(), 1);
+
+    // The progressive stream does the same when the run it finds is parked.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let started = Instant::now();
+    let resp = env.get("preview/stream", &one, "").await;
+    assert_eq!(resp.status(), 200);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        !running(second),
+        "the parked run was stopped for the stream"
+    );
+    drop(resp);
+    common::eventually(10, "the stream to release its slot", || {
+        state.previews.transcode_slots.available_permits() == 1
+            && state.previews.source.lease_count() == 0
+    })
+    .await;
+
     env.finish().await;
 }

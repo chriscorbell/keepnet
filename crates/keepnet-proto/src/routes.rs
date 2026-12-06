@@ -72,6 +72,19 @@ pub const NODE_PREVIEW_PDF: &str = "/api/v1/nodes/{node}/preview/pdf/{*path}";
 /// 429 `rate_limited` when the hub is already running its maximum number of
 /// transcodes.
 pub const NODE_PREVIEW_STREAM: &str = "/api/v1/nodes/{node}/preview/stream/{*path}";
+/// GET -> video or audio as HLS with fMP4 segments, made on demand (for
+/// Safari and iOS, and any player with native seeking).
+///
+/// Without `part`: the media playlist (`application/vnd.apple.mpegurl`), its
+/// segment URIs relative to the playlist's own URL. With
+/// `?v=<size>-<mtime_ms>&p=<profile>&part=init` or `&part=<n>`: the init
+/// segment or media segment `n` (`video/mp4`, `audio/mp4` for profile
+/// `audio`), cached on the hub and served without asking the agent when
+/// cached. `p` is `sw`, `vaapi`, `qsv` or `audio`. 409 `conflict` when the
+/// file changed (`v` no longer matches) or the hardware profile isn't usable
+/// any more: reload the playlist. 429 `rate_limited` when the hub is already
+/// transcoding as much as it's allowed to.
+pub const NODE_PREVIEW_HLS: &str = "/api/v1/nodes/{node}/preview/hls/{*path}";
 
 // --- Index and search ------------------------------------------------------
 

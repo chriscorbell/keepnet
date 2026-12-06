@@ -3,8 +3,9 @@
 //! The hub never stores files, only previews of them: thumbnails, images
 //! converted to WebP and Office documents converted to PDF live in an on-disk
 //! cache under the data directory ([`cache`]), keyed by node, path, size and
-//! mtime, with LRU eviction under `preview_cache_mb`. Video transcodes stream
-//! straight to the browser and are never cached.
+//! mtime, with LRU eviction under `preview_cache_mb`. Progressive video
+//! transcodes stream straight to the browser and are never cached; HLS
+//! transcodes ([`hls`]) are cut into segments that are.
 //!
 //! Every external tool is optional. [`tools::detect`] looks for each one once
 //! (in the background at startup, or on first use) and the previews that
@@ -16,11 +17,13 @@
 //! | --- | --- | --- |
 //! | [`image`] | `vips`, `magick` | image thumbnails; HEIC/HEIF, RAW, TIFF, PSD to WebP |
 //! | [`video`] | `ffmpeg`, `ffprobe` | media details, posters, cover art, transcodes |
+//! | [`hls`] | `ffmpeg` | on-demand HLS (fMP4) of transcoded video and audio |
 //! | [`pdf`] | pdfium (in a `preview-worker` subprocess) | first-page PDF thumbnails |
 //! | [`office`] | LibreOffice `soffice` | Office and OpenDocument to PDF |
 
 pub mod cache;
 pub mod config;
+pub mod hls;
 pub mod image;
 pub mod kind;
 pub mod office;
@@ -73,6 +76,8 @@ pub struct Previews {
     pub convert_slots: Arc<Semaphore>,
     /// Bounds concurrent video/audio transcodes.
     pub transcode_slots: Arc<Semaphore>,
+    /// On-demand HLS streams of transcoded video and audio.
+    pub hls: Arc<hls::HlsSessions>,
     /// Bounds concurrent LibreOffice conversions (one at a time).
     pub office_slots: Arc<Semaphore>,
     /// Thumbnail and image-conversion jobs in flight (shared by requests).
@@ -91,6 +96,7 @@ impl Previews {
             download_slots: Arc::new(Semaphore::new(DOWNLOAD_SLOTS)),
             convert_slots: Arc::new(Semaphore::new(workers.clamp(1, 2))),
             transcode_slots: Arc::new(Semaphore::new(config.max_transcodes.max(1))),
+            hls: Arc::new(hls::HlsSessions::new()),
             office_slots: Arc::new(Semaphore::new(1)),
             flights: thumbs::Flights::default(),
             config,

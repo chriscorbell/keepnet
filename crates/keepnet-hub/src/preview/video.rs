@@ -35,10 +35,10 @@ use tokio_util::io::ReaderStream;
 /// Longest a hardware encoder test (and any other detection step) may take.
 const DETECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a software transcode may take to produce its first fragment.
-const FIRST_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const FIRST_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The same for a hardware transcode: a driver that hangs is detected sooner
 /// and the stream falls back to software.
-const HW_FIRST_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const HW_FIRST_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Consecutive failed hardware transcodes after which the hub stops trying
 /// hardware until it restarts.
 const HW_MAX_FAILURES: u32 = 3;
@@ -79,9 +79,9 @@ const BLOCKED_FORMATS: &[&str] = &[
 /// How long a request waits for a free transcode slot before it gets a 429.
 const SLOT_WAIT: Duration = Duration::from_secs(3);
 /// What the 429 tells the client to wait.
-const SLOT_RETRY_AFTER_MS: u64 = 2000;
+pub(super) const SLOT_RETRY_AFTER_MS: u64 = 2000;
 /// Tallest transcoded video.
-const MAX_HEIGHT: u32 = 1080;
+pub(super) const MAX_HEIGHT: u32 = 1080;
 
 // --- detection -------------------------------------------------------------
 
@@ -127,16 +127,16 @@ fn render_node(cfg: &PreviewConfig) -> Option<PathBuf> {
 }
 
 /// How one encoder is set up on the ffmpeg command line.
-struct Encoder {
+pub(super) struct Encoder {
     /// Global options before the input (hardware device setup).
-    device_args: Vec<OsString>,
+    pub(super) device_args: Vec<OsString>,
     /// Appended to the `-vf` chain (frames are uploaded to the device).
-    filter_tail: &'static str,
+    pub(super) filter_tail: &'static str,
     /// The video codec and its quality settings.
-    codec_args: Vec<OsString>,
+    pub(super) codec_args: Vec<OsString>,
 }
 
-fn encoder(hw: HwAccel, device: Option<&Path>) -> Encoder {
+pub(super) fn encoder(hw: HwAccel, device: Option<&Path>) -> Encoder {
     let os = |s: &str| OsString::from(s);
     match (hw, device) {
         (HwAccel::Vaapi, Some(dev)) => Encoder {
@@ -300,8 +300,8 @@ async fn has_webp(ffmpeg: &Tool) -> bool {
 // --- probing ---------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
-struct StreamInfo {
-    index: u32,
+pub(super) struct StreamInfo {
+    pub(super) index: u32,
     codec_type: String,
     codec: Option<String>,
     width: Option<u32>,
@@ -312,6 +312,9 @@ struct StreamInfo {
     rotation: i32,
     /// Cover art stored as a video stream.
     attached_pic: bool,
+    /// Frames per second (`avg_frame_rate`, else `r_frame_rate`) when the
+    /// container states a sane one.
+    pub(super) frame_rate: Option<f64>,
 }
 
 impl StreamInfo {
@@ -323,21 +326,21 @@ impl StreamInfo {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Probed {
+pub(super) struct Probed {
     format_name: Option<String>,
-    duration_ms: Option<u64>,
+    pub(super) duration_ms: Option<u64>,
     streams: Vec<StreamInfo>,
 }
 
 impl Probed {
     /// The first real video stream (not cover art).
-    fn video(&self) -> Option<&StreamInfo> {
+    pub(super) fn video(&self) -> Option<&StreamInfo> {
         self.streams
             .iter()
             .find(|s| s.codec_type == "video" && !s.attached_pic)
     }
 
-    fn audio(&self) -> Option<&StreamInfo> {
+    pub(super) fn audio(&self) -> Option<&StreamInfo> {
         self.streams.iter().find(|s| s.codec_type == "audio")
     }
 
@@ -354,6 +357,14 @@ impl Probed {
             .as_deref()
             .is_some_and(|n| n.split(',').any(|f| BLOCKED_FORMATS.contains(&f.trim())))
     }
+}
+
+/// A frame rate like `24000/1001` (or `25`); `None` for `0/0` and anything
+/// outside 0.1 to 1000 frames per second.
+fn parse_rate(s: &str) -> Option<f64> {
+    let (num, den) = s.split_once('/').unwrap_or((s, "1"));
+    let rate = num.trim().parse::<f64>().ok()? / den.trim().parse::<f64>().ok()?;
+    (rate.is_finite() && (0.1..=1000.0).contains(&rate)).then_some(rate)
 }
 
 fn parse_rotation(stream: &Value) -> i32 {
@@ -406,6 +417,9 @@ fn parse_probe(json: &[u8]) -> Option<Probed> {
                 .pointer("/disposition/attached_pic")
                 .and_then(Value::as_u64)
                 == Some(1),
+            frame_rate: ["avg_frame_rate", "r_frame_rate"]
+                .iter()
+                .find_map(|k| s.get(*k).and_then(Value::as_str).and_then(parse_rate)),
         })
         .collect();
     let duration = secs(format.and_then(|f| f.get("duration"))).or_else(|| {
@@ -441,7 +455,7 @@ fn limits(cfg: &PreviewConfig) -> Limits {
 
 /// The options every ffmpeg and ffprobe run that reads a lease URL gets
 /// before `-i`: an allocation cap, and the protocol and demuxer whitelists.
-fn input_guards() -> [&'static str; 6] {
+pub(super) fn input_guards() -> [&'static str; 6] {
     [
         "-max_alloc",
         MAX_ALLOC,
@@ -452,7 +466,7 @@ fn input_guards() -> [&'static str; 6] {
     ]
 }
 
-async fn probe_url(cfg: &PreviewConfig, ffprobe: &Tool, url: &str) -> ApiResult<Probed> {
+pub(super) async fn probe_url(cfg: &PreviewConfig, ffprobe: &Tool, url: &str) -> ApiResult<Probed> {
     let mut cmd = process::command(&ffprobe.program);
     cmd.args(["-v", "error", "-print_format", "json"]);
     cmd.args(["-show_format", "-show_streams"]);
@@ -552,7 +566,7 @@ fn media_info(name: &str, p: &Probed, transcode: bool) -> MediaInfo {
     }
 }
 
-fn reject_dir(entry: &FileEntry) -> ApiResult<()> {
+pub(super) fn reject_dir(entry: &FileEntry) -> ApiResult<()> {
     if entry.kind == EntryKind::Dir {
         return Err(ApiErr::new(
             ErrorCode::IsADirectory,
@@ -870,14 +884,14 @@ fn transcode_args(
     a
 }
 
-struct Attempt {
-    process: Supervised,
-    stdout: ChildStdout,
+pub(super) struct Attempt {
+    pub(super) process: Supervised,
+    pub(super) stdout: ChildStdout,
     /// Everything read up to and including the start of the first fragment.
-    first: Bytes,
+    pub(super) first: Bytes,
 }
 
-enum AttemptError {
+pub(super) enum AttemptError {
     /// ffmpeg exited (or closed its output) before the first fragment.
     NoOutput(String),
     /// No first fragment within the time allowed.
@@ -915,7 +929,7 @@ const MAX_PREFIX: usize = 16 * 1024 * 1024;
 /// is a stream that has really begun; ffmpeg dying after only the init
 /// segment (a hardware encoder that fails to open) is a failure like any
 /// other.
-async fn start_attempt(
+pub(super) async fn start_attempt(
     ffmpeg: &Tool,
     args: &[OsString],
     first_timeout: Duration,
@@ -997,12 +1011,13 @@ async fn read_tail(mut err: tokio::process::ChildStderr) -> String {
 struct HwHealth {
     consecutive_failures: u32,
     given_up: bool,
+    last_failure: Option<Instant>,
 }
 
 static HW_HEALTH: LazyLock<Mutex<HashMap<String, HwHealth>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn hw_key(ffmpeg: &Tool, device: Option<&Path>) -> String {
+pub(super) fn hw_key(ffmpeg: &Tool, device: Option<&Path>) -> String {
     format!(
         "{}|{}",
         ffmpeg.program.display(),
@@ -1010,7 +1025,7 @@ fn hw_key(ffmpeg: &Tool, device: Option<&Path>) -> String {
     )
 }
 
-fn hw_usable(key: &str) -> bool {
+pub(super) fn hw_usable(key: &str) -> bool {
     !HW_HEALTH
         .lock()
         .expect("hardware health poisoned")
@@ -1018,7 +1033,69 @@ fn hw_usable(key: &str) -> bool {
         .is_some_and(|h| h.given_up)
 }
 
-fn hw_succeeded(key: &str) {
+/// How long after its last failure a hardware encoder that hasn't been given
+/// up on is tried again for a new HLS playlist.
+const HW_RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// Whether a new HLS playlist should use the hardware encoder: it isn't given
+/// up on, and it either has no failure since its last success or its last
+/// failure is [`HW_RETRY_AFTER`] old (a failed run can't be swapped for
+/// software halfway, since the player already holds a matching init, so the
+/// choice is made when the playlist is).
+pub(super) fn hw_ready(key: &str) -> bool {
+    hw_ready_after(key, HW_RETRY_AFTER)
+}
+
+fn hw_ready_after(key: &str, quiet: Duration) -> bool {
+    !HW_HEALTH
+        .lock()
+        .expect("hardware health poisoned")
+        .get(key)
+        .is_some_and(|h| {
+            h.given_up
+                || (h.consecutive_failures > 0
+                    && h.last_failure.is_none_or(|at| at.elapsed() < quiet))
+        })
+}
+
+/// Stderr of an ffmpeg that died before its first fragment: whether the
+/// hardware encoder is to blame (as opposed to the source or the seek, which
+/// would fail in software too). Hardware and driver messages count; so does
+/// silence or anything unrecognized; a source or seek problem doesn't.
+pub(super) fn hw_fault_in(stderr: &str) -> bool {
+    const HARDWARE: &[&str] = &[
+        "vaapi",
+        "qsv",
+        "mfx",
+        "libva",
+        "va_",
+        "/dev/dri",
+        "hwupload",
+        "hwaccel",
+        "hw device",
+        "hardware",
+    ];
+    const SOURCE: &[&str] = &[
+        "error opening input",
+        "invalid data found",
+        "server returned",
+        "end of file",
+        "output file is empty",
+        "nothing was encoded",
+        "no such file",
+        "connection refused",
+        "moov atom not found",
+        "could not find codec parameters",
+        "matches no streams",
+        "stream map",
+        "protocol not found",
+        "demuxer",
+    ];
+    let lower = stderr.to_ascii_lowercase();
+    HARDWARE.iter().any(|w| lower.contains(w)) || !SOURCE.iter().any(|w| lower.contains(w))
+}
+
+pub(super) fn hw_succeeded(key: &str) {
     if let Some(h) = HW_HEALTH
         .lock()
         .expect("hardware health poisoned")
@@ -1030,16 +1107,53 @@ fn hw_succeeded(key: &str) {
 
 /// Counts a failed hardware transcode; after [`HW_MAX_FAILURES`] in a row
 /// hardware is off for the rest of the process (logged once).
-fn hw_failed(key: &str) {
+pub(super) fn hw_failed(key: &str) {
     let mut map = HW_HEALTH.lock().expect("hardware health poisoned");
     let h = map.entry(key.to_string()).or_default();
     h.consecutive_failures += 1;
+    h.last_failure = Some(Instant::now());
     if h.consecutive_failures >= HW_MAX_FAILURES && !h.given_up {
         h.given_up = true;
         tracing::warn!(
             "hardware video encoding failed {HW_MAX_FAILURES} times in a row; \
              using software encoding until the hub restarts"
         );
+    }
+}
+
+/// A transcode slot, waiting up to `wait` for one, else `rate_limited`. While
+/// waiting it stops an HLS run that is only parked (nobody has asked it for
+/// anything for a few seconds), which would otherwise hold its slot for up to
+/// a minute.
+pub(super) async fn acquire_slot(
+    state: &Shared,
+    wait: Duration,
+) -> ApiResult<OwnedSemaphorePermit> {
+    let slots = &state.previews.transcode_slots;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        if let Ok(p) = slots.clone().try_acquire_owned() {
+            return Ok(p);
+        }
+        if state.previews.hls.release_idle_slot().await
+            && let Ok(p) = slots.clone().try_acquire_owned()
+        {
+            return Ok(p);
+        }
+        let slice = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_secs(1));
+        if slice.is_zero() {
+            let mut e = ApiErr::new(
+                ErrorCode::RateLimited,
+                "the hub is already transcoding as much as it's allowed to; try again in a moment",
+            );
+            e.0.retry_after_ms = Some(SLOT_RETRY_AFTER_MS);
+            return Err(e);
+        }
+        if let Ok(Ok(p)) = tokio::time::timeout(slice, slots.clone().acquire_owned()).await {
+            return Ok(p);
+        }
     }
 }
 
@@ -1089,22 +1203,7 @@ pub async fn transcode_with_idle(
         .as_ref()
         .ok_or_else(|| ToolError::Missing("ffmpeg".into()))?;
 
-    let permit = match tokio::time::timeout(
-        SLOT_WAIT,
-        state.previews.transcode_slots.clone().acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(p)) => p,
-        _ => {
-            let mut e = ApiErr::new(
-                ErrorCode::RateLimited,
-                "the hub is already transcoding as much as it's allowed to; try again in a moment",
-            );
-            e.0.retry_after_ms = Some(SLOT_RETRY_AFTER_MS);
-            return Err(e);
-        }
-    };
+    let permit = acquire_slot(state, SLOT_WAIT).await?;
     let lease = state.previews.source.lease(state, node_id, entry).await?;
 
     // Audio files get audio/mp4 without a video track. Look at the streams
@@ -1406,6 +1505,66 @@ mod tests {
         assert!(hw_usable(key), "a success in between resets the count");
         hw_failed(key);
         assert!(!hw_usable(key));
+    }
+
+    #[test]
+    fn hardware_is_retried_after_a_quiet_spell() {
+        let key = "unit-test-ffmpeg|/dev/dri/renderD998";
+        assert!(hw_ready(key));
+        hw_failed(key);
+        // A fresh failure: software for new playlists, hardware still usable.
+        assert!(!hw_ready(key));
+        assert!(hw_usable(key));
+        // Once the failure is old enough, hardware is tried again.
+        assert!(hw_ready_after(key, Duration::ZERO));
+        hw_succeeded(key);
+        assert!(hw_ready(key));
+        // Given up is for good, however old the failure is.
+        for _ in 0..HW_MAX_FAILURES {
+            hw_failed(key);
+        }
+        assert!(!hw_ready_after(key, Duration::ZERO));
+    }
+
+    #[test]
+    fn only_the_encoders_faults_count_against_hardware() {
+        for hw in [
+            "Failed to initialise VAAPI connection: -1 (unknown libva error).",
+            "[h264_qsv @ 0x1] Error initializing an MFX session",
+            "Cannot open /dev/dri/renderD128: Permission denied",
+            "Impossible to convert between the formats supported by the filter 'hwupload'",
+            "",
+            "Something nobody has seen before",
+        ] {
+            assert!(hw_fault_in(hw), "{hw:?}");
+        }
+        for source in [
+            "http://127.0.0.1/x: Server returned 404 Not Found\nError opening input file",
+            "Invalid data found when processing input",
+            "Output file is empty, nothing was encoded",
+            "moov atom not found",
+            "Stream map '0:7' matches no streams.",
+        ] {
+            assert!(!hw_fault_in(source), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn frame_rates() {
+        assert_eq!(parse_rate("25/1"), Some(25.0));
+        assert_eq!(parse_rate("30"), Some(30.0));
+        assert!((parse_rate("24000/1001").unwrap() - 23.976).abs() < 0.001);
+        for bad in ["0/0", "0/1", "x", "", "1/0", "5000/1", "1/100"] {
+            assert_eq!(parse_rate(bad), None, "{bad:?}");
+        }
+        let p = parse_probe(
+            br#"{"format":{"duration":"3.0"},"streams":[
+            {"index":0,"codec_type":"video","avg_frame_rate":"0/0","r_frame_rate":"12/1"},
+            {"index":1,"codec_type":"video","avg_frame_rate":"2/1","r_frame_rate":"12/1"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.streams[0].frame_rate, Some(12.0));
+        assert_eq!(p.streams[1].frame_rate, Some(2.0));
     }
 
     #[tokio::test]

@@ -167,6 +167,7 @@ fn generate() -> String {
         ("nodePreviewImage", routes::NODE_PREVIEW_IMAGE),
         ("nodePreviewPdf", routes::NODE_PREVIEW_PDF),
         ("nodePreviewStream", routes::NODE_PREVIEW_STREAM),
+        ("nodePreviewHls", routes::NODE_PREVIEW_HLS),
         ("search", routes::SEARCH),
         ("indexStatus", routes::INDEX_STATUS),
         ("indexSettings", routes::INDEX_SETTINGS),

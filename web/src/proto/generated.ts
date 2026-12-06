@@ -805,6 +805,7 @@ export const ROUTES = {
   nodePreviewImage: "/api/v1/nodes/{node}/preview/image/{*path}",
   nodePreviewPdf: "/api/v1/nodes/{node}/preview/pdf/{*path}",
   nodePreviewStream: "/api/v1/nodes/{node}/preview/stream/{*path}",
+  nodePreviewHls: "/api/v1/nodes/{node}/preview/hls/{*path}",
   search: "/api/v1/search",
   indexStatus: "/api/v1/index/status",
   indexSettings: "/api/v1/index/settings",

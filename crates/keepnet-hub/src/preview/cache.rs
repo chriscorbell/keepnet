@@ -37,6 +37,7 @@
 //! caller decides). They are forgotten when the hub restarts, so installing a
 //! missing tool or raising a size limit takes effect without waiting a day.
 
+use super::hls::HlsProfile;
 use crate::db::{Db, DbError};
 use crate::util::{now_ms, sha256_hex};
 use rusqlite::{OptionalExtension, params};
@@ -69,14 +70,33 @@ pub enum Variant {
     Image,
     /// An Office document converted to PDF.
     OfficePdf,
+    /// The init segment (`ftyp` + `moov`) of a video's or audio file's HLS
+    /// stream, for one encoder profile.
+    HlsInit(HlsProfile),
+    /// One media segment of an HLS stream: profile and segment index.
+    HlsSegment(HlsProfile, u32),
 }
 
 impl Variant {
+    /// The value of the `variant` column.
     pub fn as_str(self) -> &'static str {
         match self {
             Variant::Thumb => "thumb",
             Variant::Image => "image",
             Variant::OfficePdf => "office-pdf",
+            Variant::HlsInit(_) => "hls-init",
+            Variant::HlsSegment(..) => "hls-seg",
+        }
+    }
+
+    /// What goes into [`CacheKey::digest`]. The first three are exactly their
+    /// [`as_str`](Variant::as_str), so entries made before HLS existed stay
+    /// valid.
+    fn digest_label(self) -> String {
+        match self {
+            Variant::HlsInit(p) => format!("hls-init:{}", p.as_str()),
+            Variant::HlsSegment(p, n) => format!("hls-seg:{}:{n}", p.as_str()),
+            other => other.as_str().to_string(),
         }
     }
 }
@@ -130,7 +150,7 @@ impl CacheKey {
             self.path,
             self.size,
             self.mtime_ms,
-            self.variant.as_str()
+            self.variant.digest_label()
         ))
     }
 }
@@ -263,12 +283,14 @@ fn extension_for(mime: &str) -> &'static str {
         "image/jpeg" => "jpg",
         "image/png" => "png",
         "application/pdf" => "pdf",
+        "video/mp4" => "mp4",
+        "audio/mp4" => "m4a",
         _ => "bin",
     }
 }
 
 fn is_known_extension(ext: &str) -> bool {
-    matches!(ext, "webp" | "jpg" | "png" | "pdf" | "bin")
+    matches!(ext, "webp" | "jpg" | "png" | "pdf" | "mp4" | "m4a" | "bin")
 }
 
 /// A file found in a shard directory.
@@ -1072,6 +1094,49 @@ mod tests {
         let a = CacheKey::new("n", "/x", 1, Some(2), Variant::Thumb);
         let b = CacheKey::new("n/", "x", 1, Some(2), Variant::Thumb);
         assert_ne!(a.digest(), b.digest());
+    }
+
+    #[test]
+    fn hls_variants_have_their_own_digests_and_old_ones_are_unchanged() {
+        let d = |v: Variant| CacheKey::new("n", "/a.mkv", 5, Some(6), v).digest();
+        // The input of the digest for the older variants is what it always was.
+        for (v, label) in [
+            (Variant::Thumb, "thumb"),
+            (Variant::Image, "image"),
+            (Variant::OfficePdf, "office-pdf"),
+        ] {
+            assert_eq!(v.as_str(), label);
+            assert_eq!(
+                d(v),
+                sha256_hex(&format!("n\0/a.mkv\0{}\0{}\0{label}", 5, 6))
+            );
+        }
+        assert_eq!(
+            d(Variant::HlsInit(HlsProfile::Software)),
+            sha256_hex(&format!("n\0/a.mkv\0{}\0{}\0hls-init:sw", 5, 6))
+        );
+        assert_eq!(
+            d(Variant::HlsSegment(HlsProfile::Vaapi, 12)),
+            sha256_hex(&format!("n\0/a.mkv\0{}\0{}\0hls-seg:vaapi:12", 5, 6))
+        );
+        let all = [
+            d(Variant::HlsInit(HlsProfile::Software)),
+            d(Variant::HlsInit(HlsProfile::Audio)),
+            d(Variant::HlsSegment(HlsProfile::Software, 0)),
+            d(Variant::HlsSegment(HlsProfile::Software, 1)),
+            d(Variant::HlsSegment(HlsProfile::Audio, 1)),
+            d(Variant::Thumb),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(Variant::HlsInit(HlsProfile::Qsv).as_str(), "hls-init");
+        assert_eq!(Variant::HlsSegment(HlsProfile::Qsv, 3).as_str(), "hls-seg");
+        assert_eq!(extension_for("video/mp4"), "mp4");
+        assert_eq!(extension_for("audio/mp4"), "m4a");
+        assert!(is_known_extension("mp4") && is_known_extension("m4a"));
     }
 
     #[tokio::test]
