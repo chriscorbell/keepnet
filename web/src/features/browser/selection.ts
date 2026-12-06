@@ -113,3 +113,15 @@ export function nextIndex(
       return from === null ? 0 : clamp(from - page)
   }
 }
+
+/**
+ * How a click or tap on an entry changes the selection. Select mode (the touch way to select
+ * several) makes every tap a toggle; otherwise Shift extends a range and Ctrl/Cmd toggles.
+ */
+export function clickMode(
+  mods: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean },
+  selectMode: boolean,
+): 'replace' | 'toggle' | 'range' {
+  if (selectMode) return mods.shiftKey ? 'range' : 'toggle'
+  return mods.shiftKey ? 'range' : mods.ctrlKey || mods.metaKey ? 'toggle' : 'replace'
+}

@@ -238,9 +238,9 @@
 .list-head,
 .row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 96px 176px 104px;
+  grid-template-columns: minmax(0, 1fr) 96px 176px 104px 36px;
   align-items: center;
-  padding: 0 16px;
+  padding: 0 12px 0 16px;
   column-gap: 12px;
 }
 .list-head {
@@ -502,33 +502,522 @@
   box-shadow: 0 4px 14px rgb(0 0 0 / 0.35);
 }
 
+/* Per-entry actions button: always there on touch, on hover, selection or focus with a mouse */
+.cell-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: visible;
+}
+.entry-actions-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+.row:hover .entry-actions-btn,
+.row.is-selected .entry-actions-btn,
+.row.is-focused .entry-actions-btn,
+.tile:hover .entry-actions-btn,
+.tile.is-selected .entry-actions-btn,
+.tile.is-focused .entry-actions-btn,
+.entry-actions-btn:focus-visible,
+.entry-actions-btn[aria-expanded='true'] {
+  opacity: 1;
+}
+.entry-actions-btn:hover,
+.entry-actions-btn[aria-expanded='true'] {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.tile .entry-actions-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: color-mix(in srgb, var(--bg-elev) 80%, transparent);
+}
+.tile {
+  position: relative;
+}
+
+/* Select mode: checkboxes and the selection bar */
+.select-check {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 2px solid var(--text-faint);
+  border-radius: 6px;
+  color: var(--on-accent);
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.select-check.is-checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.tile .select-check {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  background: color-mix(in srgb, var(--bg-elev) 80%, transparent);
+}
+.tile .select-check.is-checked {
+  background: var(--accent);
+}
+.selection-bar {
+  /* Above the floating transfer panel, which would otherwise cover the bar's right-hand buttons. */
+  position: relative;
+  z-index: 96;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--border-strong);
+  background: var(--bg-raised);
+  box-shadow: 0 -6px 18px rgb(0 0 0 / 0.22);
+}
+.selection-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.selection-count {
+  flex: 1;
+  min-width: 0;
+  padding: 0 8px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.bar-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--touch-target, 44px);
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--accent);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.bar-link:disabled {
+  opacity: 0.4;
+}
+.bar-link:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.selection-actions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+.bar-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 56px;
+  padding: 4px 2px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: center;
+}
+.bar-btn:hover {
+  background: var(--bg-hover);
+}
+.bar-btn.is-disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.bar-btn.is-disabled:hover {
+  background: transparent;
+}
+
+/* The actions menu: a popover with a mouse, a bottom sheet on touch screens */
+.entry-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 105;
+}
+.entry-menu-backdrop.is-sheet {
+  display: flex;
+  align-items: flex-end;
+  background: var(--overlay);
+}
+.entry-menu {
+  position: fixed;
+  min-width: 210px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+}
+.entry-menu.is-sheet {
+  position: relative;
+  width: 100%;
+  max-height: 85dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+  border-width: 1px 0 0;
+  border-radius: 16px 16px 0 0;
+}
+.entry-menu-head {
+  padding: 12px 12px 6px;
+  color: var(--text-dim);
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.entry-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+.entry-menu-item:hover,
+.entry-menu-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+.entry-menu-item.is-danger {
+  color: var(--danger);
+}
+.entry-menu-item.is-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.entry-menu-label {
+  flex: none;
+}
+.entry-menu-reason {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-faint);
+  font-size: 12px;
+  text-align: right;
+  line-height: 1.25;
+}
+.entry-menu.is-sheet .entry-menu-item {
+  min-height: var(--touch-target, 44px);
+  font-size: 16px;
+}
+@keyframes sheet-up {
+  from {
+    transform: translateY(24px);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .entry-menu.is-sheet {
+    animation: sheet-up 180ms var(--ease);
+  }
+}
+
+/* The Copy to / Move to dialog */
+.picker {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.picker-summary {
+  margin: 0;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.picker-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.picker-field select {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+}
+.picker-crumbs {
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+.picker-crumbs::-webkit-scrollbar {
+  display: none;
+}
+.picker-crumb {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--text-faint);
+}
+.picker-crumb button {
+  min-height: 32px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+}
+.picker-crumb button[aria-current='page'] {
+  color: var(--text);
+  font-weight: 600;
+}
+.picker-crumb button:hover {
+  background: var(--bg-hover);
+}
+.picker-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 96px;
+  max-height: min(34dvh, 280px);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.picker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+.picker-row:last-child {
+  border-bottom: 0;
+}
+.picker-row:hover {
+  background: var(--bg-hover);
+}
+.picker-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.picker-empty {
+  margin: 0;
+  padding: 14px 12px;
+  color: var(--text-faint);
+}
+.picker-new {
+  display: flex;
+  gap: 6px;
+}
+.picker-new input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+}
+.picker-new-btn {
+  align-self: flex-start;
+}
+.picker-reason {
+  margin: 0;
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1.35;
+}
+.picker-reason.is-error {
+  color: var(--danger);
+}
+.toolbar-group {
+  display: contents;
+}
+
+/* Touch screens (any width): comfortable targets, and the actions button is always visible */
+@media (hover: none), (pointer: coarse), (max-width: 767px) {
+  .entry-actions-btn {
+    opacity: 1;
+  }
+}
+@media (pointer: coarse), (max-width: 767px) {
+  .tool-btn,
+  .seg button,
+  .tool-btn.has-label {
+    width: var(--touch-target, 44px);
+    height: var(--touch-target, 44px);
+    padding: 0;
+    justify-content: center;
+  }
+  .tool-btn.has-label .tool-label {
+    display: none;
+  }
+  .tool-link {
+    height: var(--touch-target, 44px);
+  }
+  .sort-group select {
+    height: var(--touch-target, 44px);
+    font-size: 16px;
+  }
+  .sort-btn {
+    min-width: var(--touch-target, 44px);
+    min-height: var(--touch-target, 44px);
+  }
+  .breadcrumb a {
+    display: block;
+    max-width: 46vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: var(--touch-target, 44px);
+    min-height: var(--touch-target, 44px);
+    padding: 0 10px;
+  }
+  .entry-actions-btn {
+    width: var(--touch-target, 44px);
+    height: var(--touch-target, 44px);
+  }
+  .tile .entry-actions-btn {
+    top: 0;
+    right: 0;
+  }
+  .row,
+  .list-head {
+    grid-template-columns: minmax(0, 1fr) 96px 176px 104px var(--touch-target, 44px);
+    padding-right: 4px;
+  }
+  .list-head {
+    height: var(--touch-target, 44px);
+  }
+  .rename-input,
+  .picker-new input,
+  .picker-field select {
+    height: var(--touch-target, 44px);
+    font-size: 16px;
+  }
+  .picker-row,
+  .picker-crumb button {
+    min-height: var(--touch-target, 44px);
+  }
+  .picker-crumb button {
+    min-width: var(--touch-target, 44px);
+  }
+  .picker .btn,
+  .dialog-footer .btn {
+    height: var(--touch-target, 44px);
+  }
+}
+
 /* Phone */
 @media (max-width: 767px) {
   .browser-head {
-    padding: 6px 8px 0;
+    padding: 4px 8px 0;
   }
   .toolbar {
-    padding: 6px 8px;
+    padding: 4px 8px;
+    gap: 2px;
     flex-wrap: wrap;
   }
-  .tool-btn,
-  .seg button {
-    width: 40px;
-    height: 40px;
+  .toolbar-sep {
+    display: none;
   }
-  .tool-link {
-    height: 40px;
+  .toolbar-group,
+  .toolbar .tool-link,
+  .toolbar-spacer {
+    display: none;
   }
-  .breadcrumb a {
-    padding: 10px 8px;
+  /* The count sits on its own line under the buttons. */
+  .item-count {
+    order: 10;
+    flex: 1 0 100%;
+    padding: 0 4px 2px;
+    font-size: 12px;
+  }
+  .banner {
+    margin: 0 8px 8px;
   }
   .list-head,
   .row {
-    grid-template-columns: minmax(0, 1fr) 76px;
-    padding: 0 12px;
+    grid-template-columns: minmax(0, 1fr) 76px var(--touch-target, 44px);
+    padding-left: 12px;
   }
   .cell-mtime,
   .cell-kind {
+    display: none;
+  }
+  .row .cell-name {
+    font-size: 15px;
+  }
+  .rename-error {
+    max-width: calc(100vw - 40px);
+  }
+  .selection-actions {
+    gap: 2px;
+  }
+  .picker-list {
+    max-height: 30dvh;
+  }
+}
+
+/* Taps: no browser highlight box, no text selection or callout on names */
+.entry-actions-btn,
+.bar-btn,
+.bar-link,
+.entry-menu-item,
+.picker-row,
+.tool-btn {
+  -webkit-tap-highlight-color: transparent;
+}
+.row .entry-name,
+.tile .entry-name {
+  -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* A phone on its side: the selection bar becomes one slim row so the list keeps its room */
+@media (max-height: 500px) and (orientation: landscape) and (max-width: 1000px) {
+  .selection-bar {
+    flex-direction: row-reverse;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 2px;
+    padding-bottom: calc(2px + env(safe-area-inset-bottom, 0px));
+  }
+  .selection-actions {
+    display: flex;
+    gap: 2px;
+  }
+  .bar-btn {
+    flex-direction: row;
+    min-height: var(--touch-target, 44px);
+    min-width: var(--touch-target, 44px);
+    padding: 0 10px;
+  }
+  .bar-btn span {
     display: none;
   }
 }

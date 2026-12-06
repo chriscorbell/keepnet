@@ -6,6 +6,7 @@ import { useDropTarget } from '../fileops/dnd'
 import { Thumb, useThumbExtensions, wantsThumb } from '../preview/Thumb'
 import { EntryName } from './EntryName'
 import { CategoryIcon } from './icons'
+import { ActionsButton, SelectCheck } from './RowActions'
 import { noop, refuseRename, type EntryViewProps, type RenameState } from './viewTypes'
 
 export const TILE_MIN_WIDTH = 132
@@ -19,7 +20,7 @@ export function gridColumns(width: number): number {
 }
 
 interface TileProps
-  extends Pick<EntryViewProps, 'node' | 'onEntryClick' | 'onEntryOpen' | 'onEntryDragStart'>,
+  extends Pick<EntryViewProps, 'node' | 'onEntryClick' | 'onEntryOpen' | 'onEntryDragStart' | 'onEntryMenu'>,
     Required<Pick<EntryViewProps, 'onEntryDragEnd' | 'onRenameCommit' | 'onRenameCancel'>> {
   entry: FileEntry
   selected: boolean
@@ -29,6 +30,8 @@ interface TileProps
   thumbs: ReadonlySet<string> | null
   /** Set only for the tile being renamed. */
   rename: RenameState | null
+  selectMode: boolean
+  menuOpen: boolean
 }
 
 const Tile = memo(function Tile(p: TileProps) {
@@ -56,6 +59,8 @@ const Tile = memo(function Tile(p: TileProps) {
       onDragEnd={p.onEntryDragEnd}
       {...drop.handlers}
     >
+      {p.selectMode && <SelectCheck selected={p.selected} />}
+      {p.onEntryMenu && !renaming && <ActionsButton entry={entry} open={p.menuOpen} onMenu={p.onEntryMenu} />}
       <div className="tile-thumb">
         {(() => {
           const icon = <CategoryIcon category={entry.category} size={44} strokeWidth={1.25} />
@@ -65,7 +70,7 @@ const Tile = memo(function Tile(p: TileProps) {
         })()}
       </div>
       <div className={`tile-name${renaming ? ' is-renaming' : ''}`}>
-        <EntryName node={p.node} entry={entry} disabled={p.disabled} icon={false} rename={renaming} />
+        <EntryName node={p.node} entry={entry} disabled={p.disabled} icon={false} selecting={p.selectMode} rename={renaming} />
       </div>
       <div className="tile-meta">{entry.kind === 'dir' ? 'Folder' : formatSize(entry.size)}</div>
     </div>
@@ -91,6 +96,9 @@ export function FileGrid({
   rename = null,
   onRenameCommit = refuseRename,
   onRenameCancel = noop,
+  selectMode = false,
+  onEntryMenu,
+  menuPath = null,
   onColumns,
   ref,
 }: Props) {
@@ -161,6 +169,9 @@ export function FileGrid({
                     rename={rename?.path === entry.path ? rename : null}
                     onRenameCommit={onRenameCommit}
                     onRenameCancel={onRenameCancel}
+                    selectMode={selectMode}
+                    onEntryMenu={onEntryMenu}
+                    menuOpen={menuPath === entry.path}
                   />
                 ))}
               </div>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { emptySelection, nextIndex, reduceSelection, type SelectionAction, type SelectionState } from './selection'
+import { clickMode, emptySelection, nextIndex, reduceSelection, type SelectionAction, type SelectionState } from './selection'
 
 const order = ['a', 'b', 'c', 'd', 'e']
 const run = (actions: SelectionAction[], start: SelectionState = emptySelection) =>
@@ -112,5 +112,27 @@ describe('nextIndex', () => {
 
   it('does nothing for an empty folder', () => {
     expect(nextIndex('ArrowDown', -1, { count: 0, columns: 1, page: 4 })).toBeNull()
+  })
+})
+
+describe('clickMode', () => {
+  const none = { shiftKey: false, ctrlKey: false, metaKey: false }
+  it('a plain click replaces, ctrl/cmd toggles, shift ranges', () => {
+    expect(clickMode(none, false)).toBe('replace')
+    expect(clickMode({ ...none, ctrlKey: true }, false)).toBe('toggle')
+    expect(clickMode({ ...none, metaKey: true }, false)).toBe('toggle')
+    expect(clickMode({ ...none, shiftKey: true }, false)).toBe('range')
+  })
+  it('in select mode every plain tap toggles', () => {
+    expect(clickMode(none, true)).toBe('toggle')
+    expect(clickMode({ ...none, shiftKey: true }, true)).toBe('range')
+  })
+  it('taps in select mode build up a selection', () => {
+    const s = (['a', 'c'] as const).reduce(
+      (state, path) => reduceSelection(state, { type: 'click', path, mode: clickMode(none, true) }, order),
+      emptySelection,
+    )
+    expect(picked(s)).toEqual(['a', 'c'])
+    expect(picked(reduceSelection(s, { type: 'click', path: 'a', mode: 'toggle' }, order))).toEqual(['c'])
   })
 })

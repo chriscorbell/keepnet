@@ -21,13 +21,15 @@ interface Props {
   iconSize?: number
   /** Set while this entry is being renamed: the name becomes an input. */
   rename?: EntryRename | null
+  /** Select mode: a tap toggles the entry, so the name must not navigate or download. */
+  selecting?: boolean
 }
 
 /**
  * A file's name is a real download link, a folder's name a router link. Both survive
  * "Save link as" and "Open in new tab".
  */
-export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, rename = null }: Props) {
+export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, rename = null, selecting = false }: Props) {
   const phone = usePhone()
   const glyph = icon ? <CategoryIcon category={entry.category} size={iconSize} /> : null
   const tail = entry.is_symlink ? (
@@ -60,7 +62,7 @@ export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, r
           tabIndex={-1}
           draggable={false}
           onClick={(e) => {
-            if (isSelectionClick(e) || e.detail > 1) e.preventDefault()
+            if (isSelectionClick(e) || e.detail > 1 || selecting) e.preventDefault()
           }}
         >
           {entry.name}
@@ -108,7 +110,7 @@ export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, r
         onClick={(e) => {
           // Selection gestures and the second click of a double-click must not start more downloads.
           // On a phone a tap opens quick look instead (its header has the download button).
-          if (isSelectionClick(e) || e.detail > 1 || phone) e.preventDefault()
+          if (isSelectionClick(e) || e.detail > 1 || phone || selecting) e.preventDefault()
           else recordRecent(node, entry.path, 'downloaded')
         }}
       >

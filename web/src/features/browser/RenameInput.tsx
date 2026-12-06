@@ -30,6 +30,11 @@ export function RenameInput({ name, isDir, error, onCommit, onCancel }: Props) {
     el.focus({ preventScroll: true })
     const [from, to] = stemRange(name, isDir)
     el.setSelectionRange(from, to)
+    // The on-screen keyboard shrinks the visible area: keep the field in view while it comes up.
+    const vv = window.visualViewport
+    const reveal = () => el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    vv?.addEventListener('resize', reveal)
+    return () => vv?.removeEventListener('resize', reveal)
     // Only on mount: later renders must not reset what's being typed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -83,6 +88,7 @@ export function RenameInput({ name, isDir, error, onCommit, onCancel }: Props) {
         spellCheck={false}
         autoComplete="off"
         autoCapitalize="off"
+        enterKeyHint="done"
         draggable={false}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={onKeyDown}

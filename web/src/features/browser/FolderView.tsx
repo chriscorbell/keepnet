@@ -29,15 +29,20 @@ import { useNodeList } from '../nodes/nodes'
 import { QuickLook } from '../preview/QuickLook'
 import { triggerDownload } from './download'
 import { applyDragPayload, buildDragPayload } from './dragOut'
+import { DestinationPicker } from './DestinationPicker'
+import { entryMenuItems, type EntryAction } from './entryMenu'
+import { EntryMenu } from './EntryMenu'
 import { FileGrid } from './FileGrid'
 import { FileList } from './FileList'
 import { newFolderName, validateName } from './newFolder'
-import { emptySelection, NAV_KEYS, nextIndex, reduceSelection, type NavKey, type SelectionAction } from './selection'
+import { clickMode, emptySelection, NAV_KEYS, nextIndex, reduceSelection, type NavKey, type SelectionAction } from './selection'
+import { SelectionBar } from './SelectionBar'
 import { fileShortcut, isApplePlatform, type FileShortcut } from './shortcuts'
 import { sortEntries, toggleSort, type SortKey, type SortState } from './sort'
 import { Toolbar } from './Toolbar'
 import { getViewMode, loadSort, saveSort, setViewMode, type ViewMode } from './viewPrefs'
-import type { RenameState, ViewHandle } from './viewTypes'
+import { offlineTitle, type RenameState, type ViewHandle } from './viewTypes'
+import { planZip, ZIP_TOO_LARGE_TITLE } from './zipPlan'
 
 export const ROW_HEIGHT = 36
 export const ROW_HEIGHT_PHONE = 48
@@ -74,6 +79,11 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const [view, setView] = useState<ViewMode>(() => getViewMode(node, path))
   const [sel, setSel] = useState(emptySelection)
   const [quickLook, setQuickLook] = useState(false)
+  /** Select mode: the touch way to pick several entries. Taps toggle, checkboxes show, the selection bar has the actions. */
+  const [selectMode, setSelectMode] = useState(false)
+  /** The entry whose actions menu is open, and the button it opened from. */
+  const [menu, setMenu] = useState<{ entry: FileEntry; anchor: HTMLElement } | null>(null)
+  const [picker, setPicker] = useState<{ op: 'copy' | 'move'; entries: readonly FileEntry[] } | null>(null)
   const phone = usePhone()
   const handle = useRef<ViewHandle>(null)
   const columns = useRef(1)
@@ -262,6 +272,83 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     else once('paste', () => fileOps.paste({ node, dir: path }))
   }
 
+  const exitSelectMode = () => {
+    setSelectMode(false)
+    dispatch({ type: 'clear' })
+  }
+
+  /** Downloads a file, or a folder or several items as one zip. */
+  const downloadEntries = (items: readonly FileEntry[]) => {
+    if (disabled) {
+      notices.error(offlineTitle(node))
+      return
+    }
+    const only = items.length === 1 ? items[0] : undefined
+    if (only?.kind === 'file') {
+      triggerDownload(rawHref(node, only.path, { download: true }), only.name)
+      recordRecent(node, only.path, 'downloaded')
+      return
+    }
+    const plan = planZip(node, items, { path, total: entries.length })
+    if (plan.ok) triggerDownload(plan.href, plan.name)
+    else notices.error(ZIP_TOO_LARGE_TITLE)
+  }
+
+  const trashEntries = (items: readonly FileEntry[]) => {
+    const reason = firstReason(items.map(entryReason))
+    if (reason) notices.error(reason)
+    else once('trash', () => fileOps.trash(node, items))
+  }
+
+  const openPicker = (op: 'copy' | 'move', items: readonly FileEntry[]) => {
+    const reason = op === 'copy' ? offlineReason : firstReason(items.map(entryReason))
+    if (reason) notices.error(reason)
+    else setPicker({ op, entries: items })
+  }
+
+  const runEntryAction = (entry: FileEntry, action: EntryAction) => {
+    switch (action) {
+      case 'open':
+        if (entry.kind === 'dir') navigate(browseHref(node, entry.path))
+        else if (!disabled) {
+          window.open(rawHref(node, entry.path), '_blank', 'noopener')
+          recordRecent(node, entry.path, 'opened')
+        }
+        break
+      case 'quickLook':
+        guarded(() => {
+          dispatch({ type: 'click', path: entry.path, mode: 'replace' })
+          setQuickLook(true)
+        })
+        break
+      case 'download':
+        downloadEntries([entry])
+        break
+      case 'select':
+        setSelectMode(true)
+        dispatch({ type: 'click', path: entry.path, mode: 'replace' })
+        break
+      case 'rename':
+        startRename(entry)
+        break
+      case 'copyTo':
+        openPicker('copy', [entry])
+        break
+      case 'moveTo':
+        openPicker('move', [entry])
+        break
+      case 'trash':
+        trashEntries([entry])
+        break
+    }
+  }
+
+  const bulkZip = useMemo(
+    () => (selectMode && (selection.length > 1 || selection[0]?.kind === 'dir') ? planZip(node, selection, { path, total: entries.length }) : null),
+    [selectMode, selection, node, path, entries.length],
+  )
+  const bulkDownloadReason = disabled ? offlineTitle(node) : bulkZip && !bulkZip.ok ? ZIP_TOO_LARGE_TITLE : null
+
   /** The entry F2 renames: the one under the keyboard cursor, or a lone selected one. */
   const renameTarget = sorted[focusIndex] ?? (selection.length === 1 ? selection[0] : undefined)
 
@@ -320,14 +407,20 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
 
   const onEntryClick = useCallback(
     (e: MouseEvent, entry: FileEntry) => {
-      const mode = e.shiftKey ? 'range' : e.ctrlKey || e.metaKey ? 'toggle' : 'replace'
+      const mode = clickMode(e, selectMode)
+      const onLink = e.target instanceof Element && e.target.closest('a') !== null
       guarded(() => {
+        // Phones have no double-click: tapping a folder opens it (its name link navigates by itself).
+        if (phone && !selectMode && mode === 'replace' && entry.kind === 'dir') {
+          if (!onLink) navigate(browseHref(node, entry.path))
+          return
+        }
         dispatch({ type: 'click', path: entry.path, mode })
         // Phones have no Space key: tapping a file previews it.
-        if (phone && mode === 'replace' && entry.kind === 'file') setQuickLook(true)
+        if (phone && !selectMode && mode === 'replace' && entry.kind === 'file') setQuickLook(true)
       })
     },
-    [dispatch, phone, guarded],
+    [dispatch, phone, guarded, selectMode, node],
   )
 
   const onEntryDragStart = useCallback(
@@ -370,6 +463,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
 
     if (e.key === 'Escape') {
       if (quickLook) guarded(closeQuickLook)
+      else if (selectMode) exitSelectMode()
       else if (sel.selected.size > 0) dispatch({ type: 'clear' })
     } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'a') {
       if (!inScope) return
@@ -447,6 +541,9 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     rename,
     onRenameCommit: commitRename,
     onRenameCancel: cancelRename,
+    selectMode,
+    onEntryMenu: (entry: FileEntry, anchor: HTMLElement) => setMenu({ entry, anchor }),
+    menuPath: menu?.entry.path ?? null,
     ref: handle,
   }
 
@@ -464,6 +561,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         onSortDir={() => changeSort({ ...sort, dir: sort.dir === 'asc' ? 'desc' : 'asc' })}
         onReload={onReload}
         disabled={disabled}
+        selectMode={selectMode}
+        onToggleSelect={() => (selectMode ? exitSelectMode() : setSelectMode(true))}
         actions={{
           writeReason,
           selectionReason,
@@ -506,6 +605,45 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
           />
         )}
       </div>
+      {selectMode && (
+        <SelectionBar
+          count={selection.length}
+          total={sorted.length}
+          reasons={{ download: bulkDownloadReason, copy: offlineReason, change: selectionReason }}
+          onSelectAll={() => dispatch({ type: 'selectAll' })}
+          onDownload={() => downloadEntries(selection)}
+          onCopyTo={() => openPicker('copy', selection)}
+          onMoveTo={() => openPicker('move', selection)}
+          onTrash={trash}
+          onCancel={exitSelectMode}
+        />
+      )}
+      {menu && (
+        <EntryMenu
+          name={menu.entry.name}
+          anchor={menu.anchor}
+          items={entryMenuItems(menu.entry.kind, {
+            download: disabled ? offlineTitle(node) : null,
+            change: entryReason(menu.entry),
+            copy: offlineReason,
+          })}
+          onSelect={(action) => runEntryAction(menu.entry, action)}
+          onClose={() => setMenu(null)}
+        />
+      )}
+      {picker && (
+        <DestinationPicker
+          op={picker.op}
+          node={node}
+          dir={path}
+          entries={picker.entries}
+          onClose={() => setPicker(null)}
+          onStarted={() => {
+            setPicker(null)
+            if (selectMode) exitSelectMode()
+          }}
+        />
+      )}
     </div>
   )
 }

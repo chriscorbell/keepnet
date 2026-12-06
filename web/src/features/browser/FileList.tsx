@@ -5,13 +5,14 @@ import { CATEGORY_LABEL, formatDate, formatSize } from '../../app/format'
 import type { FileEntry } from '../../proto/generated'
 import { useDropTarget } from '../fileops/dnd'
 import { EntryName } from './EntryName'
+import { ActionsButton, SelectCheck } from './RowActions'
 import type { SortKey, SortState } from './sort'
 import { noop, refuseRename, type EntryViewProps, type RenameState } from './viewTypes'
 
 export const LIST_OVERSCAN = 10
 
 interface RowProps
-  extends Pick<EntryViewProps, 'node' | 'onEntryClick' | 'onEntryOpen' | 'onEntryDragStart'>,
+  extends Pick<EntryViewProps, 'node' | 'onEntryClick' | 'onEntryOpen' | 'onEntryDragStart' | 'onEntryMenu'>,
     Required<Pick<EntryViewProps, 'onEntryDragEnd' | 'onRenameCommit' | 'onRenameCancel'>> {
   entry: FileEntry
   id: string
@@ -23,6 +24,8 @@ interface RowProps
   disabled: boolean
   /** Set only for the row being renamed. */
   rename: RenameState | null
+  selectMode: boolean
+  menuOpen: boolean
 }
 
 const Row = memo(function Row(p: RowProps) {
@@ -55,7 +58,8 @@ const Row = memo(function Row(p: RowProps) {
       {...drop.handlers}
     >
       <div role="gridcell" className={`cell cell-name${renaming ? ' is-renaming' : ''}`}>
-        <EntryName node={p.node} entry={entry} disabled={p.disabled} rename={renaming} />
+        {p.selectMode && <SelectCheck selected={p.selected} />}
+        <EntryName node={p.node} entry={entry} disabled={p.disabled} selecting={p.selectMode} rename={renaming} />
       </div>
       <div role="gridcell" className="cell cell-size">
         {entry.kind === 'dir' ? '—' : formatSize(entry.size)}
@@ -65,6 +69,9 @@ const Row = memo(function Row(p: RowProps) {
       </div>
       <div role="gridcell" className="cell cell-kind">
         {CATEGORY_LABEL[entry.category]}
+      </div>
+      <div role="gridcell" className="cell cell-actions">
+        {p.onEntryMenu && !renaming && <ActionsButton entry={entry} open={p.menuOpen} onMenu={p.onEntryMenu} />}
       </div>
     </div>
   )
@@ -104,6 +111,9 @@ export function FileList({
   rename = null,
   onRenameCommit = refuseRename,
   onRenameCancel = noop,
+  selectMode = false,
+  onEntryMenu,
+  menuPath = null,
   ref,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -184,6 +194,9 @@ export function FileList({
                 rename={rename?.path === entry.path ? rename : null}
                 onRenameCommit={onRenameCommit}
                 onRenameCancel={onRenameCancel}
+                selectMode={selectMode}
+                onEntryMenu={onEntryMenu}
+                menuOpen={menuPath === entry.path}
               />
             )
           })}

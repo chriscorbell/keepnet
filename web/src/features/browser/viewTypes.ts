@@ -28,6 +28,12 @@ export interface EntryViewProps {
   /** Resolves true when the rename went through, false when it was refused (`rename.error` says why). */
   onRenameCommit?: (entry: FileEntry, name: string) => Promise<boolean>
   onRenameCancel?: () => void
+  /** Select mode: a tap toggles an entry and checkboxes show. */
+  selectMode?: boolean
+  /** Opens the actions menu of an entry; `trigger` is the button that was pressed. */
+  onEntryMenu?: (entry: FileEntry, trigger: HTMLElement) => void
+  /** The entry whose actions menu is open, if any. */
+  menuPath?: string | null
   ref?: Ref<ViewHandle>
 }
 

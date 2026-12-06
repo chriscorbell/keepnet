@@ -8,6 +8,7 @@ import {
   FolderPlus,
   LayoutGrid,
   List,
+  ListChecks,
   Pencil,
   Pin,
   PinOff,
@@ -63,6 +64,9 @@ interface Props {
   onReload: () => void
   disabled: boolean
   actions: FileActions
+  /** Select mode is on: the selection bar has the bulk actions, so the toolbar leaves them out. */
+  selectMode: boolean
+  onToggleSelect: () => void
 }
 
 /**
@@ -132,7 +136,7 @@ function PinToggle({ node, path }: { node: string; path: string }) {
   )
 }
 
-export function Toolbar({ node, path, total, selection, view, onView, sort, onSortKey, onSortDir, onReload, disabled, actions }: Props) {
+export function Toolbar({ node, path, total, selection, view, onView, sort, onSortKey, onSortDir, onReload, disabled, actions, selectMode, onToggleSelect }: Props) {
   const only = selection.length === 1 ? selection[0] : undefined
   const asZip = selection.length > 1 || only?.kind === 'dir'
   // Rebuilding a multi-thousand-path URL on every render is wasteful, so keep it until the selection changes.
@@ -165,6 +169,18 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
           <LayoutGrid size={16} aria-hidden="true" />
         </button>
       </div>
+
+      <button
+        type="button"
+        className="tool-btn"
+        data-testid="select-mode"
+        aria-label="Select"
+        aria-pressed={selectMode}
+        title="Select several items"
+        onClick={onToggleSelect}
+      >
+        <ListChecks size={16} aria-hidden="true" />
+      </button>
 
       {view === 'grid' && (
         <div className="sort-group">
@@ -202,8 +218,8 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
       />
       <PinToggle node={node} path={path} />
 
-      {selection.length > 0 && (
-        <>
+      {selection.length > 0 && !selectMode && (
+        <div className="toolbar-group selection-tools">
           <div className="toolbar-sep" />
           {only && (
             <ActionButton
@@ -239,7 +255,7 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
             reason={actions.selectionReason}
             onClick={actions.onTrash}
           />
-        </>
+        </div>
       )}
       {actions.clip && (
         <ActionButton
@@ -259,6 +275,7 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
       </span>
 
       {selection.length > 0 &&
+        !selectMode &&
         (asZip ? (
           disabled || zip === null || !zip.ok ? (
             <span
