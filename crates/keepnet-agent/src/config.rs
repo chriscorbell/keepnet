@@ -33,6 +33,11 @@ pub struct AgentConfig {
     /// aren't writable (a network share, a container mount).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trash_roots: Vec<String>,
+    /// Keep trash only in `trash_roots`: never at a volume root or in the
+    /// home folder (items elsewhere can't be trashed). For tests and
+    /// development setups.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trash_roots_only: bool,
     /// Machine-level indexing knobs (the `[index]` table). The ignore list
     /// and network-mount opt-ins live on the hub.
     #[serde(default, skip_serializing_if = "IndexConfig::is_default")]
@@ -102,6 +107,10 @@ impl IndexConfig {
         }
         Ok(())
     }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl AgentConfig {
@@ -279,6 +288,7 @@ mod tests {
             ca_cert: Some(PathBuf::from("/etc/keepnet/hub-ca.pem")),
             read_only_paths: vec!["/srv/data/backup".into()],
             trash_roots: Vec::new(),
+            trash_roots_only: false,
             index: IndexConfig::default(),
         }
     }

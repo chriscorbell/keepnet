@@ -161,7 +161,7 @@ for node in "${nodes[@]}"; do
   # (never at the volume root or in your home folder).
   mkdir -p "$state/trash/$node"
   grep -q '^trash_roots' "$cfg" || {
-    printf 'trash_roots = ["%s"]\n' "$state/trash/$node" | cat - "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+    printf 'trash_roots = ["%s"]\ntrash_roots_only = true\n' "$state/trash/$node" | cat - "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
     chmod 600 "$cfg"
   }
   grep -q '^\[index\]' "$cfg" || printf '\n[index]\nroots = ["%s"]\n' "$files/$node" >> "$cfg"

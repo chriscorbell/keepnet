@@ -87,7 +87,7 @@ pub enum WriteRequest {
     /// Fetch `length` bytes from the pull URL for `transfer_id` and write
     /// them at `offset` of the partial file, then fsync. `offset` must be
     /// the partial file's current length (`range_not_satisfiable`
-    /// otherwise); writing past `size` of the open is refused. Answered
+    /// otherwise; the hub keeps chunks within the upload's size). Answered
     /// with [`WriteResponse::UploadState`] (the new length). If the bytes
     /// stop early, what arrived stays (fsynced) and the request fails; the
     /// next chunk resumes from the partial's length.

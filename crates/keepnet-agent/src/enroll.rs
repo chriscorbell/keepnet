@@ -76,8 +76,15 @@ pub async fn join(
         .await
         .context("the hub's enrollment answer was not understood")?;
 
-    let (read_only_paths, trash_roots, index) = AgentConfig::load_file(config_path)
-        .map(|c| (c.read_only_paths, c.trash_roots, c.index))
+    let (read_only_paths, trash_roots, trash_roots_only, index) = AgentConfig::load_file(config_path)
+        .map(|c| {
+            (
+                c.read_only_paths,
+                c.trash_roots,
+                c.trash_roots_only,
+                c.index,
+            )
+        })
         .unwrap_or_default();
     let config = AgentConfig {
         hub_url: base,
@@ -88,6 +95,7 @@ pub async fn join(
         ca_cert,
         read_only_paths,
         trash_roots,
+        trash_roots_only,
         index,
     };
     config

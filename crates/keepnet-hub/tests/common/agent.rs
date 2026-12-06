@@ -78,7 +78,7 @@ impl RealAgent {
             .map(|l| format!("{l}\n"))
             .collect();
         let text = format!(
-            "{top}trash_roots = [{dir:?}]\n{}\n{tables}\n[index]\nroots = [{files:?}]\n",
+            "{top}trash_roots = [{dir:?}]\ntrash_roots_only = true\n{}\n{tables}\n[index]\nroots = [{files:?}]\n",
             setup.extra_toml,
             dir = dir.to_str().unwrap(),
             files = files.to_str().unwrap(),

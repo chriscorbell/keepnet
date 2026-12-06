@@ -15,6 +15,8 @@ pub struct TrashConfig {
     pub roots: Vec<PathBuf>,
     /// The agent user's home folder.
     pub home: Option<PathBuf>,
+    /// Only `roots`: never a volume root or the home folder (tests, dev).
+    pub roots_only: bool,
 }
 
 /// Moves the item at `path` to the trash on its filesystem (blocking).
