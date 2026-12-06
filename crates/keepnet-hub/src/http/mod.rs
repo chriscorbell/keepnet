@@ -6,9 +6,11 @@ pub mod agent;
 pub mod dev;
 pub mod download;
 pub mod extract;
+pub mod index;
 pub mod nodes;
 pub mod preview;
 pub mod preview_media;
+pub mod search;
 pub mod session;
 pub mod ui;
 pub mod zip;
@@ -26,7 +28,9 @@ pub fn router(state: Shared) -> Router {
         .merge(session::routes())
         .merge(nodes::routes())
         .merge(admin::routes())
-        .merge(preview::json_routes());
+        .merge(preview::json_routes())
+        .merge(index::routes())
+        .merge(search::routes());
     if state.config.dev_mode {
         json = json.merge(dev::routes());
     }
