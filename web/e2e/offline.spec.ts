@@ -47,14 +47,17 @@ test("an offline node is browsable from the cached index", async ({ page }) => {
     )
     .toBe(false);
 
-  // From the sidebar: dimmed node, cached banner, and the folders leading to its root.
+  // From the sidebar: the offline node still opens at its start folder (the fixture folder), with
+  // the cached banner; its root lists the folders leading there.
   await page.goto("/");
   await page.locator('[data-testid="node-item"][data-node="node-c"]').click();
-  await expect(page).toHaveURL(/\/n\/node-c\/?$/);
+  await expect(page).toHaveURL(new RegExp(`${browseUrl("node-c", NODE_C_DIR)}$`));
   const banner = page.getByTestId("offline-banner");
   await expect(banner).toBeVisible();
   await expect(banner).toContainText("node-c is offline");
   await expect(banner).toContainText("Showing the cached index; it may be out of date.");
+  await expect(page.locator(row(`${NODE_C_DIR}/archive`))).toBeVisible();
+  await page.goto(browseUrl("node-c", "/"));
   const firstSegment = NODE_C_DIR.split("/").filter(Boolean)[0]!;
   await expect(page.locator(row(`/${firstSegment}`))).toBeVisible();
 

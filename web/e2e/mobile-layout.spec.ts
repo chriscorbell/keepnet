@@ -169,14 +169,14 @@ test.describe("signed in", () => {
     await resetPrefs(page.request);
   });
 
-  test("home: every node offline lists the node cards", async ({ page }, testInfo) => {
+  test("home: every machine offline lists the machine cards", async ({ page }, testInfo) => {
     await page.route("**/api/v1/nodes", async (route) => {
       const res = await route.fetch();
       const body = (await res.json()) as { nodes: { online: boolean }[] };
       await route.fulfill({ response: res, json: { ...body, nodes: body.nodes.map((n) => ({ ...n, online: false })) } });
     });
     await page.goto("/");
-    await expect(page.getByRole("heading", { name: "Nodes" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Machines" })).toBeVisible();
     await checkLayout(page, testInfo, "home");
   });
 
