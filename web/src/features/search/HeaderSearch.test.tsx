@@ -230,6 +230,29 @@ describe('keyboard', () => {
     expect(window.location.pathname).toBe('/')
   })
 
+  it('closing the palette puts focus back in the header field', async () => {
+    const hub = mockHub()
+    const user = userEvent.setup()
+    renderApp()
+    await searchFor(user, hub, 'item')
+    await user.keyboard('{Enter}')
+    await screen.findByRole('dialog', { name: 'Search' })
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(document.activeElement).toBe(field())
+    expect(screen.queryByTestId('header-search-pop')).toBeNull()
+  })
+
+  it('ignores keys an IME is still composing (keyCode 229)', async () => {
+    const hub = mockHub()
+    const user = userEvent.setup()
+    renderApp()
+    await searchFor(user, hub, 'item')
+    field().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByTestId('header-search-pop')).toBeTruthy()
+  })
+
   it('the "see all results" row opens the palette too', async () => {
     const hub = mockHub()
     const user = userEvent.setup()
@@ -300,6 +323,34 @@ describe('Cmd/Ctrl+K', () => {
     const input = field() as HTMLInputElement
     expect(input.selectionStart).toBe(0)
     expect(input.selectionEnd).toBe(3)
+  })
+
+  it('brings back a dropdown that Escape dismissed', async () => {
+    const hub = mockHub()
+    const user = userEvent.setup()
+    renderApp()
+    await searchFor(user, hub, 'item')
+    await user.keyboard('{Escape}')
+    expect(screen.queryByTestId('header-search-pop')).toBeNull()
+    await user.keyboard('{Control>}k{/Control}')
+    expect(screen.getByTestId('header-search-pop')).toBeTruthy()
+  })
+
+  it('does nothing while another dialog is open', async () => {
+    mockHub()
+    const user = userEvent.setup()
+    renderApp()
+    const modal = document.createElement('div')
+    modal.setAttribute('role', 'dialog')
+    modal.setAttribute('aria-modal', 'true')
+    const inside = document.createElement('button')
+    modal.append(inside)
+    document.body.append(modal)
+    inside.focus()
+    await user.keyboard('{Control>}k{/Control}')
+    expect(document.activeElement).toBe(inside)
+    expect(screen.queryByRole('dialog', { name: 'Search' })).toBeNull()
+    modal.remove()
   })
 
   it('opens the palette on a phone, even when the header field exists', async () => {

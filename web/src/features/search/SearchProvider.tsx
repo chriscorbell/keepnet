@@ -51,7 +51,10 @@ export function SearchProvider({ children }: { children: ReactNode }) {
       e.preventDefault()
       // Open, the palette selects its own box again. Closed: on a desktop the header field takes
       // the shortcut; with no header field on screen (a phone) the palette opens.
-      if (isOpen || focusHeaderField()) return
+      if (isOpen) return
+      // Another dialog on screen owns the keyboard: neither the field behind it nor a palette on top.
+      if (document.querySelector('[aria-modal="true"]')) return
+      if (focusHeaderField()) return
       open()
     }
     window.addEventListener('keydown', onKeyDown, true)

@@ -72,7 +72,7 @@ export function HeaderSearch() {
   const active = cursor.of === response && cursor.index < actionable.length ? cursor.index : -1
   const moveTo = (index: number) => setCursor({ of: response, index })
 
-  useEffect(() => registerHeaderField(input.current), [])
+  useEffect(() => registerHeaderField(input.current, () => setDismissed(false)), [])
 
   // A click outside closes the dropdown (the field loses focus by itself; this covers a click on
   // something that doesn't take focus, while the field keeps it).
@@ -107,12 +107,15 @@ export function HeaderSearch() {
   }
   const openPalette = () => {
     const typed = text.trim()
-    finish()
+    // The field keeps focus, so closing the palette puts the keyboard back here.
+    setText('')
+    setDismissed(false)
     palette.open(typed)
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing) return
+    // keyCode 229: Safari sends the IME's own keys with isComposing false.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       if (!hasText) return
       e.preventDefault()

@@ -6,12 +6,20 @@ import { PHONE_QUERY } from '../../ui/hooks'
  * palette. The field registers itself here so the provider needs none of its code.
  */
 let field: HTMLInputElement | null = null
+let onSummon: (() => void) | null = null
 
-/** Registers the field (and unregisters it with `null`). Returns a function that does the latter. */
-export function registerHeaderField(el: HTMLInputElement | null): () => void {
+/**
+ * Registers the field. `summoned` runs when the shortcut focuses it (so a dismissed dropdown can
+ * come back). Returns a function that unregisters it.
+ */
+export function registerHeaderField(el: HTMLInputElement | null, summoned?: () => void): () => void {
   field = el
+  onSummon = summoned ?? null
   return () => {
-    if (field === el) field = null
+    if (field === el) {
+      field = null
+      onSummon = null
+    }
   }
 }
 
@@ -24,5 +32,6 @@ export function focusHeaderField(): boolean {
   if (el.getClientRects().length === 0) return false
   el.focus()
   el.select()
+  onSummon?.()
   return true
 }

@@ -119,6 +119,19 @@ describe('useSearchResults', () => {
     expect(result.current.response?.q).toBe('abcd')
   })
 
+  it('forgets an error when the text is cleared, so the same search later starts fresh', async () => {
+    const hub = mockHub()
+    const { result, rerender } = setup({ text: 'abc', filters: NO_FILTERS })
+    await act(() => vi.advanceTimersByTimeAsync(DEBOUNCE_MS + 1))
+    await act(async () => hub.searches[0]!.reject(500, 'index is busy'))
+    expect(result.current.error).toBe('index is busy')
+
+    rerender({ text: '', filters: NO_FILTERS })
+    rerender({ text: 'abc', filters: NO_FILTERS })
+    expect(result.current.error).toBeNull()
+    expect(result.current.loading).toBe(true)
+  })
+
   it('leaves hidden entries out, and searches again when "Show hidden files" changes', async () => {
     const hub = mockHub()
     const { rerender } = setup({ text: 'notes', filters: NO_FILTERS })

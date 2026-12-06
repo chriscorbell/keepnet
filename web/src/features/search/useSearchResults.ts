@@ -42,7 +42,7 @@ export function useSearchResults(text: string, filters: Filters): SearchResults 
   const key = idle ? null : searchKey(text, filters, showHidden)
 
   // Going back to nothing forgets the old results, so the next search doesn't start on stale rows.
-  if (idle && state.response) setState(EMPTY)
+  if (idle && (state.response || state.errorKey !== null)) setState(EMPTY)
 
   useEffect(() => {
     const typed = previousText.current !== text
