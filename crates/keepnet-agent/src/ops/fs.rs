@@ -410,7 +410,12 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
         let bad = std::ffi::OsStr::from_bytes(b"bad-\xff-name");
-        std::fs::write(dir.path().join(bad), b"").unwrap();
+        // Some filesystems refuse names that aren't valid UTF-8 (APFS on macOS
+        // fails with EILSEQ), so there's nothing to skip there.
+        if let Err(e) = std::fs::write(dir.path().join(bad), b"") {
+            eprintln!("skipping: this filesystem refuses non-UTF-8 names ({e})");
+            return;
+        }
         std::fs::write(dir.path().join("ok"), b"").unwrap();
         let chunks = list_all(dir.path().to_str().unwrap()).await.unwrap();
         let names: Vec<_> = chunks[0].iter().map(|e| e.name.as_str()).collect();

@@ -18,7 +18,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  ZIG_VERSION: 0.17.1
 
 jobs:
   version:
@@ -29,7 +28,7 @@ jobs:
       publish: ${{ steps.v.outputs.publish }}
       repo: ${{ steps.v.outputs.repo }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: v
         env:
           INPUT_VERSION: ${{ inputs.version }}
@@ -66,23 +65,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           # scripts/release.sh builds into target/release-build.
           workspaces: ". -> target/release-build"
           key: release
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - name: Install zig
+        run: scripts/ci-install-zig.sh
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           package_json_file: web/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -91,7 +89,7 @@ jobs:
         env:
           # The hub links to its source from the web UI (AGPL-3.0).
           KEEPNET_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-linux-windows
           # SHA256SUMS is rebuilt over every file in the release job.
@@ -115,7 +113,7 @@ jobs:
           - arch: x86_64
             target: x86_64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -130,7 +128,7 @@ jobs:
           mkdir -p dist
           install -m 0755 "target/${{ matrix.target }}/release/keepnet-agent" \
             "dist/keepnet-agent-${{ needs.version.outputs.version }}-macos-${{ matrix.arch }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-macos-${{ matrix.arch }}
           path: dist/*
@@ -167,9 +165,9 @@ jobs:
             dockerfile: deploy/agent/Dockerfile
             target: ""
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         if: needs.version.outputs.publish == 'true'
         with:
           registry: ghcr.io
@@ -187,7 +185,7 @@ jobs:
           echo "pair=${{ matrix.image }}-${platform//\//-}" >>"$GITHUB_OUTPUT"
       - name: Build
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ${{ matrix.dockerfile }}
@@ -207,7 +205,7 @@ jobs:
           mkdir -p "${{ runner.temp }}/digests"
           digest="${{ steps.build.outputs.digest }}"
           touch "${{ runner.temp }}/digests/${digest#sha256:}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.version.outputs.publish == 'true'
         with:
           name: digests-${{ steps.name.outputs.pair }}
@@ -229,13 +227,13 @@ jobs:
       matrix:
         image: [hub, hub-full, agent]
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests-${{ matrix.image }}-linux-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -247,7 +245,7 @@ jobs:
           echo "name=ghcr.io/${{ needs.version.outputs.repo }}/${name%-full}" >>"$GITHUB_OUTPUT"
           if [ "$name" = hub-full ]; then echo "suffix=-full" >>"$GITHUB_OUTPUT"; else echo "suffix=" >>"$GITHUB_OUTPUT"; fi
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ steps.name.outputs.name }}
           flavor: |
@@ -276,7 +274,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: dist-*
