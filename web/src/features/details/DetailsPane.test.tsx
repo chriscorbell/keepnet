@@ -268,6 +268,27 @@ describe('DetailsPane: Activity', () => {
     expect(new URL(more[0]!, 'http://x').searchParams.get('before')).toBe('51')
   })
 
+  it('keeps focus on Load more while the next page loads', async () => {
+    const page = (from: number, n: number) => Array.from({ length: n }, (_, i) => auditRow(from - i))
+    let release: () => void = () => undefined
+    installHub({
+      audit: (u) => {
+        if (!u.searchParams.get('before')) return { entries: page(100, 50) }
+        return new Promise<Response>((resolve) => (release = () => resolve(json(200, { entries: page(50, 3) }))))
+      },
+    })
+    mount([file('report.txt')])
+    open()
+    await screen.findAllByTestId('details-activity-row')
+    const more = screen.getByTestId('details-activity-more')
+    more.focus()
+    fireEvent.click(more)
+    expect(more.getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(more)
+    release()
+    await waitFor(() => expect(screen.getAllByTestId('details-activity-row')).toHaveLength(53))
+  })
+
   it('shows what happened inside a folder with the path below it', async () => {
     installHub({ audit: () => ({ entries: [auditRow(1, { target: 'node-a:/srv/data/sub/a.txt', action: 'file.trash' })] }) })
     mount([], '/srv/data')
@@ -342,6 +363,36 @@ describe('DetailsPane: requests', () => {
     // The cached answer shows at once and nothing is asked again.
     expect(rowsOf().Owner).toBe('alice (group staff)')
     await new Promise((r) => setTimeout(r, SETTLE_MS + 50))
+    expect(detailsUrls(hub)).toHaveLength(2)
+  })
+
+  it('does not keep an answer from the index: back online, it asks the machine again', async () => {
+    let offline = true
+    const hub = installHub({
+      details: (path) =>
+        offline
+          ? { node: 'node-a', entry: file('a.txt', { path }), details: null, cached: true }
+          : { node: 'node-a', entry: file('a.txt', { path }), details: { owner: 'alice' }, cached: false },
+    })
+    const away = { ...node, online: false }
+    const { rerender } = render(<DetailsPane node={away} folder="/srv/data" selection={[file('a.txt')]} onClose={() => undefined} />)
+    await screen.findByTestId('details-note')
+    offline = false
+    rerender(<DetailsPane node={node} folder="/srv/data" selection={[file('a.txt')]} onClose={() => undefined} />)
+    await screen.findByText('alice')
+    expect(detailsUrls(hub)).toHaveLength(2)
+  })
+
+  it('asks for the folder again when its listing changes', async () => {
+    let count = 3
+    const hub = installHub({
+      details: (path) => ({ node: 'node-a', entry: dir('data', { path }, '/srv'), details: { item_count: count }, cached: false }),
+    })
+    const { rerender } = mount([], '/srv/data', { revision: '3' })
+    await screen.findByText('3 items')
+    count = 4
+    rerender(<DetailsPane node={node} folder="/srv/data" selection={[]} onClose={() => undefined} revision="4" />)
+    await screen.findByText('4 items')
     expect(detailsUrls(hub)).toHaveLength(2)
   })
 })

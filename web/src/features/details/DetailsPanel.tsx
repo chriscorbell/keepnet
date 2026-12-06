@@ -33,6 +33,8 @@ export interface DetailsPanelProps {
   selection: readonly FileEntry[]
   onClose: () => void
   layout: PanelLayout
+  /** Changes whenever the folder's listing does, so the folder's own details (item count, modified) are asked again. */
+  revision?: string
 }
 
 type Tab = 'details' | 'activity'
@@ -54,6 +56,8 @@ export function buildRows(
   entry: FileEntry,
   details: EntryDetails | null,
   media: ReturnType<typeof mediaRows>,
+  /** Runs when the Location link is followed (the phone sheet closes itself). */
+  onNavigate?: () => void,
 ): Row[] {
   const isDir = entry.kind === 'dir'
   const parent = parentPath(entry.path)
@@ -66,7 +70,7 @@ export function buildRows(
       label: 'Location',
       testId: 'details-location',
       value: (
-        <Link href={browseHref(node.name, parent)} className="details-location" title={`Open ${node.name}:${parent}`}>
+        <Link href={browseHref(node.name, parent)} className="details-location" title={`Open ${node.name}:${parent}`} onClick={onNavigate}>
           <span className="details-location-node">{node.name}</span>
           <span className="details-location-path">{parent}</span>
         </Link>
@@ -150,14 +154,26 @@ function Hero({ node, entry, ready }: { node: NodeSummary; entry: FileEntry; rea
 }
 
 /** The Details tab for one entry (a selected item, or the folder on screen). */
-function SingleDetails({ node, entry, state, tab }: { node: NodeSummary; entry: FileEntry; state: DetailsState; tab: Tab }) {
+function SingleDetails({
+  node,
+  entry,
+  state,
+  tab,
+  onNavigate,
+}: {
+  node: NodeSummary
+  entry: FileEntry
+  state: DetailsState
+  tab: Tab
+  onNavigate?: () => void
+}) {
   const settled = useSettled(entry, `${entry.path}\n${entry.size}\n${entry.mtime_ms ?? 0}`)
   const probe = settled.value
   const wantsMedia = settled.ready && node.online && probe.kind === 'file' && (probe.category === 'video' || probe.category === 'audio')
   const info = usePreviewInfo(node.name, probe, wantsMedia && tab === 'details')
   const media = info.status === 'ready' ? mediaRows(info.info.media) : []
   const details = state.status === 'ready' ? state.response.details : null
-  const rows = buildRows(node, entry, details, media)
+  const rows = buildRows(node, entry, details, media, onNavigate)
   const note = noteFor(node, state)
   return (
     <>
@@ -199,15 +215,15 @@ function onTabKey(e: KeyboardEvent<HTMLDivElement>, tab: Tab, setTab: (t: Tab) =
 }
 
 /** Everything inside the Details pane and the phone sheet: header, thumbnail, tabs and their content. */
-export function DetailsPanel({ node, folder, selection, onClose, layout }: DetailsPanelProps) {
+export function DetailsPanel({ node, folder, selection, onClose, layout, revision = '' }: DetailsPanelProps) {
   const [tab, setTab] = useState<Tab>('details')
   const tabRefs = useRef<Record<Tab, HTMLButtonElement | null>>({ details: null, activity: null })
   const uid = useId()
   const multi = selection.length > 1
   const single = selection.length === 1 ? selection[0]! : null
   const path = multi ? null : (single?.path ?? folder)
-  const version = single ? `${single.size}-${single.mtime_ms ?? 0}` : ''
-  const state = useEntryDetails(node.name, path, version)
+  const version = single ? `${single.size}-${single.mtime_ms ?? 0}` : `folder-${revision}`
+  const state = useEntryDetails(node.name, path, version, node.online)
 
   const fetched = state.status === 'ready' && state.response.entry.path === path ? state.response.entry : null
   const entry = single ? (fetched ?? single) : (fetched ?? placeholderFolder(folder))
@@ -267,7 +283,7 @@ export function DetailsPanel({ node, folder, selection, onClose, layout }: Detai
         {multi ? (
           <MultiDetails selection={selection} />
         ) : active === 'details' ? (
-          <SingleDetails node={node} entry={entry} state={state} tab={active} />
+          <SingleDetails node={node} entry={entry} state={state} tab={active} onNavigate={layout === 'sheet' ? onClose : undefined} />
         ) : (
           <ActivityList path={path ?? '/'} state={activity} />
         )}

@@ -105,7 +105,15 @@ export function ActivityList({ path, state }: Props) {
         </p>
       )}
       {state.more && (
-        <Button className="details-more" disabled={state.loadingMore} onClick={state.loadMore} data-testid="details-activity-more">
+        // aria-disabled, not disabled: a disabled button drops the keyboard focus out of the sheet.
+        <Button
+          className="details-more"
+          aria-disabled={state.loadingMore}
+          onClick={() => {
+            if (!state.loadingMore) state.loadMore()
+          }}
+          data-testid="details-activity-more"
+        >
           {state.loadingMore ? 'Loading…' : 'Load more'}
         </Button>
       )}

@@ -53,7 +53,7 @@ export interface Hub {
   urls: string[]
   signals: Map<string, AbortSignal | undefined>
   details: (path: string) => DetailsResponse | Response | Promise<DetailsResponse | Response>
-  audit: (url: URL) => { entries: AuditEntry[] } | Response
+  audit: (url: URL) => { entries: AuditEntry[] } | Response | Promise<Response>
   info: (path: string) => PreviewInfo | Response
 }
 
@@ -81,7 +81,7 @@ export function installHub(overrides: Partial<Hub> = {}): Hub {
       const u = new URL(url, 'http://hub.test')
       const wrap = (v: unknown) => (v instanceof Response ? v : json(200, v))
       if (u.pathname.endsWith('/details')) return wrap(await hub.details(u.searchParams.get('path')!))
-      if (u.pathname === '/api/v1/audit') return wrap(hub.audit(u))
+      if (u.pathname === '/api/v1/audit') return wrap(await hub.audit(u))
       if (u.pathname.endsWith('/preview/info')) return wrap(hub.info(u.searchParams.get('path')!))
       if (u.pathname === '/api/v1/previews/capabilities') {
         return json(200, { tools: [], enabled: [], disabled: [], hw_accel: 'none', thumbnail_extensions: [], thumbnail_px: 320, text_chunk_bytes: 1, text_edit_max_bytes: 1 })

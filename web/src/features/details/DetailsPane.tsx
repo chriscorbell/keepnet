@@ -12,13 +12,18 @@ export interface DetailsPaneProps {
   onClose: () => void
   /** `pane`: beside the folder view. `viewer`: inside the pop-over viewer, beside the content. */
   variant?: 'pane' | 'viewer'
+  /**
+   * Changes whenever the folder's listing does (for example its entry count and newest mtime), so
+   * the folder's own details are asked again after an upload or a delete.
+   */
+  revision?: string
 }
 
 /** The right-hand pane that is only about facts: what the selected item (or the folder) is, where, and what happened to it. */
-export function DetailsPane({ node, folder, selection, onClose, variant = 'pane' }: DetailsPaneProps) {
+export function DetailsPane({ node, folder, selection, onClose, variant = 'pane', revision }: DetailsPaneProps) {
   return (
     <aside className={`details-pane is-${variant}`} aria-label="Details" data-testid="details-pane">
-      <DetailsPanel node={node} folder={folder} selection={selection} onClose={onClose} layout={variant} />
+      <DetailsPanel node={node} folder={folder} selection={selection} onClose={onClose} layout={variant} revision={revision} />
     </aside>
   )
 }

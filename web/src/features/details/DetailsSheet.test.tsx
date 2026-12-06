@@ -28,6 +28,14 @@ describe('DetailsSheet', () => {
     expect(screen.getAllByRole('tab')).toHaveLength(2)
   })
 
+  it('closes when its Location link is followed', async () => {
+    installHub()
+    const onClose = vi.fn()
+    render(<Harness onClose={onClose} />)
+    fireEvent.click(await screen.findByTestId('details-location').then((dd) => dd.querySelector('a')!))
+    expect(onClose).toHaveBeenCalled()
+  })
+
   it('moves focus into the sheet and gives it back', () => {
     installHub()
     const opener = document.createElement('button')
