@@ -14,7 +14,8 @@ interface Props {
 
 /**
  * An inline rename field. Enter commits, Escape cancels, and leaving the field cancels when
- * nothing changed (or the name was already refused) and commits when something did.
+ * nothing changed (or the name was already refused) and commits when something did. Leaving the
+ * window doesn't count as leaving the field.
  */
 export function RenameInput({ name, isDir, error, onCommit, onCancel }: Props) {
   const ref = useRef<HTMLInputElement>(null)
@@ -47,17 +48,23 @@ export function RenameInput({ name, isDir, error, onCommit, onCancel }: Props) {
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     // The list's own shortcuts (arrows, Space, Delete) must not see keys meant for the text.
     e.stopPropagation()
+    // Enter and Escape inside an input method (composing text) belong to the method, not to us.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
     if (e.key === 'Enter') {
       e.preventDefault()
       void commit(value)
     } else if (e.key === 'Escape') {
       e.preventDefault()
+      // The field unmounts and may blur on the way out: that blur is not a commit.
+      done.current = true
       onCancel()
     }
   }
 
   const onBlur = () => {
     if (busy.current || done.current) return
+    // The window lost focus (Cmd-Tab, another app): the user is still in the middle of typing.
+    if (!document.hasFocus()) return
     // Unchanged, or the same refused value as last time: nothing new to try, so close the field.
     if (value === name || value === lastTried.current) onCancel()
     else void commit(value)

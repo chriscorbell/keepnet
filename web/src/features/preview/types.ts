@@ -26,6 +26,11 @@ export interface ViewerProps {
   onSave?: (text: string, baseline: SaveBaseline, opts?: { force?: boolean }) => Promise<SaveBaseline>
   /** Why `onSave` isn't set, as a short phrase ("this node is offline"). */
   readOnlyReason?: string | null
+  /**
+   * Saving is impossible right now (the node went offline while the user was typing). The editor
+   * keeps its text and stays editable; Save is disabled and shows this plain sentence.
+   */
+  saveBlockedReason?: string | null
   /** Called with true while the viewer holds edits that aren't saved, and false otherwise. */
   onDirtyChange?: (dirty: boolean) => void
 }

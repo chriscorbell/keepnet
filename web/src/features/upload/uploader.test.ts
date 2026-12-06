@@ -89,6 +89,15 @@ class FakeHub implements UploadApi {
     return { source: name, status: 'done' }
   }
 
+  /** Files that exist on the node, by path (what a stat would find). */
+  onDisk = new Map<string, FileEntry>()
+
+  async statEntry(_node: string, path: string): Promise<FileEntry> {
+    const found = this.onDisk.get(path)
+    if (!found) throw new ApiError('not_found', 404, 'gone')
+    return found
+  }
+
   async abortUpload(id: string): Promise<void> {
     this.aborted.push(id)
     this.sessions.delete(id)
@@ -413,5 +422,65 @@ describe('startUpload', () => {
     const { run } = setup()
     await run(Array.from({ length: 30 }, (_, i) => item(`f${i}.bin`, 1))).whenIdle()
     expect(changes.length).toBeLessThan(5)
+  })
+
+  it('counts a file as uploaded when a repeated finish finds it already on the node', async () => {
+    const hub = new FakeHub()
+    const finish = hub.finishUpload.bind(hub)
+    let calls = 0
+    hub.finishUpload = async (id, body) => {
+      const n = ++calls
+      const r = await finish(id, body)
+      // The first finish worked, but its answer never arrived.
+      if (n === 1) throw new ApiError('network', 0, 'Could not reach the hub.')
+      return r
+    }
+    hub.onDisk.set(`${DIR}/a.bin`, { ...entry(`${DIR}/a.bin`), size: 6 })
+    const { run, job } = setup(hub)
+    await run([item('a.bin', 6)]).whenIdle()
+    expect(calls).toBe(2)
+    expect(hub.aborted).toEqual([])
+    expect(job()).toMatchObject({ status: 'done', itemsDone: 1, itemsFailed: 0 })
+  })
+
+  it('still fails the file when the repeated finish finds nothing of that size', async () => {
+    const hub = new FakeHub()
+    const finish = hub.finishUpload.bind(hub)
+    let calls = 0
+    hub.finishUpload = async (id, body) => {
+      const n = ++calls
+      const r = await finish(id, body)
+      if (n === 1) throw new ApiError('network', 0, 'Could not reach the hub.')
+      return r
+    }
+    hub.onDisk.set(`${DIR}/a.bin`, { ...entry(`${DIR}/a.bin`), size: 99 }) // somebody else's file
+    const { run, job } = setup(hub)
+    await run([item('a.bin', 6)]).whenIdle()
+    expect(job()).toMatchObject({ status: 'failed', itemsFailed: 1, itemsDone: 0 })
+  })
+
+  it('does not look at the node when the very first finish says not found', async () => {
+    const hub = new FakeHub()
+    hub.finishUpload = async () => {
+      throw new ApiError('not_found', 404, 'gone')
+    }
+    hub.onDisk.set(`${DIR}/a.bin`, { ...entry(`${DIR}/a.bin`), size: 6 })
+    const { run, job } = setup(hub)
+    await run([item('a.bin', 6)]).whenIdle()
+    expect(job().status).toBe('failed')
+  })
+
+  it('a retry right after a cancel is not overridden by the old run winding down', async () => {
+    const hub = new FakeHub()
+    hub.hold = () => undefined
+    const { run, store, job } = setup(hub)
+    const h = run([item('a.bin', 8)])
+    await vi.waitFor(() => expect(hub.puts).toHaveLength(1))
+    store.cancel(job().id)
+    hub.hold = null
+    store.retry(job().id) // Before the cancelled run has finished its clean-up.
+    expect(job().status).toBe('running')
+    await h.whenIdle()
+    expect(job()).toMatchObject({ status: 'done', itemsDone: 1, bytesDone: 8 })
   })
 })

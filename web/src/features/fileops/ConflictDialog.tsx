@@ -35,6 +35,9 @@ export function ConflictDialog({ info, onChoose }: Props) {
   const apply = info.remaining > 0 && all
   const choose = (mode: 'replace' | 'keep_both' | 'skip') => onChoose({ mode, applyToAll: apply })
   const incomingKind = info.incoming.kind
+  // Copying an item into its own folder: the clash is the item itself, and replacing it with
+  // itself would only trash it, so the agent refuses.
+  const isItself = info.incoming.path !== undefined && info.incoming.path === info.existing.path && (info.incoming.node ?? info.node) === info.node
 
   return (
     <Dialog
@@ -44,7 +47,7 @@ export function ConflictDialog({ info, onChoose }: Props) {
         <>
           <Button onClick={() => onChoose({ mode: 'cancel' })}>Cancel</Button>
           <Button onClick={() => choose('skip')}>Skip</Button>
-          <Button onClick={() => choose('replace')}>Replace</Button>
+          {!isItself && <Button onClick={() => choose('replace')}>Replace</Button>}
           <Button variant="primary" onClick={() => choose('keep_both')} data-autofocus>
             Keep both
           </Button>
@@ -68,13 +71,20 @@ export function ConflictDialog({ info, onChoose }: Props) {
         />
       </div>
       <p className="conflict-help">
-        <strong>Replace</strong> puts the {info.existing.kind === 'dir' ? 'folder' : 'file'} that’s there in the trash first, so you can
-        get it back. <strong>Keep both</strong> numbers the new name.
+        {!isItself && (
+          <>
+            <strong>Replace</strong> puts the {info.existing.kind === 'dir' ? 'folder' : 'file'} that’s there in the trash first, so you
+            can get it back.{' '}
+          </>
+        )}
+        <strong>Keep both</strong> numbers the new name.
       </p>
       {info.remaining > 0 && (
         <label className="conflict-all" htmlFor={checkId}>
           <input id={checkId} type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} />
-          Do this for the {info.remaining} other {info.remaining === 1 ? 'conflict' : 'conflicts'}
+          {info.operation === 'upload'
+            ? 'Do this for the rest of this upload'
+            : `Do this for the ${info.remaining} other ${info.remaining === 1 ? 'conflict' : 'conflicts'}`}
         </label>
       )}
     </Dialog>

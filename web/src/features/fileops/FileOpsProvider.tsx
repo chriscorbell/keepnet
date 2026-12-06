@@ -1,4 +1,5 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { setDiscardAsker } from '../../app/unsaved'
 import { ConfirmDialog, type ConfirmQuestion } from './ConfirmDialog'
 import { ConflictDialog } from './ConflictDialog'
 import type { ConflictChoice, ConflictInfo, ConflictResolver } from './conflictTypes'
@@ -35,19 +36,50 @@ export function FileOpsProvider({ children }: { children: ReactNode }) {
   const [queue, setQueue] = useState<Pending[]>([])
   const [notices, setNotices] = useState<Notice[]>([])
 
-  const enqueue = useCallback((make: (id: number) => Pending) => setQueue((q) => [...q, make(nextId++)]), [])
+  const enqueue = useCallback((pending: Pending) => setQueue((q) => [...q, pending]), [])
   const done = useCallback((id: number) => setQueue((q) => q.filter((p) => p.id !== id)), [])
 
   const value = useMemo<Value>(() => {
     const push = (kind: Notice['kind'], message: string) =>
       setNotices((list) => [...list, { id: nextId++, kind, message }].slice(-MAX_NOTICES))
     return {
-      resolver: (info) =>
-        new Promise<ConflictChoice>((resolve) => enqueue((id) => ({ id, kind: 'conflict', info, resolve }))),
-      confirm: (question) => new Promise<boolean>((resolve) => enqueue((id) => ({ id, kind: 'confirm', question, resolve }))),
+      resolver: (info, signal) =>
+        new Promise<ConflictChoice>((resolve) => {
+          if (signal?.aborted) return resolve({ mode: 'cancel' })
+          const id = nextId++
+          enqueue({ id, kind: 'conflict', info, resolve })
+          // The job was cancelled while this question waited: take it off the screen (or out of the line).
+          signal?.addEventListener(
+            'abort',
+            () => {
+              done(id)
+              resolve({ mode: 'cancel' })
+            },
+            { once: true },
+          )
+        }),
+      confirm: (question) =>
+        new Promise<boolean>((resolve) => {
+          enqueue({ id: nextId++, kind: 'confirm', question, resolve })
+        }),
       notices: { error: (m) => push('error', m), info: (m) => push('info', m) },
     }
-  }, [enqueue])
+  }, [enqueue, done])
+
+  // Leaving a text file with unsaved edits (a link, the back button) asks through this dialog.
+  const { confirm } = value
+  useEffect(
+    () =>
+      setDiscardAsker((edit) =>
+        confirm({
+          title: 'Discard unsaved changes?',
+          body: `Your edits to ${edit.name} haven't been saved.`,
+          confirmLabel: 'Discard changes',
+          danger: true,
+        }),
+      ),
+    [confirm],
+  )
 
   const dismiss = useCallback((id: number) => setNotices((list) => list.filter((n) => n.id !== id)), [])
   const current = queue[0]

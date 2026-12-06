@@ -82,4 +82,29 @@ describe('ConflictDialog', () => {
     expect(screen.getAllByText('Folder')).toHaveLength(2)
     expect(screen.getByText(/the folder that’s there in the trash/)).toBeTruthy()
   })
+
+  it('words the apply-to-all box for an upload without a number that is not a conflict count', () => {
+    render(<ConflictDialog info={base({ operation: 'upload', remaining: 40 })} onChoose={vi.fn()} />)
+    expect(screen.getByRole('checkbox', { name: 'Do this for the rest of this upload' })).toBeTruthy()
+  })
+
+  it('hides Replace when the item in the way is the source itself', () => {
+    const existing = entry('a.txt', { size: 2048 }, '/srv/data/photos')
+    render(
+      <ConflictDialog
+        info={base({ existing, incoming: { name: 'a.txt', kind: 'file', node: 'node-a', path: existing.path } })}
+        onChoose={vi.fn()}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: 'Replace' })).toBeNull()
+    expect(screen.queryByText(/in the trash first/)).toBeNull()
+    expect(screen.getByRole('button', { name: 'Keep both' })).toBeTruthy()
+  })
+
+  it('keeps Replace for a different item with the same name', () => {
+    render(
+      <ConflictDialog info={base({ incoming: { name: 'a.txt', kind: 'file', node: 'node-a', path: '/srv/data/other/a.txt' } })} onChoose={vi.fn()} />,
+    )
+    expect(screen.getByRole('button', { name: 'Replace' })).toBeTruthy()
+  })
 })

@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import { ApiError, describeError } from '../../api/client'
 import { baseName, joinPath, parentPath } from '../../app/paths'
+import { confirmDiscardEdits, editWithin } from '../../app/unsaved'
 import type { ErrorBody, FileEntry, ItemResult } from '../../proto/generated'
 import type { TransferStore } from '../transfers/types'
 import { useTransfers } from '../transfers/TransferProvider'
@@ -97,9 +98,13 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     destDir: string,
   ): Promise<{ ok: boolean }> {
     if (entries.length === 0) return { ok: true }
+    // Moving the file that is open in the editor with unsaved changes would lose them.
+    if (op === 'move' && editWithin(node, entries) && !(await confirmDiscardEdits())) return { ok: false }
     const word = op === 'copy' ? 'Copying' : 'Moving'
     let userCancelled = false
     let current: AbortController | null = null
+    // Aborts when the job is cancelled, to withdraw a conflict question that is still on screen.
+    const jobCancelled = new AbortController()
     const jobId = store.create(
       {
         kind: op,
@@ -111,6 +116,7 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
       {
         cancel() {
           userCancelled = true
+          jobCancelled.abort()
           current?.abort()
         },
       },
@@ -147,7 +153,7 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     const askResolver: ConflictResolver = async (info) => {
       store.update(jobId, { status: 'waiting' })
       try {
-        return await resolver(info)
+        return await resolver(info, jobCancelled.signal)
       } finally {
         store.update(jobId, { status: 'running' })
       }
@@ -164,7 +170,7 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
           node,
           destDir,
           name: item.name,
-          incoming: { name: item.name, kind: item.kind, size: item.size, mtime_ms: item.mtime_ms },
+          incoming: { name: item.name, kind: item.kind, size: item.size, mtime_ms: item.mtime_ms, node, path: item.path },
         }),
         onResult: (_item, result) => {
           if (result.status === 'done') doneCount++
@@ -222,6 +228,7 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
 
   async function trash(node: string, entries: readonly FileEntry[]): Promise<void> {
     if (entries.length === 0) return
+    if (editWithin(node, entries) && !(await confirmDiscardEdits())) return
     const byPath = new Map(entries.map((e) => [e.path, e]))
     const nameOf = (source: string) => byPath.get(source)?.name ?? baseName(source)
     const problems: Array<{ name: string; error?: ErrorBody }> = []

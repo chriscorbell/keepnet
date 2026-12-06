@@ -2,6 +2,7 @@ import { ChevronLeft, ChevronRight, Download, ExternalLink, Eye, X } from 'lucid
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { rawHref, zipHref } from '../../api/urls'
 import { parentPath } from '../../app/paths'
+import { registerUnsavedEdit } from '../../app/unsaved'
 import { usePhone } from '../../ui/hooks'
 import type { FileEntry } from '../../proto/generated'
 import { CategoryIcon } from '../browser/icons'
@@ -68,21 +69,33 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
   // write, not a change on disk, so the viewer keeps the entry it opened with (no re-fetch, no
   // remount that would drop the cursor and anything typed since).
   const [saved, setSaved] = useState<{ original: FileEntry; size: number; mtime_ms?: number } | null>(null)
-  const viewEntry =
+  const savedEntry =
     entry && saved && saved.original.path === entry.path && saved.size === entry.size && (saved.mtime_ms ?? 0) === (entry.mtime_ms ?? 0)
       ? saved.original
       : entry
-  const info = usePreviewInfo(node, viewEntry, isFile && !disabled)
+  // Unsaved edits in the text viewer: closing or moving on asks first. While they exist the viewer
+  // keeps the file it opened (a reload that changes its size or time must not remount the editor and
+  // lose the text; a save then gets the hub's `stale` answer and the editor offers the way out), and
+  // it stays mounted when the node drops (Save is switched off instead).
+  const [dirty, setDirty] = useState(false)
+  const [editing, setEditing] = useState<FileEntry | null>(null)
+  if (dirty && editing === null && savedEntry) setEditing(savedEntry)
+  else if (!dirty && editing !== null) setEditing(null)
+  const viewEntry = editing && entry && editing.path === entry.path ? editing : savedEntry
+  const info = usePreviewInfo(node, viewEntry, isFile && (!disabled || dirty))
 
-  // Unsaved edits in the text viewer: closing or moving on asks first.
-  const dirty = useRef(false)
-  const onDirtyChange = useCallback((value: boolean) => {
-    dirty.current = value
-  }, [])
+  const onDirtyChange = useCallback((value: boolean) => setDirty(value), [])
+  // Anything that navigates away (links, the back button, file operations on this file) asks first.
+  const editingPath = editing?.path ?? null
+  const editingName = editing?.name ?? null
+  useEffect(() => {
+    if (editingPath === null || editingName === null) return
+    return registerUnsavedEdit({ node, path: editingPath, name: editingName })
+  }, [node, editingPath, editingName])
   const entryName = entry?.name ?? 'this file'
   const guard = useCallback(
     async (action: () => void) => {
-      if (dirty.current) {
+      if (dirty) {
         const ok = await confirm({
           title: 'Discard unsaved changes?',
           body: `Your edits to ${entryName} haven't been saved.`,
@@ -93,7 +106,7 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
       }
       action()
     },
-    [confirm, entryName],
+    [confirm, entryName, dirty],
   )
   useEffect(() => {
     if (!guardRef) return
@@ -110,6 +123,8 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
   const summary = nodes.find((n) => n.name === node)
   const blocked = isFile && entryPath !== null ? (writeBlockReason(summary, entryPath) ?? (disabled ? 'This node is offline.' : null)) : null
   const writable = isFile && entryPath !== null && blocked === null
+  // Typing has started: the editor keeps its text and its Save button even if saving becomes impossible.
+  const canSave = writable || (dirty && isFile && entryPath !== null)
   const onSave = useCallback<NonNullable<ViewerProps['onSave']>>(
     async (text, baseline, opts) => {
       if (entryPath === null) throw new Error('Nothing to save.')
@@ -230,8 +245,10 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
             info={info}
             capabilities={caps}
             offline={offline}
-            onSave={writable ? onSave : undefined}
+            onSave={canSave ? onSave : undefined}
             readOnlyReason={blocked ? phrase(blocked) : null}
+            saveBlockedReason={dirty ? blocked : null}
+            keepViewer={dirty}
             onDirtyChange={onDirtyChange}
           />
         ) : (

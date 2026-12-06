@@ -75,7 +75,7 @@ function message(e: unknown): string {
  * last saw; when the file changed on disk the hub refuses (`stale`) and the user chooses between
  * overwriting, reloading and copying their text. Line endings and a byte order mark are kept.
  */
-export default function TextViewer({ node, entry, src, capabilities, onSave, readOnlyReason, onDirtyChange }: ViewerProps) {
+export default function TextViewer({ node, entry, src, capabilities, onSave, readOnlyReason, saveBlockedReason, onDirtyChange }: ViewerProps) {
   const hostRef = useRef<HTMLDivElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView | null>(null)
@@ -316,7 +316,7 @@ export default function TextViewer({ node, entry, src, capabilities, onSave, rea
   const save = async (force: boolean) => {
     const view = viewRef.current
     const text = currentText()
-    if (!onSave || !view || text === null || saving || !editable) return
+    if (!onSave || !view || text === null || saving || !editable || saveBlockedReason) return
     if (new TextEncoder().encode(text).length > capabilities.text_edit_max_bytes) {
       setProblem({ kind: 'error', message: `This is over the ${formatSize(capabilities.text_edit_max_bytes)} limit for saving from here.` })
       return
@@ -439,10 +439,21 @@ export default function TextViewer({ node, entry, src, capabilities, onSave, rea
           <span className="text-savebar-state" aria-live="polite">
             {saving ? 'Saving…' : dirty ? 'Unsaved changes' : 'No changes'}
           </span>
+          {saveBlockedReason && (
+            <span className="text-bar-note" data-testid="text-save-blocked">
+              {saveBlockedReason}
+            </span>
+          )}
           <Button size="sm" onClick={discard} disabled={!dirty || saving}>
             Discard
           </Button>
-          <Button size="sm" variant="primary" onClick={() => void save(false)} disabled={!dirty || saving} title="Save (Ctrl/Cmd+S)">
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => void save(false)}
+            disabled={!dirty || saving || Boolean(saveBlockedReason)}
+            title={saveBlockedReason ?? 'Save (Ctrl/Cmd+S)'}
+          >
             {saving && <Spinner label="Saving" />}
             Save
           </Button>

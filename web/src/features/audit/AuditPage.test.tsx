@@ -101,4 +101,24 @@ describe('AuditPage', () => {
     fireEvent.change(screen.getByLabelText('Result'), { target: { value: 'error' } })
     await waitFor(() => expect(screen.getByTestId('audit-empty').textContent).toContain('Nothing matches'))
   })
+
+  it('disables Load more while the filters reload', async () => {
+    const full = Array.from({ length: PAGE_SIZE }, (_, i) => row(200 - i))
+    respond = () => full
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const fetchMock = vi.mocked(globalThis.fetch)
+    fetchMock.mockImplementation(async (url) => {
+      urls.push(String(url))
+      if (String(url).includes('result=error')) await gate
+      return json(200, { entries: respond(String(url)) })
+    })
+    render(<AuditPage />)
+    await screen.findAllByTestId('activity-row')
+    expect((screen.getByRole('button', { name: 'Load more' }) as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.change(screen.getByLabelText('Result'), { target: { value: 'error' } })
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Load more' }) as HTMLButtonElement).disabled).toBe(true))
+    release()
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Load more' }) as HTMLButtonElement).disabled).toBe(false))
+  })
 })

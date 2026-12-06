@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { actionLabel, buildQuery, NO_FILTERS, PAGE_SIZE, parseLocation } from './filters'
+import { actionLabel, buildQuery, GROUP_LABEL, NO_FILTERS, PAGE_SIZE, parseLocation } from './filters'
 
 describe('buildQuery', () => {
   it('asks only for the page when nothing is filtered', () => {
@@ -11,6 +11,11 @@ describe('buildQuery', () => {
     expect(buildQuery({ ...NO_FILTERS, group: 'trash' }).action).toBe('trash.')
     expect(buildQuery({ ...NO_FILTERS, group: 'auth' }).action).toBe('auth.')
     expect(buildQuery({ ...NO_FILTERS, group: 'node' }).action).toBe('node.')
+  })
+
+  it('labels the trash group for what it matches: emptying and automatic purges, not file.trash', () => {
+    expect(GROUP_LABEL.trash).toBe('Trash emptied')
+    expect(GROUP_LABEL.file).toBe('File changes')
   })
 
   it('combines node, result, text and the cursor', () => {

@@ -129,6 +129,30 @@ test("renames inline with F2", async ({ page }) => {
   expect(readFileSync(to, "utf8")).toBe("rename me\n");
 });
 
+test("Escape while renaming changes nothing, even after typing a new name", async ({ page }) => {
+  const scratch = newScratch();
+  const from = path.join(scratch, "keep me.txt");
+  const typed = path.join(scratch, "typed then escaped.txt");
+  writeFileSync(from, "stay\n");
+
+  await openFolder(page, scratch);
+  await selectRow(page, from);
+  await page.keyboard.press("F2");
+  const input = page.getByRole("textbox", { name: "New name for keep me.txt" });
+  await expect(input).toBeFocused();
+  await input.fill("typed then escaped.txt");
+  await page.keyboard.press("Escape");
+
+  await expect(input).toHaveCount(0);
+  // Give a wrongly committed rename time to show up in the listing.
+  await page.waitForTimeout(600);
+  await expect(rowFor(page, from)).toBeVisible();
+  await expect(rowFor(page, typed)).toHaveCount(0);
+  expect(existsSync(from)).toBe(true);
+  expect(existsSync(typed)).toBe(false);
+  expect(readFileSync(from, "utf8")).toBe("stay\n");
+});
+
 test("trashes with Delete, lists it in the trash, and restores it", async ({ page }) => {
   const scratch = newScratch();
   const name = `${scratchName("gone")}.txt`;

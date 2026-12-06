@@ -78,6 +78,23 @@ describe('editing', () => {
     expect(btn('Discard').disabled).toBe(true)
   })
 
+  it('keeps the text and turns Save off, with the reason, when saving becomes impossible', async () => {
+    const { view, rerender } = await open()
+    await screen.findByTestId('text-savebar')
+    type(view, 'hello ')
+    await screen.findByText('Unsaved changes')
+    rerender(<TextViewer {...props({ saveBlockedReason: 'node-a is offline.' })} />)
+    expect(await screen.findByTestId('text-save-blocked')).toHaveProperty('textContent', 'node-a is offline.')
+    expect(btn('Save').disabled).toBe(true)
+    expect(btn('Save').title).toBe('node-a is offline.')
+    expect(view.state.doc.toString().startsWith('hello first line')).toBe(true)
+    // Ctrl+S doesn't try either.
+    fireEvent.keyDown(view.contentDOM, { key: 's', ctrlKey: true })
+    expect(onSave).not.toHaveBeenCalled()
+    rerender(<TextViewer {...props({ saveBlockedReason: null })} />)
+    await waitFor(() => expect(btn('Save').disabled).toBe(false))
+  })
+
   it('tracks unsaved changes and tells the caller', async () => {
     const { view } = await open()
     await screen.findByTestId('text-savebar')

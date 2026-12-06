@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { isApiError, type ApiError } from '../../api/client'
 import * as api from '../../api/endpoints'
+import { currentUnsavedEdit } from '../../app/unsaved'
 import type { ListResponse } from '../../proto/generated'
 
 export type Listing =
@@ -29,10 +30,9 @@ export function useListing(node: string, path: string, online: boolean): Listing
       .then((data) => setResult({ key, data }))
       .catch((e: unknown) => {
         if (ac.signal.aborted) return
-        setResult({
-          key,
-          error: isApiError(e) ? e : ({ code: 'internal', status: 0, message: String(e) } as ApiError),
-        })
+        const error = isApiError(e) ? e : ({ code: 'internal', status: 0, message: String(e) } as ApiError)
+        // A failed reload must not replace a folder that holds an open, unsaved edit with an error page.
+        setResult((prev) => (prev?.key === key && 'data' in prev && currentUnsavedEdit() !== null ? prev : { key, error }))
       })
     return () => ac.abort()
   }, [node, path, key, online, reloads])

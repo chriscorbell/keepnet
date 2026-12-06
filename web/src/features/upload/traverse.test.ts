@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   collectFromDataTransfer,
   collectFromFileList,
+  gatherFromDataTransfer,
   readAllEntries,
   walkEntry,
   walkHandle,
@@ -159,5 +160,42 @@ describe('collectFromDataTransfer', () => {
 
   it('uses dataTransfer.files when there are no items', async () => {
     expect(paths(await collectFromDataTransfer(dt([], [file('a.txt')])))).toEqual(['a.txt'])
+  })
+})
+
+describe('gatherFromDataTransfer', () => {
+  const dt = (entries: EntryLike[]) =>
+    ({
+      items: entries.map((entry) => ({ kind: 'file', getAsFile: () => null, webkitGetAsEntry: () => entry })),
+      files: [],
+    }) as unknown as DataTransfer
+  const badFile = (name: string): EntryLike => ({ isFile: true, isDirectory: false, name, file: (_ok, fail) => fail?.(new Error('denied')) })
+  const badDir = (name: string): EntryLike => ({
+    isFile: false,
+    isDirectory: true,
+    name,
+    createReader: () => ({ readEntries: (_ok, fail) => fail?.(new Error('denied')) }),
+  })
+
+  it('skips what cannot be read, names it, and keeps the rest in order', async () => {
+    const got = await gatherFromDataTransfer(
+      dt([fakeDir('photos', [fakeFile('a.jpg'), badFile('locked.jpg'), fakeDir('x', [fakeFile('b.jpg')])]), badDir('private'), fakeFile('loose.txt')]),
+    )
+    expect(paths(got.items)).toEqual(['photos/a.jpg', 'photos/x/b.jpg', 'loose.txt'])
+    expect(got.skipped).toEqual(['photos/locked.jpg', 'private'])
+  })
+
+  it('lists folders that have nothing in them', async () => {
+    const got = await gatherFromDataTransfer(dt([fakeDir('photos', [fakeFile('a.jpg'), fakeDir('empty', []), fakeDir('x', [fakeDir('deep', [])])]), fakeDir('alone', [])]))
+    expect(paths(got.items)).toEqual(['photos/a.jpg'])
+    expect(got.emptyDirs).toEqual(['photos/empty', 'photos/x/deep', 'alone'])
+    expect(got.skipped).toEqual([])
+  })
+
+  it('skips a handle that fails to read', async () => {
+    const handle: HandleLike = { kind: 'file', name: 'h.txt', getFile: async () => Promise.reject(new Error('gone')) }
+    const item = { kind: 'file', getAsFile: () => null, webkitGetAsEntry: () => null, getAsFileSystemHandle: async () => handle }
+    const got = await gatherFromDataTransfer({ items: [item], files: [] } as unknown as DataTransfer)
+    expect(got).toEqual({ items: [], emptyDirs: [], skipped: ['h.txt'] })
   })
 })

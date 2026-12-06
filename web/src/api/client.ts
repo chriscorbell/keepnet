@@ -27,6 +27,11 @@ export function setSessionLostHandler(handler: (() => void) | null): void {
   sessionLostHandler = handler
 }
 
+/** Tells the app the session ended (for requests made outside `request`, such as XHR uploads). */
+export function notifySessionLost(): void {
+  sessionLostHandler?.()
+}
+
 function codeFromStatus(status: number): ClientErrorCode {
   switch (status) {
     case 400:
@@ -107,7 +112,7 @@ export async function request<T>(url: string, opts: RequestOptions = {}): Promis
 
   if (!res.ok) {
     const err = await toApiError(res)
-    if (!opts.anonymous && (err.status === 401 || err.status === 428)) sessionLostHandler?.()
+    if (!opts.anonymous && (err.status === 401 || err.status === 428)) notifySessionLost()
     throw err
   }
   if (res.status === 204) return undefined as T

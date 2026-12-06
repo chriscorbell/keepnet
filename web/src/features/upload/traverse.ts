@@ -92,6 +92,69 @@ export function collectFromFileList(files: Iterable<File>): UploadItem[] {
   return Array.from(files, (file) => ({ relativePath: file.webkitRelativePath || file.name, file }))
 }
 
+/** What a drop or pick holds: files to upload, folders with nothing in them, and what couldn't be read. */
+export interface Collected {
+  items: UploadItem[]
+  /** `/`-separated paths (from the dropped item's name) of folders that have no children. */
+  emptyDirs: string[]
+  /** Paths of files and folders the browser refused to read (a permission, a file that vanished). */
+  skipped: string[]
+}
+
+const emptyCollected = (): Collected => ({ items: [], emptyDirs: [], skipped: [] })
+
+function mergeInto(out: Collected, part: Collected) {
+  out.items.push(...part.items)
+  out.emptyDirs.push(...part.emptyDirs)
+  out.skipped.push(...part.skipped)
+}
+
+/** Like `walkEntry`, but an unreadable file or folder is noted in `skipped` instead of failing the rest. Keeps the walk's order. */
+async function gatherEntry(entry: EntryLike, prefix: string): Promise<Collected> {
+  const out = emptyCollected()
+  const path = prefix + entry.name
+  try {
+    if (entry.isFile) {
+      const file = await new Promise<File>((resolve, reject) => {
+        if (!entry.file) return reject(new Error('Entry cannot be read'))
+        entry.file(resolve, reject)
+      })
+      out.items.push({ relativePath: path, file })
+    } else if (entry.isDirectory) {
+      const children = await readAllEntries(entry)
+      if (children.length === 0) out.emptyDirs.push(path)
+      const parts = await inBatches(children, (child) => gatherEntry(child, `${path}/`))
+      for (const part of parts) mergeInto(out, part)
+    }
+  } catch {
+    out.skipped.push(path)
+  }
+  return out
+}
+
+async function gatherHandle(handle: HandleLike, prefix: string): Promise<Collected> {
+  const out = emptyCollected()
+  const path = prefix + handle.name
+  try {
+    if (handle.kind === 'file') {
+      const file = await handle.getFile?.()
+      if (file) out.items.push({ relativePath: path, file })
+      return out
+    }
+    let any = false
+    if (handle.values) {
+      for await (const child of handle.values()) {
+        any = true
+        mergeInto(out, await gatherHandle(child, `${path}/`))
+      }
+    }
+    if (!any) out.emptyDirs.push(path)
+  } catch {
+    out.skipped.push(path)
+  }
+  return out
+}
+
 type ItemLike = {
   kind: string
   getAsFile(): File | null
@@ -102,8 +165,9 @@ type ItemLike = {
 /**
  * Everything in a drop. Browsers invalidate a DataTransfer once the drop handler yields,
  * so every item is read into an entry or handle synchronously first, and only then walked.
+ * An item that can't be read is left out and named in `skipped`; the rest still goes.
  */
-export async function collectFromDataTransfer(dt: DataTransfer): Promise<UploadItem[]> {
+export async function gatherFromDataTransfer(dt: DataTransfer): Promise<Collected> {
   const slots = Array.from(dt.items ?? [], (i) => i as unknown as ItemLike)
     .filter((item) => item.kind === 'file')
     .map((item) => {
@@ -115,15 +179,28 @@ export async function collectFromDataTransfer(dt: DataTransfer): Promise<UploadI
       }
     })
 
-  if (slots.length === 0) return collectFromFileList(Array.from(dt.files ?? []))
+  const out = emptyCollected()
+  if (slots.length === 0) {
+    out.items = collectFromFileList(Array.from(dt.files ?? []))
+    return out
+  }
 
-  const results = await Promise.all(
-    slots.map(async ({ entry, handle, file }): Promise<UploadItem[]> => {
-      if (entry) return walkEntry(entry)
-      const resolved = await handle
-      if (resolved) return walkHandle(resolved)
-      return file ? [{ relativePath: file.name, file }] : []
+  const parts = await Promise.all(
+    slots.map(async ({ entry, handle, file }): Promise<Collected> => {
+      if (entry) return gatherEntry(entry, '')
+      const resolved = await Promise.resolve(handle).then(
+        (h) => h ?? null,
+        () => null,
+      )
+      if (resolved) return gatherHandle(resolved, '')
+      return { ...emptyCollected(), items: file ? [{ relativePath: file.name, file }] : [] }
     }),
   )
-  return results.flat()
+  for (const part of parts) mergeInto(out, part)
+  return out
+}
+
+/** The files in a drop (see `gatherFromDataTransfer` for folders and what was skipped). */
+export async function collectFromDataTransfer(dt: DataTransfer): Promise<UploadItem[]> {
+  return (await gatherFromDataTransfer(dt)).items
 }

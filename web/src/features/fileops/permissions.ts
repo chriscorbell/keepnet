@@ -28,6 +28,21 @@ export function readOnlyRoot(node: PermissionNode, path: string): string | null 
   return null
 }
 
+/**
+ * A read-only path from the agent's config that lies strictly inside `path` (matched by whole
+ * segments), or null. Renaming, moving or deleting `path` would change it, so the agent refuses.
+ */
+export function readOnlyInside(node: PermissionNode, path: string): string | null {
+  const fold = ignoresCase(node.os)
+  const norm = (p: string) => pathSegments(fold ? p.toLowerCase() : p)
+  const target = norm(path)
+  for (const root of node.read_only_paths) {
+    const segments = norm(root)
+    if (segments.length > target.length && target.every((s, i) => s === segments[i])) return root
+  }
+  return null
+}
+
 /** True when the agent refuses writes at or under `path`. */
 export function isReadOnlyPath(node: PermissionNode, path: string): boolean {
   return readOnlyRoot(node, path) !== null
@@ -56,12 +71,15 @@ export function writeBlockReason(node: NodeSummary | undefined, path: string): s
 
 /**
  * Why the existing entry can't be changed (renamed, moved away, trashed), or null. Same checks
- * as `writeBlockReason`, plus: a Windows drive isn't a folder you can rename or move.
+ * as `writeBlockReason`, plus: a Windows drive isn't a folder you can rename or move, and a
+ * folder that contains a read-only path can't be changed either.
  */
 export function entryBlockReason(node: NodeSummary | undefined, entry: Pick<FileEntry, 'path' | 'name'>): string | null {
   const base = nodeBlockReason(node)
   if (base || !node) return base
   if (isWindows(node.os) && pathSegments(entry.path).length <= 1) return "A drive can't be changed here."
   const root = readOnlyRoot(node, entry.path)
-  return root ? `${root} is read-only in ${node.name}'s agent config.` : null
+  if (root) return `${root} is read-only in ${node.name}'s agent config.`
+  const inside = readOnlyInside(node, entry.path)
+  return inside ? `${entry.name} contains ${inside}, which is read-only in ${node.name}'s agent config.` : null
 }

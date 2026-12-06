@@ -5,7 +5,7 @@
  */
 import { ApiError, describeError, isApiError } from '../../api/client'
 import { baseName, joinPath, parentPath } from '../../app/paths'
-import { UPLOAD_CHUNK_BYTES, type ConflictMode, type FileEntry, type FinishUploadRequest, type UploadSession } from '../../proto/generated'
+import { UPLOAD_CHUNK_BYTES, type ConflictMode, type FileEntry, type FinishUploadRequest, type ItemResult, type UploadSession } from '../../proto/generated'
 import { notifyFolderChanged } from '../fileops/changes'
 import type { ConflictChoiceMode, ConflictResolver } from '../fileops/conflictTypes'
 import { createConflictPolicy } from '../fileops/conflicts'
@@ -120,6 +120,9 @@ export function startUpload(opts: StartUploadOptions): UploadHandle {
   })
   if (files.length === 0) return { jobId: '', whenIdle: async () => undefined }
 
+  // Bumped by every retry; a run whose number is no longer current doesn't touch the job any more.
+  let generation = 0
+
   // Per-run state, reset by `run`.
   let controller = new AbortController()
   let cancelled = false
@@ -149,7 +152,10 @@ export function startUpload(opts: StartUploadOptions): UploadHandle {
     {
       cancel: () => requestCancel(),
       retry: () => {
-        idle = idle.then(run)
+        // A run that was cancelled may still be winding down: its late `finish('cancelled')` must not
+        // land on the job after this retry set it running, so the new run gets a new generation.
+        const mine = ++generation
+        idle = idle.then(() => run(mine))
       },
     },
   )
@@ -332,11 +338,41 @@ export function startUpload(opts: StartUploadOptions): UploadHandle {
     }
   }
 
+  /**
+   * A repeated finish that comes back `not_found`: the first one may have worked with its answer lost
+   * (the hub forgets the session once it is done). Look at the target; a file of the right size is ours.
+   */
+  async function landedFile(f: FileState): Promise<ItemResult | null> {
+    const path = f.session?.path
+    if (!path) return null
+    try {
+      const found = await api.statEntry(node, path, controller.signal)
+      const modified = f.item.file.lastModified
+      // The agent keeps the file's own modification time; allow for coarse filesystems.
+      const sameTime = !modified || found.mtime_ms === undefined || Math.abs(found.mtime_ms - modified) <= 2000
+      return found.kind === 'file' && found.size === f.size && sameTime ? { source: path, status: 'done', entry: found } : null
+    } catch {
+      return null
+    }
+  }
+
   async function finishFile(f: FileState, id: string) {
     const signal = controller.signal
     let body: FinishUploadRequest = remembered ? { conflict: remembered } : {}
     for (;;) {
-      const r = await withRetry(() => api.finishUpload(id, body, signal))
+      let calls = 0
+      const r = await withRetry(async () => {
+        calls++
+        try {
+          return await api.finishUpload(id, body, signal)
+        } catch (e) {
+          if (calls > 1 && isApiError(e) && e.code === 'not_found' && !signal.aborted) {
+            const landed = await landedFile(f)
+            if (landed) return landed
+          }
+          throw e
+        }
+      })
       if (r.status === 'done') return markDone(f)
       if (r.status === 'skipped') return markSkipped(f)
       if (r.status === 'failed') {
@@ -389,7 +425,7 @@ export function startUpload(opts: StartUploadOptions): UploadHandle {
     }
   }
 
-  async function run() {
+  async function run(token: number) {
     controller = new AbortController()
     cancelled = false
     remembered = null
@@ -429,11 +465,13 @@ export function startUpload(opts: StartUploadOptions): UploadHandle {
         f.session = null
         setSent(f, 0)
       }
+      if (token !== generation) return
       push(true)
       store.finish(jobId, 'cancelled')
       return
     }
 
+    if (token !== generation) return
     push(true)
     const failed = files.filter((f) => f.status === 'failed').length
     const left = files.filter((f) => f.status === 'pending').length
@@ -445,6 +483,6 @@ export function startUpload(opts: StartUploadOptions): UploadHandle {
     }
   }
 
-  let idle: Promise<void> = run()
+  let idle: Promise<void> = run(0)
   return { jobId, whenIdle: () => idle }
 }

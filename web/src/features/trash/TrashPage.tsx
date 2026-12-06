@@ -26,6 +26,14 @@ const keyOf = (node: string, id: string) => `${node}\n${id}`
 const itemError = (e: ErrorBody | undefined, fallback: string) => (e ? describeError(new ApiError(e.code, 0, e.message)) : fallback)
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 
+/** “a.txt”, “b.txt”, “c.txt” and 4 more: the first few names, so a confirmation says what it is about. */
+export function nameList(names: readonly string[], shown = 3): string {
+  const first = names.slice(0, shown).map((n) => `“${n}”`)
+  const more = names.length - first.length
+  if (more > 0) return `${first.join(', ')} and ${more} more`
+  return first.length > 1 ? `${first.slice(0, -1).join(', ')} and ${first.at(-1)}` : (first[0] ?? '')
+}
+
 /** Whether the node's trash can be acted on right now, and if not, why. */
 export function trashBlock(n: NodeTrash): string | null {
   if (!n.online) return 'offline — its trash stays on the node'
@@ -126,14 +134,14 @@ export default function TrashPage() {
     } finally {
       setBusy(false)
     }
-    if (restored > 0) notices.info(`Restored ${plural(restored, 'item', 'items')} to ${plural(restored, 'its', 'their')} original ${restored === 1 ? 'place' : 'places'}.`)
+    if (restored > 0) notices.info(`Restored ${plural(restored, 'item', 'items')} ${restored === 1 ? 'to its original place' : 'to their original places'}.`)
     if (problems.length > 0) notices.error(`Couldn't restore ${plural(problems.length, 'item', 'items')}. ${problems.slice(0, 3).join(' ')}`)
   }
 
   async function purge() {
     const ok = await confirm({
       title: `Delete ${plural(selectedCount, 'item', 'items')} forever?`,
-      body: "This can't be undone. The files are removed from the node's disk.",
+      body: `${nameList([...itemsByNode.values()].flatMap((items) => items.map((i) => i.name)))}. This can't be undone. The files are removed from the node's disk.`,
       confirmLabel: 'Delete forever',
       danger: true,
     })
@@ -165,7 +173,7 @@ export default function TrashPage() {
   async function empty(n: NodeTrash) {
     const ok = await confirm({
       title: `Empty the trash on ${n.node}?`,
-      body: `${plural(n.items.length, 'item', 'items')} will be deleted forever. This can't be undone.`,
+      body: `${plural(n.items.length, 'item', 'items')} will be deleted forever (${nameList(n.items.map((i) => i.name))}). This can't be undone.`,
       confirmLabel: 'Empty trash',
       danger: true,
     })

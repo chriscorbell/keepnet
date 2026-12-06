@@ -81,6 +81,45 @@ describe('UploadDropZone', () => {
     expect(screen.queryByTestId('drop-overlay')).toBeNull()
   })
 
+  it('on a page with nothing to drop on, still stops the browser from opening the file', () => {
+    mount(null)
+    const dt = { types: ['Files'], dropEffect: 'copy' }
+    const over = new Event('dragover', { bubbles: true, cancelable: true })
+    Object.defineProperty(over, 'dataTransfer', { value: dt })
+    window.dispatchEvent(over)
+    expect(over.defaultPrevented).toBe(true)
+    expect(dt.dropEffect).toBe('none')
+    const drop = drag('drop', ['Files'], { items: [], files: [new File(['x'], 'a.txt')] })
+    expect(drop.defaultPrevented).toBe(true)
+    expect(store.getSnapshot()).toHaveLength(0)
+    expect(screen.queryByTestId('drop-overlay')).toBeNull()
+  })
+
+  it('shows a no-drop cursor where drops are refused', () => {
+    mount({ ...target, disabledReason: 'This node is read-only.' })
+    const dt = { types: ['Files'], dropEffect: 'copy' }
+    const over = new Event('dragover', { bubbles: true, cancelable: true })
+    Object.defineProperty(over, 'dataTransfer', { value: dt })
+    window.dispatchEvent(over)
+    expect(dt.dropEffect).toBe('none')
+  })
+
+  it('leaves drags of text alone on pages without a target', () => {
+    mount(null)
+    expect(drag('drop', ['text/plain']).defaultPrevented).toBe(false)
+  })
+
+  it('uploads the readable files and says what it could not read', async () => {
+    mount(target)
+    drag('dragenter', ['Files'])
+    const bad = { isFile: true, isDirectory: false, name: 'locked.bin', file: (_ok: unknown, fail?: (e: unknown) => void) => fail?.(new Error('denied')) }
+    const good = { isFile: true, isDirectory: false, name: 'ok.txt', file: (ok: (f: File) => void) => ok(new File(['x'], 'ok.txt')) }
+    const items = [bad, good].map((entry) => ({ kind: 'file', getAsFile: () => null, webkitGetAsEntry: () => entry }))
+    drag('drop', ['Files'], { items, files: [] })
+    await vi.waitFor(() => expect(store.getSnapshot()).toHaveLength(1))
+    expect(store.getSnapshot()[0]).toMatchObject({ title: 'Uploading ok.txt to photos', itemsTotal: 1 })
+  })
+
   it('explains why a drop is refused, and starts nothing', () => {
     mount({ ...target, disabledReason: 'This node is read-only.' })
     drag('dragenter', ['Files'])

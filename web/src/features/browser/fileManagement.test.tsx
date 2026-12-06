@@ -345,6 +345,35 @@ describe('keyboard shortcuts', () => {
     expect(entries.map((e) => e.path)).toEqual(['/data/docs', '/data/a.png', '/data/b.txt'])
   })
 
+  it('ignores a held-down Delete: only the first press acts', async () => {
+    mockHub()
+    mount()
+    await screen.findAllByTestId('file-row')
+    press('a', { ctrlKey: true })
+    press('Delete', { repeat: true })
+    expect(h.ops.trash).not.toHaveBeenCalled()
+    press('Delete')
+    press('Delete', { repeat: true })
+    expect(h.ops.trash).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not start a second trash or paste while the first is still running', async () => {
+    mockHub()
+    mount()
+    await screen.findAllByTestId('file-row')
+    let finish: () => void = () => undefined
+    h.ops.trash.mockImplementation(() => new Promise<void>((resolve) => (finish = resolve)))
+    press('a', { ctrlKey: true })
+    press('Delete')
+    press('Delete')
+    fireEvent.click(screen.getByTestId('trash'))
+    expect(h.ops.trash).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    press('Delete')
+    expect(h.ops.trash).toHaveBeenCalledTimes(2)
+    finish()
+  })
+
   it('Delete with nothing selected does nothing', async () => {
     mockHub()
     mount()

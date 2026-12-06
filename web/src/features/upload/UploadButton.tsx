@@ -1,10 +1,10 @@
 import { useRef } from 'react'
 import { FileUp, FolderUp, Upload } from 'lucide-react'
 import { Menu } from '../../ui/Menu'
-import { useConflictResolver } from '../fileops/FileOpsProvider'
+import { useConflictResolver, useNotices } from '../fileops/FileOpsProvider'
 import { useTransfers } from '../transfers/TransferProvider'
 import { collectFromFileList } from './traverse'
-import { startUpload } from './uploader'
+import { startCollected } from './start'
 import './upload.css'
 
 export interface UploadButtonProps {
@@ -19,13 +19,15 @@ export interface UploadButtonProps {
 export function UploadButton({ node, dir, disabledReason }: UploadButtonProps) {
   const { store } = useTransfers()
   const resolveConflict = useConflictResolver()
+  const notices = useNotices()
   const filesInput = useRef<HTMLInputElement>(null)
   const folderInput = useRef<HTMLInputElement>(null)
 
   const onPicked = (input: HTMLInputElement) => {
     const items = collectFromFileList(Array.from(input.files ?? []))
     input.value = '' // Picking the same files again must fire change again.
-    if (items.length > 0) startUpload({ node, dir, items, store, resolveConflict })
+    // A folder picker lists files only, so folders with nothing in them don't come along.
+    if (items.length > 0) startCollected({ node, dir, collected: { items, emptyDirs: [], skipped: [] }, store, resolveConflict, notices })
   }
 
   if (disabledReason !== null) {
@@ -34,7 +36,8 @@ export function UploadButton({ node, dir, disabledReason }: UploadButtonProps) {
         type="button"
         className="upload-trigger is-disabled"
         data-testid="upload-button"
-        disabled
+        // Not `disabled`: some browsers show no tooltip on a disabled button.
+        aria-disabled="true"
         title={disabledReason}
         aria-description={disabledReason}
       >

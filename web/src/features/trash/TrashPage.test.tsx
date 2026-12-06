@@ -128,7 +128,7 @@ describe('TrashPage', () => {
     expect(call.body).toEqual({ ids: ['/srv/data/.keepnet-trash/100-a.txt'] })
     expect(changes).toContainEqual({ kind: 'folder', node: 'node-a', dir: '/srv/data/docs' })
     expect(changes).toContainEqual({ kind: 'trash', node: 'node-a' })
-    expect(notices.info.mock.calls[0]![0]).toContain('Restored 1 item')
+    expect(notices.info.mock.calls[0]![0]).toBe('Restored 1 item to its original place.')
     off()
     // The trash notification reloads the list.
     const before = calls.filter((c) => c.url === '/api/v1/trash').length
@@ -165,6 +165,35 @@ describe('TrashPage', () => {
     await waitFor(() => expect(confirm).toHaveBeenCalled())
     expect(confirm.mock.calls[0]![0]).toMatchObject({ danger: true, confirmLabel: 'Delete forever' })
     expect(calls.some((c) => c.url.endsWith('/trash/purge'))).toBe(false)
+  })
+
+  it('says which items go when asking to delete forever, and how many more', async () => {
+    trash = [
+      {
+        node: 'node-a',
+        online: true,
+        writable: true,
+        items: ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt'].map((n) => item(n)),
+      },
+    ]
+    mockHub()
+    confirm.mockResolvedValue(false)
+    render(<TrashPage />)
+    const a = await screen.findByRole('region', { name: 'Trash on node-a' })
+    fireEvent.click(within(a).getByRole('checkbox', { name: 'Select all items on node-a' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete forever' }))
+    await waitFor(() => expect(confirm).toHaveBeenCalled())
+    expect(confirm.mock.calls[0]![0].body).toContain('“a.txt”, “b.txt”, “c.txt” and 2 more')
+  })
+
+  it('uses plural wording when several items are restored', async () => {
+    trash = [{ node: 'node-a', online: true, writable: true, items: ['a.txt', 'b.txt', 'c.txt'].map((n) => item(n)) }]
+    mockHub()
+    render(<TrashPage />)
+    const a = await screen.findByRole('region', { name: 'Trash on node-a' })
+    fireEvent.click(within(a).getByRole('checkbox', { name: 'Select all items on node-a' }))
+    fireEvent.click(await screen.findByRole('button', { name: /Restore/ }))
+    await waitFor(() => expect(notices.info).toHaveBeenCalledWith('Restored 3 items to their original places.'))
   })
 
   it('deletes the selected items forever once confirmed', async () => {

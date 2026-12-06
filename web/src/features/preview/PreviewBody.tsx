@@ -42,15 +42,18 @@ interface Props {
   /** Why `onSave` is missing, as a short phrase. */
   readOnlyReason?: string | null
   onDirtyChange?: ViewerProps['onDirtyChange']
+  /** Unsaved edits are open: keep the viewer mounted even when the node drops, and say why saving is off. */
+  saveBlockedReason?: string | null
+  keepViewer?: boolean
 }
 
 /** Picks and renders the viewer for a file. Folders, special files and failures get the metadata panel. */
-export function PreviewBody({ node, entry, info, capabilities, offline, onSave, readOnlyReason, onDirtyChange }: Props) {
+export function PreviewBody({ node, entry, info, capabilities, offline, onSave, readOnlyReason, onDirtyChange, saveBlockedReason, keepViewer = false }: Props) {
   if (entry.kind === 'dir') return <MetadataPanel node={node} entry={entry} offline={offline} />
   if (entry.kind === 'other') {
     return <MetadataPanel node={node} entry={entry} message="This isn’t a regular file, so there’s nothing to preview." offline={offline} />
   }
-  if (offline) {
+  if (offline && !keepViewer) {
     return <MetadataPanel node={node} entry={entry} message="This node is offline, so previews aren’t available." offline />
   }
   if (info.status === 'idle' || info.status === 'loading' || (info.status === 'ready' && chooseViewer(info.info) !== 'metadata' && capabilities.status !== 'ready' && capabilities.status !== 'error')) {
@@ -76,7 +79,7 @@ export function PreviewBody({ node, entry, info, capabilities, offline, onSave, 
     return <MetadataPanel node={node} entry={entry} tone="error" message="Couldn’t load this hub’s preview settings." />
   }
 
-  const props: ViewerProps = { node, entry, info: data, capabilities: caps, src: viewerSrc(node, entry, data), onSave, readOnlyReason, onDirtyChange }
+  const props: ViewerProps = { node, entry, info: data, capabilities: caps, src: viewerSrc(node, entry, data), onSave, readOnlyReason, onDirtyChange, saveBlockedReason }
   const reason = viewer === 'pdf' && data.kind === 'office' ? disabledReason(caps, 'office') : null
   if (reason) return <MetadataPanel node={node} entry={entry} message={reason} />
   const fallback = <MetadataPanel node={node} entry={entry} tone="error" message="Couldn’t load the viewer. Reload the page and try again." />

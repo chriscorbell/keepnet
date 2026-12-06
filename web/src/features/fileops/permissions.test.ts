@@ -58,6 +58,24 @@ describe('entryBlockReason', () => {
     expect(entryBlockReason(testNode({ online: false }), entry('a.txt'))).toBe('node-a is offline.')
   })
 
+  it('refuses a folder that contains a read-only path, by whole segments', () => {
+    const node = testNode({ read_only_paths: ['/srv/data/backup/2024'] })
+    const reason = "data contains /srv/data/backup/2024, which is read-only in node-a's agent config."
+    expect(entryBlockReason(node, entry('data', { kind: 'dir' }, '/srv'))).toBe(reason)
+    expect(entryBlockReason(node, entry('backup', { kind: 'dir' }, '/srv/data'))).toContain('contains /srv/data/backup/2024')
+    expect(entryBlockReason(node, entry('backup-old', { kind: 'dir' }, '/srv/data'))).toBeNull()
+    expect(entryBlockReason(node, entry('other', { kind: 'dir' }, '/srv'))).toBeNull()
+    expect(entryBlockReason(node, entry('2024', { kind: 'dir' }, '/srv/data/backup'))).toBe(
+      "/srv/data/backup/2024 is read-only in node-a's agent config.",
+    )
+  })
+
+  it('ignores case in the contained read-only path on macOS and Windows only', () => {
+    const paths = ['/Users/me/Archive/old']
+    expect(entryBlockReason(testNode({ os: 'macos', read_only_paths: paths }), entry('ARCHIVE', { kind: 'dir' }, '/users/me'))).toContain('contains')
+    expect(entryBlockReason(testNode({ os: 'linux', read_only_paths: paths }), entry('ARCHIVE', { kind: 'dir' }, '/users/me'))).toBeNull()
+  })
+
   it("won't rename or move a Windows drive", () => {
     expect(entryBlockReason(testNode({ os: 'windows' }), entry('C:', { kind: 'dir' }, ''))).toBe("A drive can't be changed here.")
   })

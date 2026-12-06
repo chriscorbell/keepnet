@@ -197,7 +197,7 @@ export default function AuditPage() {
         )
       )}
       {more && (
-        <Button className="activity-more" disabled={loadingMore} onClick={() => void loadMore()}>
+        <Button className="activity-more" disabled={loadingMore || loading} onClick={() => void loadMore()}>
           {loadingMore ? 'Loading…' : 'Load more'}
         </Button>
       )}

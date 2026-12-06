@@ -19,7 +19,9 @@ export const PAGE_SIZE = 50
 export const GROUP_LABEL: Record<ActionGroup, string> = {
   all: 'All activity',
   file: 'File changes',
-  trash: 'Trash',
+  // The hub filters by one exact action or one prefix: `trash.` covers emptying and automatic purges.
+  // Trashing, restoring and permanent deletes of single items are `file.*`, under "File changes".
+  trash: 'Trash emptied',
   auth: 'Sign-ins',
   node: 'Nodes',
 }

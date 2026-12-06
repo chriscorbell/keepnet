@@ -2,10 +2,10 @@ import { useEffect, useEffectEvent, useState } from 'react'
 import { Ban, Upload } from 'lucide-react'
 import { baseName } from '../../app/paths'
 import { isInternalDrag } from '../fileops/dnd'
-import { useConflictResolver } from '../fileops/FileOpsProvider'
+import { useConflictResolver, useNotices } from '../fileops/FileOpsProvider'
 import { useTransfers } from '../transfers/TransferProvider'
-import { collectFromDataTransfer } from './traverse'
-import { startUpload } from './uploader'
+import { startCollected } from './start'
+import { gatherFromDataTransfer } from './traverse'
 import './upload.css'
 
 export interface UploadTarget {
@@ -24,42 +24,45 @@ function isFileDrag(dt: DataTransfer | null): boolean {
 export function UploadDropZone({ target }: { target: UploadTarget | null }) {
   const { store } = useTransfers()
   const resolveConflict = useConflictResolver()
+  const notices = useNotices()
   const [dragging, setDragging] = useState(false)
 
   const onDrop = useEffectEvent((e: DragEvent) => {
     if (!target || target.disabledReason !== null || !e.dataTransfer) return
     // Read every dropped item now: the browser empties the DataTransfer when this handler returns.
-    const collected = collectFromDataTransfer(e.dataTransfer)
+    const gathered = gatherFromDataTransfer(e.dataTransfer)
     const { node, dir } = target
-    void collected.then(
-      (items) => {
-        if (items.length > 0) startUpload({ node, dir, items, store, resolveConflict })
-      },
-      () => undefined,
+    void gathered.then(
+      (collected) => startCollected({ node, dir, collected, store, resolveConflict, notices }),
+      () => notices.error("Couldn't read what was dropped. Try again, or use the Upload button."),
     )
   })
 
-  const active = target !== null
+  // Whether a drop here would be accepted; read by the window listeners without re-adding them.
+  const accepting = useEffectEvent(() => target !== null && target.disabledReason === null)
+  const hasTarget = useEffectEvent(() => target !== null)
+
+  // The listeners live on every page: a file dropped where nothing takes it must not make the
+  // browser navigate to it (and leave the app).
   useEffect(() => {
-    if (!active) return
     let depth = 0
     const reset = () => {
       depth = 0
       setDragging(false)
     }
     const enter = (e: DragEvent) => {
-      if (!isFileDrag(e.dataTransfer)) return
+      if (!isFileDrag(e.dataTransfer) || !hasTarget()) return
       e.preventDefault()
       depth++
       setDragging(true)
     }
     const over = (e: DragEvent) => {
       if (!isFileDrag(e.dataTransfer)) return
-      e.preventDefault() // Required for the drop to be allowed.
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+      e.preventDefault() // Required for the drop to be allowed (and, when refused, to stop the browser opening the file).
+      if (e.dataTransfer) e.dataTransfer.dropEffect = accepting() ? 'copy' : 'none'
     }
     const leave = (e: DragEvent) => {
-      if (!isFileDrag(e.dataTransfer)) return
+      if (!isFileDrag(e.dataTransfer) || !hasTarget()) return
       depth = Math.max(0, depth - 1)
       if (depth === 0) setDragging(false)
     }
@@ -82,7 +85,7 @@ export function UploadDropZone({ target }: { target: UploadTarget | null }) {
       window.removeEventListener('dragend', reset)
       reset()
     }
-  }, [active])
+  }, [])
 
   if (!target || !dragging) return null
   const refused = target.disabledReason !== null

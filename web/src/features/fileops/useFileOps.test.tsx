@@ -9,6 +9,7 @@ import type { JobControls, JobInit, JobUpdate, TransferStore } from '../transfer
 import * as api from './api'
 import { subscribeChanges, type Change } from './changes'
 import { clearClipboard, copyToClipboard, cutToClipboard, getClipboard } from './clipboard'
+import { registerUnsavedEdit } from '../../app/unsaved'
 import { FileOpsProvider } from './FileOpsProvider'
 import { useFileOps } from './useFileOps'
 
@@ -200,6 +201,51 @@ describe('transfer', () => {
     // The panel's store marks the job cancelled itself; the operation doesn't finish it again.
     expect(jobs[0]!.finished).toBeNull()
   })
+
+  it('a cancel from the panel takes an open conflict dialog away', async () => {
+    vi.mocked(api.copy).mockImplementation(async (_n, body) => batch(conflictOn(body.sources[0]!)))
+    const ops = setup()
+    let finished: Promise<void>
+    act(() => {
+      finished = ops.current.transfer('copy', 'node-a', [a, b], '/srv/dest')
+    })
+    await screen.findByRole('dialog')
+    act(() => jobs[0]!.controls.cancel())
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await act(() => finished)
+    expect(api.copy).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not offer Replace when copying an item into its own folder', async () => {
+    vi.mocked(api.copy).mockImplementation(async (_n, body) => ({
+      node: 'node-a',
+      results: [{ source: body.sources[0]!, status: 'conflict', existing: a }],
+    }))
+    const ops = setup()
+    act(() => void ops.current.transfer('copy', 'node-a', [a], '/srv/src'))
+    await screen.findByRole('dialog')
+    expect(screen.queryByRole('button', { name: 'Replace' })).toBeNull()
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Cancel' }))
+  })
+
+  it('asks before moving the file that is open with unsaved edits, and stops on no', async () => {
+    vi.mocked(api.move).mockResolvedValue(batch(done(a.path)))
+    const off = registerUnsavedEdit({ node: 'node-a', path: a.path, name: a.name })
+    try {
+      const ops = setup()
+      let finished: Promise<void>
+      act(() => {
+        finished = ops.current.transfer('move', 'node-a', [a], '/srv/dest')
+      })
+      await screen.findByRole('dialog', { name: 'Discard unsaved changes?' })
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Cancel' }))
+      await act(() => finished)
+      expect(api.move).not.toHaveBeenCalled()
+      expect(jobs).toHaveLength(0)
+    } finally {
+      off()
+    }
+  })
 })
 
 describe('paste', () => {
@@ -241,6 +287,37 @@ describe('paste', () => {
 })
 
 describe('trash', () => {
+  it('asks before trashing the file that is open with unsaved edits', async () => {
+    vi.mocked(api.trash).mockResolvedValue(batch(done(a.path)))
+    const off = registerUnsavedEdit({ node: 'node-a', path: a.path, name: a.name })
+    try {
+      const ops = setup()
+      let finished: Promise<void>
+      act(() => {
+        finished = ops.current.trash('node-a', [a])
+      })
+      await screen.findByRole('dialog', { name: 'Discard unsaved changes?' })
+      expect(api.trash).not.toHaveBeenCalled()
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Discard changes' }))
+      await act(() => finished)
+      expect(api.trash).toHaveBeenCalledTimes(1)
+    } finally {
+      off()
+    }
+  })
+
+  it('does not ask for a different file', async () => {
+    vi.mocked(api.trash).mockResolvedValue(batch(done(b.path)))
+    const off = registerUnsavedEdit({ node: 'node-a', path: a.path, name: a.name })
+    try {
+      const ops = setup()
+      await act(() => ops.current.trash('node-a', [b]))
+      expect(api.trash).toHaveBeenCalledTimes(1)
+    } finally {
+      off()
+    }
+  })
+
   it('trashes in one request, tells the user and refreshes folder and trash', async () => {
     vi.mocked(api.trash).mockResolvedValue(batch(done(a.path), done(b.path)))
     const ops = setup()

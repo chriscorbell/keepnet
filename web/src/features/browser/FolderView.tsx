@@ -14,6 +14,7 @@ import { describeError } from '../../api/client'
 import { browseHref, rawHref } from '../../api/urls'
 import { navigate } from '../../app/location'
 import { parentPath } from '../../app/paths'
+import { confirmDiscardEdits, editWithin } from '../../app/unsaved'
 import type { FileEntry, NodeSummary } from '../../proto/generated'
 import { EmptyState } from '../../ui/EmptyState'
 import { usePhone } from '../../ui/hooks'
@@ -183,6 +184,12 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         focusList()
         return true
       }
+      // Renaming the file that is open in the editor with unsaved changes would lose them.
+      if (editWithin(node, [entry]) && !(await confirmDiscardEdits())) {
+        setRename(null)
+        focusList()
+        return true
+      }
       try {
         const renamed = await fileOps.rename(node, entry, name)
         setRename(null)
@@ -216,15 +223,31 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     }
   }
 
+  // A second press of the same action while one is still running (a held key, a double click)
+  // must not start it again.
+  const running = useRef(new Set<string>())
+  const once = (action: string, work: () => Promise<unknown>) => {
+    if (running.current.has(action)) return
+    running.current.add(action)
+    void work()
+      .catch(() => undefined)
+      .finally(() => running.current.delete(action))
+  }
+
   const trash = () => {
     if (selection.length === 0) return
     if (selectionReason) notices.error(selectionReason)
-    else void fileOps.trash(node, selection).catch(() => undefined)
+    else once('trash', () => fileOps.trash(node, selection))
   }
   const cut = () => {
     if (selection.length === 0) return
-    if (selectionReason) notices.error(selectionReason)
-    else clipboard.cut(node, path, selection)
+    if (selectionReason) {
+      notices.error(selectionReason)
+      return
+    }
+    // The cut file is meant to go somewhere else: if it is open with unsaved edits, ask now.
+    if (!editWithin(node, selection)) clipboard.cut(node, path, selection)
+    else once('cut', async () => (await confirmDiscardEdits()) && clipboard.cut(node, path, selection))
   }
   const copy = () => {
     if (selection.length === 0) return
@@ -234,7 +257,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const paste = () => {
     if (writeReason) notices.error(writeReason)
     else if (!decision.ok) (clipboard.clip ? notices.error : notices.info)(decision.reason)
-    else void fileOps.paste({ node, dir: path }).catch(() => undefined)
+    else once('paste', () => fileOps.paste({ node, dir: path }))
   }
 
   /** The entry F2 renames: the one under the keyboard cursor, or a lone selected one. */
@@ -333,6 +356,11 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     const plain = !e.ctrlKey && !e.metaKey && !e.altKey
 
     const action = inScope ? fileShortcut(e, isApplePlatform()) : null
+    // A held key repeats: acting again would trash whatever is selected by then, or paste twice.
+    if (action && e.repeat) {
+      e.preventDefault()
+      return
+    }
     if (action && runShortcut(action)) {
       e.preventDefault()
       return
