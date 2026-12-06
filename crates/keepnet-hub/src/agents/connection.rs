@@ -153,12 +153,30 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
             .optional()
         })
         .await;
-    if !matches!(still_valid, Ok(Some(true))) {
-        state.agents.unregister(&node.id, conn_id);
-        handle.close_pending();
-        handle.cancel.cancel();
-        send_revoked(&mut sink).await;
-        return;
+    match still_valid {
+        Ok(Some(true)) => {}
+        Ok(_) => {
+            state.agents.unregister(&node.id, conn_id);
+            handle.close_pending();
+            handle.cancel.cancel();
+            send_revoked(&mut sink).await;
+            return;
+        }
+        Err(e) => {
+            // A transient database error is not a revocation: close with
+            // 1011 so the agent reconnects with normal backoff.
+            tracing::warn!(node = %node.name, "re-checking the node failed: {e}");
+            state.agents.unregister(&node.id, conn_id);
+            handle.close_pending();
+            handle.cancel.cancel();
+            let _ = sink
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1011,
+                    reason: "internal error".into(),
+                })))
+                .await;
+            return;
+        }
     }
     tracing::info!(node = %node.name, conn = conn_id, "agent connected");
 

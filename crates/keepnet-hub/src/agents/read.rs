@@ -109,6 +109,10 @@ pub struct RelayBody {
     cancelled: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
     idle: Option<Pin<Box<Sleep>>>,
     idle_for: Duration,
+    /// The last poll returned `Pending` on the upload. While false, the
+    /// reader (browser) was the slow side, so the idle clock restarts on the
+    /// next poll: it measures only how long the agent is silent.
+    waiting: bool,
 }
 
 impl RelayBody {
@@ -136,6 +140,8 @@ impl RelayBody {
             cancelled: Some(Box::pin(connection.cancelled_owned())),
             idle: Some(Box::pin(tokio::time::sleep(idle_for))),
             idle_for,
+            // Counting from creation: the first chunk is owed by the agent.
+            waiting: true,
         }
     }
 
@@ -148,6 +154,7 @@ impl RelayBody {
             cancelled: None,
             idle: None,
             idle_for: RELAY_IDLE,
+            waiting: false,
         }
     }
 
@@ -202,9 +209,18 @@ impl Stream for RelayBody {
                 "the agent disconnected during the transfer",
             ))));
         }
+        if !this.waiting
+            && let Some(idle) = this.idle.as_mut()
+        {
+            // The reader is back after a pause of its own; only time spent
+            // waiting on the agent counts toward the stall timeout.
+            idle.as_mut()
+                .reset(tokio::time::Instant::now() + this.idle_for);
+        }
         loop {
             match Pin::new(&mut *inner).poll_next(cx) {
                 Poll::Pending => {
+                    this.waiting = true;
                     if let Some(idle) = this.idle.as_mut()
                         && idle.as_mut().poll(cx).is_ready()
                     {
@@ -217,6 +233,7 @@ impl Stream for RelayBody {
                     return Poll::Pending;
                 }
                 Poll::Ready(Some(Ok(mut chunk))) => {
+                    this.waiting = false;
                     if chunk.is_empty() {
                         continue;
                     }
@@ -292,6 +309,35 @@ mod tests {
         let err = b.next().await.unwrap().unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(done.await.is_err(), "the POST handler sees 410");
+    }
+
+    #[tokio::test]
+    async fn a_paused_reader_does_not_trip_the_stall_timeout() {
+        // The browser stops reading for longer than the idle limit (paused
+        // video); the agent then sends promptly once reading resumes.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let (d, done) = delivery(Body::from_stream(stream));
+        let mut b = RelayBody::build(
+            d,
+            10,
+            None,
+            CancellationToken::new(),
+            Duration::from_millis(50),
+        );
+        tx.send(Ok(Bytes::from_static(b"hello"))).await.unwrap();
+        assert_eq!(b.next().await.unwrap().unwrap(), "hello");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            tx.send(Ok(Bytes::from_static(b"world"))).await.unwrap();
+        });
+        assert_eq!(b.next().await.unwrap().unwrap(), "world");
+        assert!(b.next().await.is_none());
+        sender.await.unwrap();
+        assert!(done.await.is_ok(), "the POST handler sees 204");
     }
 
     #[tokio::test]
