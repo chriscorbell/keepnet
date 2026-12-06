@@ -52,9 +52,11 @@ pub enum AgentRequest {
     /// most [`super::hash::TREE_CHUNK_ENTRIES`] entries each, an empty
     /// keepalive frame at least every 15 s while the walk is silent).
     /// Pre-order: the item itself first (`rel: ""`), every folder before
-    /// its children. `path` itself is followed if it is a symlink (like
-    /// `stat`), links below it are reported and never followed. A folder
-    /// that can't be listed is reported with `error` and the walk goes on.
+    /// its children. Symlinks are never followed, `path` itself included:
+    /// a link is reported (`is_symlink`, kind `other`) without children,
+    /// because links aren't copied between nodes. A folder that can't be
+    /// listed is reported with `error` and the walk goes on; a `path` that
+    /// doesn't exist fails the request (`not_found`).
     Tree { path: String },
 }
 
