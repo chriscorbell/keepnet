@@ -7,7 +7,7 @@ use crate::ops::volumes::PSEUDO_FS;
 use crate::paths::Flavor;
 use keepnet_proto::agent::index::{ExcludedMount, ExclusionReason, IndexSettings, NetworkMount};
 use keepnet_proto::ignore::{DEFAULT_IGNORE, IgnoreRules};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// What kind of filesystem a mount point holds, as far as indexing cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,6 +450,44 @@ impl Scope {
         self.rules.is_ignored(wire, is_dir)
     }
 
+    /// The mount points below a root that the walk leaves out.
+    pub fn excluded_points(&self) -> BTreeSet<String> {
+        self.excluded.keys().cloned().collect()
+    }
+
+    /// True when a change at `wire` could matter to the index, without knowing
+    /// whether it is a folder or a file (it may be gone already): inside a
+    /// root, not below an excluded mount, no ignored folder on the way down,
+    /// and not ignored both as a file and as a folder. Used to drop watcher
+    /// events and removals of ignored paths (`node_modules`, `.git`).
+    pub fn relevant(&self, wire: &str) -> bool {
+        let Some(root) = self.root_of(wire) else {
+            return false;
+        };
+        if !self.excluded.is_empty()
+            && self
+                .excluded
+                .keys()
+                .any(|m| m != wire && is_within(m, wire))
+        {
+            return false;
+        }
+        if wire != root {
+            let mut pos = if root == "/" { 1 } else { root.len() + 1 };
+            while let Some(i) = wire[pos..].find('/') {
+                let end = pos + i;
+                if self.is_ignored(&wire[..end], true) {
+                    return false;
+                }
+                pos = end + 1;
+            }
+            if self.is_ignored(wire, true) && self.is_ignored(wire, false) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The root that contains `wire`.
     pub fn root_of(&self, wire: &str) -> Option<&str> {
         self.roots
@@ -856,5 +894,44 @@ garbage line
         assert!(is_within("/a", "/a/b"));
         assert!(!is_within("/a", "/ab"));
         assert!(!is_within("/a/b", "/a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relevance_ignores_ignored_and_excluded_paths_without_knowing_the_kind() {
+        let settings = IndexSettings {
+            ignore: vec!["node_modules/".into(), "*.tmp".into(), ".git/".into()],
+            network_mounts: vec![],
+        };
+        let mounts = vec![Mount {
+            mount_point: "/srv/data/scratch".into(),
+            fs_type: "tmpfs".into(),
+            kind: MountKind::Pseudo,
+        }];
+        let sc = Scope::build(ScopeSpec {
+            flavor: Flavor::Unix,
+            configured_roots: &["/srv/data".to_string()],
+            mounts,
+            settings: &settings,
+            home: None,
+        });
+        assert!(sc.relevant("/srv/data"));
+        assert!(sc.relevant("/srv/data/docs/a.txt"));
+        // Below an ignored folder, or ignored as both a file and a folder.
+        assert!(!sc.relevant("/srv/data/app/node_modules/pkg/i.js"));
+        assert!(!sc.relevant("/srv/data/app/.git/objects/ab"));
+        assert!(!sc.relevant("/srv/data/x.tmp"));
+        // `node_modules/` only ignores folders: a file of that name counts.
+        assert!(sc.relevant("/srv/data/app/node_modules"));
+        // The mount point itself matters (it may disappear); what is below
+        // it, and anything outside the roots, doesn't.
+        assert!(sc.relevant("/srv/data/scratch"));
+        assert!(!sc.relevant("/srv/data/scratch/f"));
+        assert!(!sc.relevant("/srv/other/f"));
+        assert!(!sc.relevant("/srv"));
+        assert_eq!(
+            sc.excluded_points().into_iter().collect::<Vec<_>>(),
+            ["/srv/data/scratch"]
+        );
     }
 }

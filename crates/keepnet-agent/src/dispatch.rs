@@ -155,9 +155,11 @@ async fn index_request(ctx: &Ctx, out: &Out, id: u64, request: IndexRequest) {
             respond(out, id, false, result).await;
         }
         IndexRequest::DirStamps => {
-            let rx = ctx.index.dir_stamps();
+            let (rx, done) = ctx.index.dir_stamps();
             let keepalive = Duration::from_secs(DIR_STAMPS_KEEPALIVE_SECS / 2);
-            forward_stamps(out, id, rx, keepalive).await;
+            if forward_stamps(out, id, rx, keepalive).await {
+                ctx.index.stamps_delivered(&done);
+            }
         }
     }
 }
@@ -177,13 +179,14 @@ fn validate_dirs(dirs: &[String]) -> Result<Vec<String>, ErrorBody> {
 
 /// Sends the stamp chunks arriving on `rx` as `DirStamps` responses (`more`
 /// on all but the last). While the walk is silent for `keepalive`, an empty
-/// chunk goes out so the hub's per-frame timeout doesn't fire.
+/// chunk goes out so the hub's per-frame timeout doesn't fire. True when the
+/// final chunk went out.
 async fn forward_stamps(
     out: &Out,
     id: u64,
     mut rx: mpsc::Receiver<Vec<DirStamp>>,
     keepalive: Duration,
-) {
+) -> bool {
     let chunk = |stamps| Ok(AgentResponse::Index(IndexResponse::DirStamps { stamps }));
     // Hold one chunk back so the final one can carry `more: false`.
     let mut pending: Option<Vec<DirStamp>> = None;
@@ -193,19 +196,19 @@ async fn forward_stamps(
                 if let Some(prev) = pending.replace(c)
                     && !respond(out, id, true, chunk(prev)).await
                 {
-                    return;
+                    return false;
                 }
             }
             Ok(None) => break,
             Err(_) => {
                 let c = pending.take().unwrap_or_default();
                 if !respond(out, id, true, chunk(c)).await {
-                    return;
+                    return false;
                 }
             }
         }
     }
-    respond(out, id, false, chunk(pending.unwrap_or_default())).await;
+    respond(out, id, false, chunk(pending.unwrap_or_default())).await
 }
 
 async fn list_dir(out: &Out, id: u64, path: String) {
@@ -384,6 +387,29 @@ mod tests {
         forward_stamps(&out, 10, rx, Duration::from_millis(30)).await;
         let f = decode(out_rx.recv().await.unwrap());
         assert!(!f.more && stamps_of(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stamps_report_whether_every_chunk_was_delivered() {
+        let stamp = |p: &str| DirStamp {
+            path: p.into(),
+            mtime_ms: Some(1),
+        };
+        // The connection is gone before the last chunk can be sent.
+        let (out, out_rx) = mpsc::channel(16);
+        drop(out_rx);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(vec![stamp("/a")]).await.unwrap();
+        drop(tx);
+        assert!(!forward_stamps(&out, 1, rx, Duration::from_millis(30)).await);
+        // All of it went out.
+        let (out, mut out_rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(vec![stamp("/a")]).await.unwrap();
+        tx.send(vec![stamp("/b")]).await.unwrap();
+        drop(tx);
+        assert!(forward_stamps(&out, 2, rx, Duration::from_millis(30)).await);
+        assert!(out_rx.recv().await.is_some());
     }
 
     #[test]

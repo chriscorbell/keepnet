@@ -48,6 +48,11 @@ pub struct IndexState {
     /// index may be half built, so the next start must walk again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built_with: Option<BuiltWith>,
+    /// Every root the hub's index may hold rows for: the roots of the last
+    /// complete walk, plus those of walks started since. A root that left
+    /// this list's current set is emptied by the next walk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexed_roots: Vec<String>,
 }
 
 /// Where the state file lives for a given config path.
@@ -111,6 +116,7 @@ mod tests {
             built_with: Some(BuiltWith::new(&["/srv/data".into()], &settings)),
             settings: Some(settings),
             last_full_scan_ms: Some(1_700_000_000_000),
+            indexed_roots: vec!["/srv/data".into()],
         }
     }
 

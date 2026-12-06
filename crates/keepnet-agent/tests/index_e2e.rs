@@ -703,3 +703,200 @@ async fn new_settings_trigger_rescans() {
         "{changes:?}"
     );
 }
+
+#[tokio::test]
+async fn a_folder_deleted_and_recreated_in_one_debounce_window_is_watched_again() {
+    let mut env = setup(small_tree).await;
+    let mut mirror = Mirror::new();
+    let ignore = ["node_modules"];
+    first_sync(&mut env, &mut mirror, &ignore).await;
+    let root = env.root.clone();
+
+    // Gone and back before the agent looks: the kernel's watch on the old
+    // folder died with it.
+    std::fs::remove_dir_all(root.join("docs")).unwrap();
+    std::fs::create_dir(root.join("docs")).unwrap();
+    write(&root.join("docs/fresh.txt"), b"fresh");
+    converge(&mut env, &mut mirror, &ignore).await;
+    // A file created in the new folder later needs that folder's new watch.
+    write(&root.join("docs/late.txt"), b"late and longer");
+    converge(&mut env, &mut mirror, &ignore).await;
+    assert!(mirror.under(&root).contains_key("docs/late.txt"));
+    // The same for a folder that is replaced by moving another one over it.
+    write(&env.sb.dir.path().join("swap/s.txt"), b"s");
+    std::fs::remove_dir_all(root.join("empty")).unwrap();
+    std::fs::rename(env.sb.dir.path().join("swap"), root.join("empty")).unwrap();
+    converge(&mut env, &mut mirror, &ignore).await;
+    write(&root.join("empty/after-swap.txt"), b"after");
+    converge(&mut env, &mut mirror, &ignore).await;
+}
+
+#[tokio::test]
+async fn a_change_during_a_stalled_walk_is_not_overwritten_by_an_older_listing() {
+    // 30 folders of 1000 files: the walk fills the window and stalls, holding
+    // listings it has already read.
+    let mut env = setup(|root| {
+        for d in 0..30 {
+            for f in 0..1000 {
+                write(&root.join(format!("d{d:02}/f{f:04}")), b"x");
+            }
+        }
+    })
+    .await;
+    let (_, mode) = env.conn.index_start(settings(&[]), None).await;
+    assert_eq!(mode, IndexSyncMode::Full);
+    let first = env.conn.batches_within(Duration::from_millis(2500)).await;
+    assert_eq!(first.len(), INDEX_WINDOW, "the walk should be stalled");
+    let mut mirror = Mirror::new();
+    for b in &first {
+        mirror.apply(b);
+    }
+    // Change a file in every folder the hub hasn't been sent yet. Some of
+    // those the walker has read already (it is waiting to hand them over),
+    // the rest it reads later; all must end up current at the hub.
+    let sent: std::collections::BTreeSet<String> = mirror.listed.keys().cloned().collect();
+    let mut changed = 0;
+    for d in 0..30 {
+        let dir = env.root.join(format!("d{d:02}"));
+        if !sent.contains(&s(&dir)) {
+            write(&dir.join("f0000"), b"changed to something much longer");
+            changed += 1;
+        }
+    }
+    assert!(changed >= 10, "{changed}");
+    // Long enough for the debounce round to run while the walk is still stalled.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    env.conn.ack(INDEX_WINDOW as u64);
+    converge(&mut env, &mut mirror, &[]).await;
+    assert!(mirror.gaps.is_empty(), "{:?}", mirror.gaps);
+}
+
+#[tokio::test]
+async fn a_reconnect_during_a_full_walk_resumes_it_from_the_journal() {
+    let mut env = setup(|root| {
+        for d in 0..20 {
+            for f in 0..1000 {
+                write(&root.join(format!("d{d:02}/f{f:04}")), b"x");
+            }
+        }
+    })
+    .await;
+    let (epoch, mode) = env.conn.index_start(settings(&[]), None).await;
+    assert_eq!(mode, IndexSyncMode::Full);
+    let first = env.conn.batches_within(Duration::from_millis(2500)).await;
+    assert_eq!(first.len(), INDEX_WINDOW);
+    let mut mirror = Mirror::new();
+    for b in first.iter().take(3) {
+        mirror.apply(b);
+    }
+
+    // The hub applied three batches and the connection dropped mid-walk.
+    env.conn.send(ToAgent::Drop);
+    let mut conn = env.hub.accept().await;
+    let cursor = IndexCursor {
+        epoch: epoch.clone(),
+        seq: 3,
+    };
+    let (again, mode) = conn.index_start(settings(&[]), Some(cursor)).await;
+    assert_eq!(
+        (again.as_str(), mode),
+        (epoch.as_str(), IndexSyncMode::Journal),
+        "the walk goes on under the same epoch"
+    );
+    env.conn = conn;
+    converge(&mut env, &mut mirror, &[]).await;
+    assert!(mirror.gaps.is_empty(), "{:?}", mirror.gaps);
+    assert_eq!(mirror.cursor.as_ref().unwrap().0, epoch);
+}
+
+#[tokio::test]
+async fn a_root_that_is_no_longer_configured_is_removed_from_the_index() {
+    let mut env = setup_with(small_tree, |cfg| {
+        let second = Path::new(&cfg.index.roots[0])
+            .parent()
+            .unwrap()
+            .join("tree2");
+        write(&second.join("old/kept.txt"), b"x");
+        cfg.index.roots.push(s(&second));
+    })
+    .await;
+    let second = env.root.parent().unwrap().join("tree2");
+    let mut mirror = Mirror::new();
+    let ignore = ["node_modules"];
+    first_sync(&mut env, &mut mirror, &ignore).await;
+    assert!(
+        mirror
+            .entries
+            .contains_key(&s(&second.join("old/kept.txt")))
+    );
+    let cursor = mirror
+        .cursor
+        .clone()
+        .map(|(epoch, seq)| IndexCursor { epoch, seq });
+
+    // The owner drops the second root from the config and restarts the agent.
+    env.agent.take().unwrap().stop().await;
+    let mut cfg = AgentConfig::load(&env.sb.config_path()).unwrap();
+    cfg.index.roots = vec![s(&env.root)];
+    cfg.save(&env.sb.config_path()).unwrap();
+    env.agent = Some(spawn_agent(&env.sb));
+    let mut conn = env.hub.accept().await;
+    let (_, mode) = conn.index_start(settings(&ignore), cursor).await;
+    assert_eq!(mode, IndexSyncMode::Full, "different roots, different walk");
+    env.conn = conn;
+    let ok = env
+        .conn
+        .sync_until(&mut mirror, WAIT, |m, st| {
+            !m.entries.keys().any(|k| k.starts_with(&s(&second)))
+                && st.is_some_and(|s| s.phase == IndexPhase::Watching)
+        })
+        .await;
+    assert!(ok, "the dropped root is still in the index");
+    converge(&mut env, &mut mirror, &ignore).await;
+}
+
+#[tokio::test]
+async fn a_reconcile_the_hub_never_carried_out_is_asked_for_again() {
+    let mut env = setup(small_tree).await;
+    let mut mirror = Mirror::new();
+    let ignore = ["node_modules"];
+    first_sync(&mut env, &mut mirror, &ignore).await;
+    let cursor = mirror
+        .cursor
+        .clone()
+        .map(|(epoch, seq)| IndexCursor { epoch, seq });
+    env.agent.take().unwrap().stop().await;
+    env.agent = Some(spawn_agent(&env.sb));
+    let mut conn = env.hub.accept().await;
+    let (epoch, mode) = conn.index_start(settings(&ignore), cursor).await;
+    assert_eq!(mode, IndexSyncMode::Reconcile);
+
+    // The connection drops before the hub asked for the folder stamps. The
+    // hub's cursor now names this epoch: that must not read as "in sync".
+    conn.send(ToAgent::Drop);
+    let mut conn = env.hub.accept().await;
+    let here = IndexCursor {
+        epoch: epoch.clone(),
+        seq: 0,
+    };
+    let (epoch2, mode) = conn
+        .index_start(settings(&ignore), Some(here.clone()))
+        .await;
+    assert_eq!(
+        (epoch2.as_str(), mode),
+        (epoch.as_str(), IndexSyncMode::Reconcile)
+    );
+
+    // The stamps arrive in full: the reconcile is under the hub's control.
+    let id = conn.start(AgentRequest::Index(IndexRequest::DirStamps));
+    let frames = conn.collect(id).await;
+    assert!(!frames.last().unwrap().more);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    conn.send(ToAgent::Drop);
+    let mut conn = env.hub.accept().await;
+    let (epoch3, mode) = conn.index_start(settings(&ignore), Some(here)).await;
+    assert_eq!(
+        (epoch3.as_str(), mode),
+        (epoch.as_str(), IndexSyncMode::Journal)
+    );
+}

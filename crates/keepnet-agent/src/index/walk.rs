@@ -141,6 +141,9 @@ enum Folder {
     Gone,
     /// It exists but couldn't be read; its old rows are left alone.
     Unreadable,
+    /// A symbolic link where a folder was expected: an entry like any other,
+    /// never descended.
+    Link,
 }
 
 pub struct Walk<'a> {
@@ -195,18 +198,33 @@ impl Walk<'_> {
         }
     }
 
+    /// The metadata of a folder the walk is about to read. Only a configured
+    /// root may be reached through a link; anything else that turns out to be
+    /// one (a rescan was asked for it, or it was swapped in meanwhile) is
+    /// reported as [`Folder::Link`], not followed.
+    fn folder_meta(
+        &self,
+        wire: &str,
+        native: &std::path::Path,
+    ) -> std::io::Result<std::fs::Metadata> {
+        if self.scope.roots.iter().any(|r| r == wire) {
+            std::fs::metadata(native)
+        } else {
+            std::fs::symlink_metadata(native)
+        }
+    }
+
     /// Lists one folder as `Listing` parts and returns its sub-folders.
     fn list_folder<S: Sink>(&mut self, wire: &str, out: &mut Packer<S>) -> Result<Folder, Stop> {
         self.check()?;
         let Some(native) = native_of(wire) else {
             return Ok(Folder::Gone);
         };
-        // Watch first, then read: a change after this point fires an event.
-        self.watch_dir(wire);
         // The folder's own mtime is read BEFORE the listing, so a change
         // during the listing makes the stamp look stale (and re-lists it).
-        let dir_mtime = match std::fs::metadata(&native) {
+        let dir_mtime = match self.folder_meta(wire, &native) {
             Ok(m) if m.is_dir() => mtime_ms(&m),
+            Ok(m) if m.file_type().is_symlink() => return Ok(Folder::Link),
             Ok(_) => return Ok(Folder::Gone),
             Err(e) if is_gone(&e) => return Ok(Folder::Gone),
             Err(e) => {
@@ -215,6 +233,8 @@ impl Walk<'_> {
                 return Ok(Folder::Unreadable);
             }
         };
+        // Watch first, then read: a change after this point fires an event.
+        self.watch_dir(wire);
         let reader = match std::fs::read_dir(&native) {
             Ok(r) => r,
             Err(e) if is_gone(&e) => return Ok(Folder::Gone),
@@ -351,7 +371,32 @@ impl Walk<'_> {
                     }
                 }
                 Folder::Unreadable => {}
+                Folder::Link => {
+                    // Not a folder to the index: keep (or make) its entry,
+                    // and drop whatever was recorded below it.
+                    if dir != start || remove_if_gone {
+                        self.link_entry(&dir, out)?;
+                    }
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Upserts the entry of the link at `wire` and clears what the index held
+    /// below it from the time it was a folder.
+    fn link_entry<S: Sink>(&mut self, wire: &str, out: &mut Packer<S>) -> Result<(), Stop> {
+        let (Some(native), Some(parent)) = (native_of(wire), path::parent(wire)) else {
+            return Ok(());
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&native) {
+            out.emit(IndexChange::Upsert {
+                parent: parent.to_string(),
+                entry: index_entry(path::file_name(wire), &native, &meta),
+            })?;
+            out.emit(IndexChange::Clear {
+                dir: wire.to_string(),
+            })?;
         }
         Ok(())
     }
@@ -475,13 +520,13 @@ impl Walk<'_> {
                 let Some(native) = native_of(&dir) else {
                     continue;
                 };
-                self.watch_dir(&dir);
-                let Ok(meta) = std::fs::metadata(&native) else {
+                let Ok(meta) = self.folder_meta(&dir, &native) else {
                     continue;
                 };
                 if !meta.is_dir() {
                     continue;
                 }
+                self.watch_dir(&dir);
                 chunk.push(DirStamp {
                     path: dir.clone(),
                     mtime_ms: mtime_ms(&meta),
@@ -980,6 +1025,67 @@ mod tests {
         let s = summarize(&batches);
         assert_eq!(s.removes, [gone]);
         assert!(s.listings.is_empty());
+    }
+
+    #[test]
+    fn a_rescan_of_a_link_lists_nothing_below_it() {
+        let t = tree();
+        let r = t.path();
+        symlink(r.join("docs"), r.join("link-to-docs")).unwrap();
+        let st = settings(&[], &[]);
+        let sc = scope(&[r], vec![], &st);
+        let link = w(&r.join("link-to-docs"));
+        for recursive in [false, true] {
+            let (res, batches) = run(&sc, |wk, out| {
+                wk.rescan(std::slice::from_ref(&link), recursive, out)
+            });
+            assert_eq!(res, Ok(()));
+            let s = summarize(&batches);
+            // Never read through the link; the entry is kept as a plain one,
+            // and whatever the index held below it (from when it was a real
+            // folder) is dropped.
+            assert!(s.listings.is_empty(), "{:?}", s.listings.keys());
+            assert!(s.removes.is_empty(), "the link itself stays");
+            assert_eq!(s.upserts, [(w(r), "link-to-docs".to_string())]);
+            assert_eq!(s.clears, std::slice::from_ref(&link));
+        }
+        // A configured root may be a link: that is followed.
+        let sc = scope(&[&r.join("link-to-docs")], vec![], &st);
+        let (_, batches) = run(&sc, |wk, out| wk.full(out));
+        let s = summarize(&batches);
+        assert_eq!(names(&s, &r.join("link-to-docs")), ["2024/", "b.md"]);
+    }
+
+    #[test]
+    fn stamps_skip_links_below_the_roots() {
+        let t = tree();
+        let r = t.path();
+        symlink(r.join("docs"), r.join("link")).unwrap();
+        let st = settings(&[], &[]);
+        let sc = scope(&[r], vec![], &st);
+        let progress = Progress::default();
+        let (never, touch) = (|| false, || {});
+        let mut walk = Walk {
+            scope: &sc,
+            watch: None,
+            sweep: 0,
+            cancelled: &never,
+            progress: &progress,
+            touch: &touch,
+            throttle: Throttle::none(),
+        };
+        let mut chunks = Vec::new();
+        walk.stamps(&mut |c| {
+            chunks.push(c);
+            true
+        })
+        .unwrap();
+        assert!(
+            !chunks
+                .concat()
+                .iter()
+                .any(|s| s.path.ends_with("/link") || s.path.contains("/link/"))
+        );
     }
 
     #[test]

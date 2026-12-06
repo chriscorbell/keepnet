@@ -37,7 +37,7 @@ use keepnet_proto::agent::index::{
     IndexSyncMode, WalkProgress,
 };
 use keepnet_proto::agent::{AgentEvent, AgentMessage};
-use scope::{Scope, ScopeSpec};
+use scope::{Scope, ScopeSpec, is_within};
 use state::{BuiltWith, IndexState};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,20 @@ const DEBOUNCE: Duration = Duration::from_secs(1);
 const RECONCILE_GRACE: Duration = Duration::from_secs(60);
 /// Status events go out at most this often while only counters change.
 const STATUS_MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the mount table is read again (new network, overlay and
+/// temporary mounts under an indexed tree must be left out).
+const SCOPE_REFRESH: Duration = Duration::from_secs(5 * 60);
+
+/// Where the mount table comes from (tests supply their own).
+type DiscoverMounts = fn() -> Vec<scope::Mount>;
+/// The hub's `Rescan` is answered only while fewer folders than this wait in
+/// the walker's queue, so a long reconcile can't pile up work without bound.
+const RESCAN_BACKLOG: usize = 4000;
+/// ...but never for longer than this (the hub's request timeout is 30 s).
+const RESCAN_ACK_WAIT: Duration = Duration::from_secs(20);
+/// Most folders relisted one by one after watcher events that arrive while a
+/// walk is busy; beyond it their common ancestors are rescanned instead.
+const MAX_RELIST_FOLDERS: usize = 1000;
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
@@ -91,9 +105,12 @@ struct Shared {
     info: Mutex<Info>,
     progress: Progress,
     watch: Arc<WatchHub>,
+    discover: DiscoverMounts,
     started: AtomicBool,
     full_active: AtomicBool,
     hub_jobs: AtomicUsize,
+    /// Folders waiting in (or being read by) the hub's `Rescan` jobs.
+    queued_dirs: AtomicUsize,
     stamps_active: AtomicUsize,
     reconciling: AtomicBool,
     force_status: AtomicBool,
@@ -191,6 +208,40 @@ impl Shared {
     }
 }
 
+/// Bookkeeping for the one rescan that stands for lost watcher events: while
+/// it is queued or running, further losses wait and become one more rescan
+/// after it, instead of one whole-root rescan per burst.
+#[derive(Default)]
+struct Bulk {
+    active: bool,
+    again: BTreeSet<String>,
+}
+
+impl Bulk {
+    /// `dirs` need rescanning. Returns what to queue right now (`None` when
+    /// a rescan is already on its way: they wait for it).
+    fn offer(&mut self, dirs: BTreeSet<String>, roots: &[String]) -> Option<BTreeSet<String>> {
+        if dirs.is_empty() {
+            return None;
+        }
+        if self.active {
+            self.again.extend(dirs);
+            if self.again.len() > MAX_RELIST_FOLDERS {
+                self.again = roots.iter().cloned().collect();
+            }
+            return None;
+        }
+        self.active = true;
+        Some(dirs)
+    }
+
+    /// The rescan finished: what was lost meanwhile.
+    fn done(&mut self) -> BTreeSet<String> {
+        self.active = false;
+        std::mem::take(&mut self.again)
+    }
+}
+
 /// What a scheduled rescan covers: the unwatched subtrees (`None`: everything,
 /// because watching isn't working at all) and the opted-in network mounts.
 fn scheduled_targets(
@@ -245,7 +296,11 @@ impl Sink for JournalSink {
 }
 
 enum JobKind {
-    Full,
+    /// A walk of the whole scope. `dropped` are roots of the previous index
+    /// that are no longer roots: their rows are removed first.
+    Full {
+        dropped: Vec<String>,
+    },
     Rescan {
         dirs: Vec<String>,
         recursive: bool,
@@ -264,6 +319,10 @@ struct Job {
     sweep: u64,
     /// Requested by the hub (counts toward the "reconciling" phase).
     hub: bool,
+    /// A rescan that stands for lost watcher events (at most one at a time).
+    bulk: bool,
+    /// Folders this job holds in the hub-rescan backlog.
+    queued_dirs: usize,
     built: BuiltWith,
 }
 
@@ -277,11 +336,15 @@ fn worker_main(
         let completed =
             job.generation == shared.job_gen.load(Ordering::SeqCst) && run_job(&shared, &job);
         lock(&shared.journal).close_listing();
+        shared
+            .queued_dirs
+            .fetch_sub(job.queued_dirs, Ordering::SeqCst);
         let _ = cmd.send(Cmd::JobDone {
             generation: job.generation,
             hub: job.hub,
+            bulk: job.bulk,
             completed,
-            full: matches!(job.kind, JobKind::Full),
+            full: matches!(job.kind, JobKind::Full { .. }),
             mark: matches!(job.kind, JobKind::Mark),
             sweep: job.sweep,
             built: job.built,
@@ -313,7 +376,17 @@ fn run_job(shared: &Arc<Shared>, job: &Job) -> bool {
         generation,
     });
     let result = match &job.kind {
-        JobKind::Full => walk.full(&mut out),
+        JobKind::Full { dropped } => dropped
+            .iter()
+            .try_for_each(|r| {
+                // `/` can't be removed: everything below it goes.
+                out.emit(if r == "/" {
+                    IndexChange::Clear { dir: r.clone() }
+                } else {
+                    IndexChange::Remove { path: r.clone() }
+                })
+            })
+            .and_then(|()| walk.full(&mut out)),
         JobKind::Rescan { dirs, recursive } => walk.rescan(dirs, *recursive, &mut out),
         JobKind::Clear { dirs } => dirs
             .iter()
@@ -345,6 +418,7 @@ enum Cmd {
     JobDone {
         generation: u64,
         hub: bool,
+        bulk: bool,
         completed: bool,
         full: bool,
         mark: bool,
@@ -365,6 +439,22 @@ impl Indexer {
     /// Creates the indexer and starts its actor. Idle until the hub's first
     /// `Start`. `shutdown` stops the actor. Must run inside a tokio runtime.
     pub fn spawn(config_path: &Path, cfg: IndexConfig, shutdown: CancellationToken) -> Indexer {
+        Self::spawn_with(
+            config_path,
+            cfg,
+            shutdown,
+            scope::discover_mounts,
+            SCOPE_REFRESH,
+        )
+    }
+
+    fn spawn_with(
+        config_path: &Path,
+        cfg: IndexConfig,
+        shutdown: CancellationToken,
+        discover: DiscoverMounts,
+        scope_refresh: Duration,
+    ) -> Indexer {
         let state_path = state::state_path(config_path);
         let state = IndexState::load(&state_path);
         let settings = state
@@ -380,8 +470,11 @@ impl Indexer {
             home: home_wire(),
         }));
         let (tick, _) = tokio_watch::channel(0u64);
+        let watch = WatchHub::new(cfg.max_watches);
+        watch.set_scope(scope.clone());
         let shared = Arc::new(Shared {
-            watch: WatchHub::new(cfg.max_watches),
+            watch,
+            discover,
             cfg,
             journal: Mutex::new(Journal::new(new_epoch())),
             window: Condvar::new(),
@@ -396,6 +489,7 @@ impl Indexer {
             started: AtomicBool::new(false),
             full_active: AtomicBool::new(false),
             hub_jobs: AtomicUsize::new(0),
+            queued_dirs: AtomicUsize::new(0),
             stamps_active: AtomicUsize::new(0),
             reconciling: AtomicBool::new(false),
             force_status: AtomicBool::new(false),
@@ -411,7 +505,11 @@ impl Indexer {
             worker: None,
             full_gen: None,
             full_built: BuiltWith::default(),
+            jobs_active: 0,
+            bulk: Bulk::default(),
+            scope_refresh,
             next_partial: None,
+            next_scope_check: None,
             debounce: None,
             reconcile_until: None,
         };
@@ -442,6 +540,12 @@ impl Indexer {
 fn home_wire() -> Option<String> {
     let home = dirs::home_dir()?;
     paths::native_to_wire(Flavor::CURRENT, home.to_str()?)
+}
+
+/// Tells whether a folder-stamp walk ran to its end.
+pub struct StampsDone {
+    complete: Arc<AtomicBool>,
+    ticket: u64,
 }
 
 /// One hub connection's view of the indexer.
@@ -535,24 +639,41 @@ impl IndexSession {
 
     /// Starts a folder-stamp walk on its own low-priority thread and returns
     /// the chunks as they are produced. Dropping the receiver stops the walk.
-    /// The channel is empty and closed when indexing is disabled.
-    pub fn dir_stamps(&self) -> mpsc::Receiver<Vec<DirStamp>> {
+    /// The channel is empty and closed when indexing is disabled. Once the
+    /// last chunk reached the hub, [`Self::stamps_delivered`] settles the
+    /// reconcile.
+    pub fn dir_stamps(&self) -> (mpsc::Receiver<Vec<DirStamp>>, StampsDone) {
         let (tx, rx) = mpsc::channel(2);
         let shared = self.shared().clone();
+        let done = StampsDone {
+            complete: Arc::new(AtomicBool::new(false)),
+            ticket: lock(&shared.journal).reconcile_ticket(),
+        };
         if !shared.cfg.enabled {
-            return rx;
+            return (rx, done);
         }
         let scope = lock(&shared.info).scope.clone();
+        // A running full walk keeps its own progress counters.
+        let own_progress = shared.full_active.load(Ordering::SeqCst);
         shared.stamps_active.fetch_add(1, Ordering::SeqCst);
-        shared.progress.reset();
+        if !own_progress {
+            shared.progress.reset();
+        }
         shared.touch();
         let cmd = self.indexer.cmd.clone();
         let thread_shared = shared.clone();
+        let complete = done.complete.clone();
         let spawned = std::thread::Builder::new()
             .name("keepnet-index-stamps".into())
             .spawn(move || {
                 priority::lower_current_thread();
                 let shared = thread_shared;
+                let private = Progress::default();
+                let progress = if own_progress {
+                    &private
+                } else {
+                    &shared.progress
+                };
                 let is_cancelled = || tx.is_closed();
                 let touch = || shared.touch();
                 let mut walk = Walk {
@@ -560,11 +681,12 @@ impl IndexSession {
                     watch: Some(&shared.watch),
                     sweep: shared.watch.current_sweep(),
                     cancelled: &is_cancelled,
-                    progress: &shared.progress,
+                    progress,
                     touch: &touch,
                     throttle: Throttle::gentle(),
                 };
-                let _ = walk.stamps(&mut |chunk| tx.blocking_send(chunk).is_ok());
+                let finished = walk.stamps(&mut |chunk| tx.blocking_send(chunk).is_ok());
+                complete.store(finished.is_ok(), Ordering::SeqCst);
                 shared.stamps_active.fetch_sub(1, Ordering::SeqCst);
                 let _ = cmd.send(Cmd::StampsDone);
                 shared.touch();
@@ -573,7 +695,19 @@ impl IndexSession {
             tracing::warn!("cannot start the folder stamp walk: {e}");
             shared.stamps_active.fetch_sub(1, Ordering::SeqCst);
         }
-        rx
+        (rx, done)
+    }
+
+    /// Every chunk of a `DirStamps` answer reached the hub: the reconcile the
+    /// last `Start` asked for is under way, so the next `Start` needn't ask
+    /// for it again. (An answer cut short leaves it pending.)
+    pub fn stamps_delivered(&self, done: &StampsDone) {
+        if done.complete.load(Ordering::SeqCst) {
+            let mut j = lock(&self.shared().journal);
+            if j.is_current(self.generation) {
+                j.settle_reconcile(done.ticket);
+            }
+        }
     }
 
     /// Forwards batches and status events to the connection until it is
@@ -653,7 +787,13 @@ struct Actor {
     /// Generation of the full walk that is queued or running.
     full_gen: Option<u64>,
     full_built: BuiltWith,
+    /// Jobs handed to the walker whose `JobDone` hasn't arrived yet.
+    jobs_active: usize,
+    bulk: Bulk,
+    /// How often the mount table is read again.
+    scope_refresh: Duration,
     next_partial: Option<Instant>,
+    next_scope_check: Option<Instant>,
     debounce: Option<Instant>,
     reconcile_until: Option<Instant>,
 }
@@ -691,10 +831,15 @@ impl Actor {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        let mut next = [self.debounce, self.next_partial, self.reconcile_until]
-            .into_iter()
-            .flatten()
-            .min();
+        let mut next = [
+            self.debounce,
+            self.next_partial,
+            self.next_scope_check,
+            self.reconcile_until,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         if self.active()
             && self.full_gen.is_none()
             && let Some(last) = self.state.last_full_scan_ms
@@ -716,14 +861,19 @@ impl Actor {
         if !self.active() {
             self.debounce = None;
             self.next_partial = None;
+            self.next_scope_check = None;
             return;
         }
         if self.debounce.is_some_and(|t| t <= now) {
             self.debounce = None;
             self.process_watch_events().await;
         }
+        if self.next_scope_check.is_some_and(|t| t <= now) {
+            self.next_scope_check = Some(Instant::now() + self.scope_refresh);
+            self.refresh_scope().await;
+        }
         if self.next_partial.is_some_and(|t| t <= now) {
-            self.schedule_partial_rescan();
+            self.schedule_partial_rescan().await;
         }
         if self.full_gen.is_none() {
             let due = self
@@ -732,14 +882,18 @@ impl Actor {
                 .is_some_and(|t| t + hours_ms(self.shared.cfg.full_scan_hours) <= now_ms());
             if due {
                 tracing::info!("daily full rescan");
-                self.start_full(false);
+                self.start_full(false).await;
             }
         }
     }
 
-    fn save_state(&self) {
-        if let Err(e) = self.state.save(&self.state_path) {
-            tracing::warn!("{e:#}");
+    /// Writes the state file on the blocking pool (it fsyncs).
+    async fn save_state(&self) {
+        let (state, path) = (self.state.clone(), self.state_path.clone());
+        match tokio::task::spawn_blocking(move || state.save(&path)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("{e:#}"),
+            Err(e) => tracing::warn!("cannot save the index state: {e}"),
         }
     }
 
@@ -750,11 +904,12 @@ impl Actor {
     async fn rebuild_scope(&mut self) {
         let settings = self.settings.clone();
         let roots = self.shared.cfg.wire_roots().unwrap_or_default();
+        let discover = self.shared.discover;
         let built = tokio::task::spawn_blocking(move || {
             Scope::build(ScopeSpec {
                 flavor: Flavor::CURRENT,
                 configured_roots: &roots,
-                mounts: scope::discover_mounts(),
+                mounts: discover(),
                 settings: &settings,
                 home: home_wire(),
             })
@@ -763,22 +918,77 @@ impl Actor {
         if let Ok(s) = built {
             self.scope = Arc::new(s);
             lock(&self.shared.info).scope = self.scope.clone();
+            self.shared.watch.set_scope(self.scope.clone());
         }
         self.shared.watch.sync_roots(&self.scope.roots);
     }
 
-    fn enqueue(&mut self, kind: JobKind, generation: u64, sweep: u64, hub: bool) {
-        if hub {
-            self.shared.hub_jobs.fetch_add(1, Ordering::SeqCst);
+    /// Reads the mount table again. Mounts that appeared under an indexed
+    /// tree are cleared from the index (and left out from now on); ones that
+    /// went away are listed again; a changed set of roots means a new walk.
+    async fn refresh_scope(&mut self) {
+        let old = self.scope.clone();
+        self.rebuild_scope().await;
+        let new = self.scope.clone();
+        if Arc::ptr_eq(&old, &new) {
+            return;
         }
-        let job = Job {
-            kind,
-            generation,
-            scope: self.scope.clone(),
-            sweep,
-            hub,
-            built: self.fingerprint(),
+        if old.roots != new.roots {
+            tracing::info!("the indexed roots changed; rescanning everything");
+            self.start_full_now(false).await;
+            return;
+        }
+        let (old_x, new_x) = (old.excluded_points(), new.excluded_points());
+        let appeared: Vec<String> = new_x.difference(&old_x).cloned().collect();
+        let gone: Vec<String> = old_x.difference(&new_x).cloned().collect();
+        let net_old: BTreeSet<&String> = old.enabled_network.iter().collect();
+        let joined: Vec<String> = new
+            .enabled_network
+            .iter()
+            .filter(|m| !net_old.contains(m))
+            .cloned()
+            .collect();
+        let generation = self.shared.job_gen.load(Ordering::SeqCst);
+        let sweep = self.shared.watch.current_sweep();
+        if !appeared.is_empty() {
+            tracing::info!("new mounts left out of the index: {appeared:?}");
+            for m in &appeared {
+                self.shared.watch.forget_prefix(m);
+            }
+            self.enqueue(JobKind::Clear { dirs: appeared }, generation, sweep, false);
+        }
+        let relist: Vec<String> = gone.into_iter().chain(joined).collect();
+        if !relist.is_empty() {
+            self.enqueue(
+                JobKind::Rescan {
+                    dirs: relist,
+                    recursive: true,
+                },
+                generation,
+                sweep,
+                false,
+            );
+        }
+        self.shared.touch();
+    }
+
+    fn enqueue(&mut self, kind: JobKind, generation: u64, sweep: u64, hub: bool) {
+        let queued_dirs = match (&kind, hub) {
+            (JobKind::Rescan { dirs, .. }, true) => dirs.len(),
+            _ => 0,
         };
+        self.enqueue_job(kind, generation, sweep, hub, false, queued_dirs);
+    }
+
+    fn enqueue_job(
+        &mut self,
+        kind: JobKind,
+        generation: u64,
+        sweep: u64,
+        hub: bool,
+        bulk: bool,
+        queued_dirs: usize,
+    ) {
         if self.worker.is_none() {
             let (tx, rx) = std_mpsc::channel();
             let shared = self.shared.clone();
@@ -790,39 +1000,98 @@ impl Actor {
                 Ok(_) => self.worker = Some(tx),
                 Err(e) => {
                     tracing::error!("cannot start the index walker: {e}");
-                    if hub {
-                        self.shared.hub_jobs.fetch_sub(1, Ordering::SeqCst);
+                    if bulk {
+                        self.bulk.done();
                     }
                     return;
                 }
             }
         }
+        let job = Job {
+            kind,
+            generation,
+            scope: self.scope.clone(),
+            sweep,
+            hub,
+            bulk,
+            queued_dirs,
+            built: self.fingerprint(),
+        };
+        if hub {
+            self.shared.hub_jobs.fetch_add(1, Ordering::SeqCst);
+        }
+        self.shared
+            .queued_dirs
+            .fetch_add(queued_dirs, Ordering::SeqCst);
+        self.jobs_active += 1;
         if let Some(w) = &self.worker {
             let _ = w.send(job);
         }
         self.shared.touch();
     }
 
-    /// Queues a walk of the whole scope, cancelling any running walk.
-    fn start_full(&mut self, reset_journal: bool) {
+    /// Queues a recursive rescan for lost watcher events. Only one is queued
+    /// or running at a time; what is lost meanwhile is rescanned after it.
+    fn enqueue_bulk(&mut self, dirs: BTreeSet<String>) {
+        let Some(dirs) = self.bulk.offer(dirs, &self.scope.roots) else {
+            return;
+        };
+        let generation = self.shared.job_gen.load(Ordering::SeqCst);
+        let sweep = self.shared.watch.current_sweep();
+        self.enqueue_job(
+            JobKind::Rescan {
+                dirs: dirs.into_iter().collect(),
+                recursive: true,
+            },
+            generation,
+            sweep,
+            false,
+            true,
+            0,
+        );
+    }
+
+    /// Queues a walk of the whole scope (after reading the mounts again),
+    /// cancelling any running walk.
+    async fn start_full(&mut self, reset_journal: bool) {
+        self.rebuild_scope().await;
+        self.start_full_now(reset_journal).await;
+    }
+
+    /// [`Self::start_full`] with the scope as it is.
+    async fn start_full_now(&mut self, reset_journal: bool) {
         let generation = self.shared.bump_gen(reset_journal);
         lock(&self.shared.journal).set_needs_reconcile(false);
+        // Roots the index held before that aren't roots now must be emptied.
+        let current = self.scope.roots.clone();
+        let dropped: Vec<String> = self
+            .state
+            .indexed_roots
+            .iter()
+            .filter(|r| !current.iter().any(|c| is_within(c, r)))
+            .cloned()
+            .collect();
+        let mut indexed: BTreeSet<String> = self.state.indexed_roots.iter().cloned().collect();
+        indexed.extend(current);
+        self.state.indexed_roots = indexed.into_iter().collect();
         // Until it completes, a restart must walk again.
         self.state.built_with = None;
-        self.save_state();
+        self.save_state().await;
+        self.bulk.again.clear();
         let sweep = self.shared.watch.begin_sweep();
         self.shared.progress.reset();
         self.shared.progress.unreadable.store(0, Ordering::Relaxed);
         self.full_gen = Some(generation);
         self.full_built = self.fingerprint();
         self.shared.full_active.store(true, Ordering::SeqCst);
-        self.enqueue(JobKind::Full, generation, sweep, false);
+        self.enqueue(JobKind::Full { dropped }, generation, sweep, false);
     }
 
-    fn schedule_partial_rescan(&mut self) {
+    async fn schedule_partial_rescan(&mut self) {
         let interval = Duration::from_secs(self.shared.cfg.rescan_interval_mins * 60);
         self.next_partial = Some(Instant::now() + interval);
         lock(&self.shared.info).next_partial_ms = Some(now_ms() + interval.as_millis() as i64);
+        self.refresh_scope().await;
         let targets = scheduled_targets(
             &self.scope.roots,
             &self.scope.enabled_network,
@@ -846,45 +1115,71 @@ impl Actor {
     }
 
     async fn process_watch_events(&mut self) {
-        let (events, overflow) = self.shared.watch.take_events();
-        if events.is_empty() && !overflow {
+        let watch::Taken {
+            paths,
+            lost,
+            within,
+        } = self.shared.watch.take_events();
+        if paths.is_empty() && !lost && within.is_none() {
             return;
         }
         let scope = self.scope.clone();
         let watch = self.shared.watch.clone();
         let processed = tokio::task::spawn_blocking(move || {
-            watch::process_events(&scope, Some(&watch), events, overflow)
+            watch::process_events(&scope, Some(&watch), paths, lost)
         })
         .await;
         let Ok(p) = processed else { return };
+        let mut bulk: BTreeSet<String> = BTreeSet::new();
+        if p.rescan_roots {
+            bulk.extend(self.scope.roots.iter().cloned());
+        } else if let Some(dir) = &within {
+            bulk.extend(watch::overflow_targets(&self.scope, dir));
+        }
         if !p.changes.is_empty() {
-            let (accepted, connected) = {
-                let mut j = lock(&self.shared.journal);
-                (j.push_watch(p.changes), j.connected())
-            };
-            self.shared.touch();
-            if !accepted {
-                tracing::warn!("too many changes waiting for the hub; a full rescan will catch up");
-                if connected && self.full_gen.is_none() {
-                    self.start_full(false);
-                    return;
+            if self.jobs_active > 0 {
+                // A walk is queued or running, and it may have read some of
+                // these folders before they changed. Appending the changes
+                // to the stream now would put them ahead of those older
+                // listings, which would then win at the hub. List the
+                // affected folders again behind the walk instead.
+                let dirs = watch::folders_to_relist(&self.scope, &p.changes);
+                let (dirs, recursive) = watch::bound_folders(&self.scope, dirs, MAX_RELIST_FOLDERS);
+                let generation = self.shared.job_gen.load(Ordering::SeqCst);
+                let sweep = self.shared.watch.current_sweep();
+                if recursive {
+                    bulk.extend(dirs);
+                } else if !dirs.is_empty() {
+                    self.enqueue(
+                        JobKind::Rescan {
+                            dirs,
+                            recursive: false,
+                        },
+                        generation,
+                        sweep,
+                        false,
+                    );
+                }
+            } else {
+                let (accepted, connected) = {
+                    let mut j = lock(&self.shared.journal);
+                    (j.push_watch(p.changes), j.connected())
+                };
+                self.shared.touch();
+                if !accepted {
+                    tracing::warn!(
+                        "too many changes waiting for the hub; a full rescan will catch up"
+                    );
+                    if connected && self.full_gen.is_none() {
+                        self.start_full(false).await;
+                        return;
+                    }
                 }
             }
         }
         let generation = self.shared.job_gen.load(Ordering::SeqCst);
         let sweep = self.shared.watch.current_sweep();
-        if p.rescan_roots {
-            let roots = self.scope.roots.clone();
-            self.enqueue(
-                JobKind::Rescan {
-                    dirs: roots,
-                    recursive: true,
-                },
-                generation,
-                sweep,
-                false,
-            );
-        } else if !p.rescan.is_empty() {
+        if !p.rescan.is_empty() {
             self.enqueue(
                 JobKind::Rescan {
                     dirs: p.rescan,
@@ -895,6 +1190,7 @@ impl Actor {
                 false,
             );
         }
+        self.enqueue_bulk(bulk);
     }
 
     async fn handle(&mut self, cmd: Cmd) {
@@ -913,7 +1209,7 @@ impl Actor {
             }
             Cmd::FullRescan { reply } => {
                 if self.active() {
-                    self.start_full(false);
+                    self.start_full(false).await;
                 }
                 let _ = reply.send(());
             }
@@ -927,19 +1223,29 @@ impl Actor {
                     let sweep = self.shared.watch.current_sweep();
                     self.enqueue(JobKind::Rescan { dirs, recursive }, generation, sweep, true);
                 }
-                let _ = reply.send(());
+                // Answered once the backlog has room, so the hub's reconcile
+                // can't queue up more than the walker will get to.
+                tokio::spawn(ack_when_room(self.shared.clone(), reply));
             }
             Cmd::JobDone {
                 generation,
                 hub,
+                bulk,
                 completed,
                 full,
                 mark,
                 sweep,
                 built,
             } => {
+                self.jobs_active = self.jobs_active.saturating_sub(1);
                 if hub {
                     self.shared.hub_jobs.fetch_sub(1, Ordering::SeqCst);
+                }
+                if bulk {
+                    let again = self.bulk.done();
+                    if self.active() {
+                        self.enqueue_bulk(again);
+                    }
                 }
                 if full && self.full_gen == Some(generation) {
                     self.full_gen = None;
@@ -948,13 +1254,14 @@ impl Actor {
                         self.shared.watch.end_sweep(sweep);
                         let now = now_ms();
                         self.state.last_full_scan_ms = Some(now);
+                        self.state.indexed_roots = built.roots.clone();
                         self.state.built_with = Some(built);
                         lock(&self.shared.info).last_full_scan_ms = Some(now);
-                        self.save_state();
+                        self.save_state().await;
                     }
                 } else if mark && completed {
                     self.state.built_with = Some(built);
-                    self.save_state();
+                    self.save_state().await;
                 }
                 self.shared.touch();
             }
@@ -966,10 +1273,10 @@ impl Actor {
         }
     }
 
-    fn remember_settings(&mut self, settings: IndexSettings) {
+    async fn remember_settings(&mut self, settings: IndexSettings) {
         if self.state.settings.as_ref() != Some(&settings) {
             self.state.settings = Some(settings.clone());
-            self.save_state();
+            self.save_state().await;
         }
         self.settings = settings;
     }
@@ -985,13 +1292,19 @@ impl Actor {
             self.shared.touch();
             return (epoch, IndexSyncMode::Disabled);
         }
-        self.remember_settings(settings);
+        self.remember_settings(settings).await;
         self.rebuild_scope().await;
-        let built_with_matches = self.state.built_with.as_ref() == Some(&self.fingerprint());
-        let full_scan_due = self
-            .state
-            .last_full_scan_ms
-            .is_none_or(|t| t + hours_ms(self.shared.cfg.full_scan_hours) <= now_ms());
+        let fingerprint = self.fingerprint();
+        // A full walk that is still running (the hub reconnected in the
+        // middle of it) counts as built with its own settings: the walk goes
+        // on, and the journal hands the hub what it missed.
+        let walking = self.full_gen.is_some() && self.full_built == fingerprint;
+        let built_with_matches = walking || self.state.built_with.as_ref() == Some(&fingerprint);
+        let full_scan_due = !walking
+            && self
+                .state
+                .last_full_scan_ms
+                .is_none_or(|t| t + hours_ms(self.shared.cfg.full_scan_hours) <= now_ms());
         let mode = {
             let j = lock(&self.shared.journal);
             decide_mode(&ModeInputs {
@@ -1005,10 +1318,12 @@ impl Actor {
         };
         tracing::info!("index sync mode: {mode:?}");
         match mode {
-            IndexSyncMode::Full => self.start_full(true),
+            IndexSyncMode::Full => self.start_full_now(true).await,
             IndexSyncMode::Reconcile => {
                 self.shared.bump_gen(true);
-                lock(&self.shared.journal).set_needs_reconcile(false);
+                // Stays pending until a `DirStamps` answer has been delivered
+                // in full: a connection that drops first must be asked again.
+                lock(&self.shared.journal).set_needs_reconcile(true);
                 self.shared.progress.reset();
                 self.shared.reconciling.store(true, Ordering::SeqCst);
                 self.reconcile_until = Some(Instant::now() + RECONCILE_GRACE);
@@ -1026,6 +1341,9 @@ impl Actor {
             self.next_partial = Some(Instant::now() + interval);
             lock(&self.shared.info).next_partial_ms = Some(now_ms() + interval.as_millis() as i64);
         }
+        if self.next_scope_check.is_none() {
+            self.next_scope_check = Some(Instant::now() + self.scope_refresh);
+        }
         let epoch = lock(&self.shared.journal).epoch().to_string();
         self.shared.touch();
         (epoch, mode)
@@ -1035,7 +1353,7 @@ impl Actor {
     async fn apply_settings(&mut self, settings: IndexSettings) {
         let old = self.settings.clone();
         let old_roots = self.scope.roots.clone();
-        self.remember_settings(settings);
+        self.remember_settings(settings).await;
         if !self.active() {
             return;
         }
@@ -1045,10 +1363,10 @@ impl Actor {
         let (old_m, new_m) = (mounts(&old), mounts(&new));
         if old.ignore != new.ignore || old_roots != self.scope.roots {
             tracing::info!("index settings changed; rescanning everything");
-            self.start_full(false);
+            self.start_full_now(false).await;
         } else if old_m != new_m {
             self.state.built_with = None;
-            self.save_state();
+            self.save_state().await;
             let generation = self.shared.job_gen.load(Ordering::SeqCst);
             let sweep = self.shared.watch.current_sweep();
             let added: Vec<String> = new_m.difference(&old_m).cloned().collect();
@@ -1071,6 +1389,21 @@ impl Actor {
         }
         self.shared.touch();
     }
+}
+
+/// Answers a hub `Rescan` once the walker's backlog of hub folders is below
+/// [`RESCAN_BACKLOG`] (or after [`RESCAN_ACK_WAIT`] at the latest).
+async fn ack_when_room(shared: Arc<Shared>, mut reply: oneshot::Sender<()>) {
+    let deadline = tokio::time::Instant::now() + RESCAN_ACK_WAIT;
+    while shared.queued_dirs.load(Ordering::SeqCst) >= RESCAN_BACKLOG
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::select! {
+            () = reply.closed() => return,
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+    let _ = reply.send(());
 }
 
 #[cfg(test)]
@@ -1107,5 +1440,257 @@ mod tests {
     fn hours_convert_to_milliseconds() {
         assert_eq!(hours_ms(24), 86_400_000);
         assert_eq!(hours_ms(u64::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn lost_events_queue_at_most_one_rescan_and_one_after_it() {
+        let roots = v(&["/srv/data"]);
+        let set = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        let mut bulk = Bulk::default();
+        assert_eq!(bulk.offer(BTreeSet::new(), &roots), None);
+        assert_eq!(
+            bulk.offer(set(&["/srv/data/a"]), &roots),
+            Some(set(&["/srv/data/a"]))
+        );
+        // A burst of overflows while it is queued or running: nothing more is
+        // queued now...
+        for i in 0..50 {
+            assert_eq!(
+                bulk.offer(set(&[&format!("/srv/data/b{}", i % 3)]), &roots),
+                None
+            );
+        }
+        // ...and afterwards they are one rescan.
+        assert_eq!(
+            bulk.done(),
+            set(&["/srv/data/b0", "/srv/data/b1", "/srv/data/b2"])
+        );
+        assert_eq!(
+            bulk.offer(set(&["/srv/data/c"]), &roots),
+            Some(set(&["/srv/data/c"]))
+        );
+        assert!(bulk.done().is_empty());
+        // Too many to track: the roots stand for them.
+        assert!(bulk.offer(set(&["/srv/data/d"]), &roots).is_some());
+        let many: BTreeSet<String> = (0..=MAX_RELIST_FOLDERS)
+            .map(|i| format!("/srv/data/{i}"))
+            .collect();
+        assert_eq!(bulk.offer(many, &roots), None);
+        assert_eq!(bulk.done(), set(&["/srv/data"]));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod actor_tests {
+    use super::*;
+    use scope::{Mount, MountKind};
+    use std::sync::Mutex as StdMutex;
+
+    struct Harness {
+        idx: Indexer,
+        session: IndexSession,
+        root: PathBuf,
+        stop: CancellationToken,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.stop.cancel();
+        }
+    }
+
+    fn harness(discover: DiscoverMounts, refresh: Duration) -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("mnt/inner")).unwrap();
+        std::fs::write(root.join("docs/a.txt"), b"a").unwrap();
+        std::fs::write(root.join("mnt/inner/x.txt"), b"x").unwrap();
+        let cfg = IndexConfig {
+            roots: vec![root.to_str().unwrap().to_string()],
+            ..IndexConfig::default()
+        };
+        let stop = CancellationToken::new();
+        let idx = Indexer::spawn_with(
+            &dir.path().join("agent.toml"),
+            cfg,
+            stop.clone(),
+            discover,
+            refresh,
+        );
+        let session = idx.attach();
+        Harness {
+            idx,
+            session,
+            root,
+            stop,
+            _dir: dir,
+        }
+    }
+
+    fn settings() -> IndexSettings {
+        IndexSettings {
+            ignore: vec![],
+            network_mounts: vec![],
+        }
+    }
+
+    /// Everything the connection would send, acknowledged as it goes.
+    fn drain(h: &Harness) -> Vec<IndexChange> {
+        let mut out = Vec::new();
+        loop {
+            let next = lock(&h.idx.shared.journal).next_to_send(h.session.generation);
+            let Some(b) = next else { break };
+            h.session.ack(b.seq);
+            out.extend(b.changes);
+        }
+        out
+    }
+
+    async fn wait_for(h: &Harness, what: &str, mut done: impl FnMut(&[IndexChange]) -> bool) {
+        let mut seen = Vec::new();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < limit {
+            seen.extend(drain(h));
+            if done(&seen) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never saw {what}: {seen:?}");
+    }
+
+    async fn first_walk(h: &Harness) {
+        let (_, mode) = match h.session.start(settings(), None).await.unwrap() {
+            IndexResponse::Started { epoch, mode } => (epoch, mode),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(mode, IndexSyncMode::Full);
+        h.session.open_stream();
+        let mut done = false;
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !done && Instant::now() < limit {
+            drain(h);
+            done = h.idx.status().phase == IndexPhase::Watching;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(done, "the first walk never finished");
+    }
+
+    static MOUNTS: StdMutex<Vec<Mount>> = StdMutex::new(Vec::new());
+    fn fake_mounts() -> Vec<Mount> {
+        MOUNTS.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn mounts_that_appear_later_are_cleared_and_ones_that_go_are_listed_again() {
+        let h = harness(fake_mounts, Duration::from_millis(100));
+        first_walk(&h).await;
+        let mnt = h.root.join("mnt").to_str().unwrap().to_string();
+
+        // A temporary filesystem is mounted over a folder that was indexed.
+        *MOUNTS.lock().unwrap() = vec![Mount {
+            mount_point: mnt.clone(),
+            fs_type: "tmpfs".into(),
+            kind: MountKind::Pseudo,
+        }];
+        wait_for(&h, "the clear of the new mount", |c| {
+            c.contains(&IndexChange::Clear { dir: mnt.clone() })
+        })
+        .await;
+        assert_eq!(h.idx.status().excluded.len(), 1);
+
+        // It goes away again: the folder is listed afresh.
+        MOUNTS.lock().unwrap().clear();
+        wait_for(&h, "the listing after the unmount", |c| {
+            c.iter()
+                .any(|c| matches!(c, IndexChange::Listing { dir, .. } if *dir == mnt))
+        })
+        .await;
+        assert!(h.idx.status().excluded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_hubs_rescan_is_answered_only_while_the_backlog_has_room() {
+        let h = harness(Vec::new, Duration::from_secs(3600));
+        first_walk(&h).await;
+        let dir = h.root.to_str().unwrap().to_string();
+        h.idx
+            .shared
+            .queued_dirs
+            .store(RESCAN_BACKLOG + 50, Ordering::SeqCst);
+        let session = h.session.rescan(vec![dir.clone()], false);
+        tokio::pin!(session);
+        let early = tokio::time::timeout(Duration::from_millis(400), &mut session).await;
+        assert!(early.is_err(), "answered with a full backlog");
+        h.idx.shared.queued_dirs.store(0, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), &mut session)
+            .await
+            .expect("not answered once there was room")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stamp_walk_leaves_the_progress_of_a_running_full_walk_alone() {
+        let h = harness(Vec::new, Duration::from_secs(3600));
+        let shared = &h.idx.shared;
+        shared.full_active.store(true, Ordering::SeqCst);
+        shared.progress.dirs.store(123, Ordering::Relaxed);
+        shared.progress.entries.store(4567, Ordering::Relaxed);
+        let (mut rx, done) = h.session.dir_stamps();
+        let mut paths = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            paths.extend(chunk.into_iter().map(|s| s.path));
+        }
+        assert!(paths.contains(&h.root.to_str().unwrap().to_string()));
+        assert_eq!(shared.progress.dirs.load(Ordering::Relaxed), 123);
+        assert_eq!(shared.progress.entries.load(Ordering::Relaxed), 4567);
+        assert!(done.complete.load(Ordering::SeqCst));
+
+        // Without a full walk, the stamp walk does report its own progress.
+        shared.full_active.store(false, Ordering::SeqCst);
+        let (mut rx, _) = h.session.dir_stamps();
+        while rx.recv().await.is_some() {}
+        assert_eq!(shared.progress.dirs.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_asked_again_during_a_full_walk_keeps_the_walk() {
+        // Several thousand entries and no acknowledgements: the walk stalls
+        // at the window, still running.
+        let h = harness(Vec::new, Duration::from_secs(3600));
+        for i in 0..20_000 {
+            std::fs::write(h.root.join(format!("docs/f{i:06}")), b"").unwrap();
+        }
+        let IndexResponse::Started { epoch, mode } =
+            h.session.start(settings(), None).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(mode, IndexSyncMode::Full);
+        h.session.open_stream();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(h.idx.status().phase == IndexPhase::Walking);
+        // The hub got a few batches, acknowledged some, and reconnects.
+        let mut got = 0;
+        while let Some(b) = lock(&h.idx.shared.journal).next_to_send(h.session.generation) {
+            got = b.seq;
+        }
+        assert!(got >= 3);
+        h.session.ack(2);
+        // The connection drops and a new one comes in.
+        let session = h.idx.attach();
+        let cursor = IndexCursor {
+            epoch: epoch.clone(),
+            seq: 2,
+        };
+        let IndexResponse::Started { epoch: again, mode } =
+            session.start(settings(), Some(cursor)).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((again, mode), (epoch, IndexSyncMode::Journal));
+        assert_eq!(h.idx.status().phase, IndexPhase::Walking);
     }
 }

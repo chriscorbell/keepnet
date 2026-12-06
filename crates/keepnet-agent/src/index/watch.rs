@@ -20,9 +20,9 @@ use keepnet_proto::path;
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use tokio::sync::Notify;
 
 /// Folders with a live inotify watch only exist on Linux.
@@ -46,33 +46,87 @@ const NEWLY_SEEN: u8 = CREATED | MOVED_IN | AMBIGUOUS;
 #[derive(Default)]
 struct PendingInner {
     paths: HashMap<PathBuf, u8>,
-    /// Too much changed, or an event said "events were lost": rescan roots.
+    /// Events were lost and nobody knows where: rescan the roots.
     overflow: bool,
+    /// The set was full: the deepest folder that holds every path dropped
+    /// since. A rescan of it catches up, which is cheaper than all roots.
+    overflow_within: Option<PathBuf>,
 }
 
 /// What the notify callback has collected since the last [`WatchHub::take_events`].
 pub struct Pending {
     inner: Mutex<PendingInner>,
     wake: Notify,
+    /// Drops events for paths the index doesn't cover (ignored folders and
+    /// files, excluded mounts, outside the roots) before they take up room.
+    scope: RwLock<Option<Arc<Scope>>>,
+}
+
+/// The deepest folder that contains both `a` and `b`; `None` when they share
+/// nothing (different drives).
+fn common_ancestor(a: &Path, b: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for (x, y) in a.components().zip(b.components()) {
+        if x != y {
+            break;
+        }
+        out.push(x);
+    }
+    (out.components().count() > 0).then_some(out)
 }
 
 impl Pending {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(PendingInner::default()),
+            wake: Notify::new(),
+            scope: RwLock::new(None),
+        }
+    }
+
+    /// True when the index doesn't care about changes at `path`.
+    fn skip(&self, path: &Path) -> bool {
+        let guard = self.scope.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(scope) = guard.as_ref() else {
+            return false;
+        };
+        let Some(wire) = path
+            .to_str()
+            .and_then(|s| paths::native_to_wire(paths::Flavor::CURRENT, s))
+        else {
+            return false;
+        };
+        !scope.relevant(&scope.unalias(wire))
+    }
+
     fn add(&self, path: PathBuf, flags: u8) {
+        if self.skip(&path) {
+            return;
+        }
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(f) = g.paths.get_mut(&path) {
             *f |= flags;
         } else if g.paths.len() >= MAX_PENDING_PATHS {
-            g.overflow = true;
+            if !g.overflow {
+                let dir = path.parent().unwrap_or(&path).to_path_buf();
+                let merged = match g.overflow_within.take() {
+                    None => Some(dir),
+                    Some(cur) => common_ancestor(&cur, &dir),
+                };
+                match merged {
+                    Some(m) => g.overflow_within = Some(m),
+                    None => g.overflow = true,
+                }
+            }
         } else {
             g.paths.insert(path, flags);
         }
     }
 
     fn overflow(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .overflow = true;
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.overflow = true;
+        g.overflow_within = None;
     }
 }
 
@@ -152,6 +206,32 @@ struct Inner {
     rescan_all: bool,
     limit: Option<Limit>,
     sweep: u64,
+    /// Folders already counted as unwatched (hashed, so a folder that is
+    /// visited again by a rescan isn't counted twice).
+    unwatched_seen: Option<SeenSet>,
+}
+
+/// A fixed-size bit set of path hashes: remembers which unwatched folders
+/// were counted without keeping their names. Two folders that hash alike count
+/// once, which is fine for a status number.
+struct SeenSet(Vec<u64>);
+
+impl SeenSet {
+    const BITS: usize = 1 << 24; // 2 MiB
+
+    fn new() -> Self {
+        Self(vec![0; Self::BITS / 64])
+    }
+
+    /// Marks `wire` and says whether it was new.
+    fn insert(&mut self, wire: &str) -> bool {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let h = BuildHasherDefault::<DefaultHasher>::default().hash_one(wire) as usize % Self::BITS;
+        let (word, bit) = (h / 64, 1u64 << (h % 64));
+        let fresh = self.0[word] & bit == 0;
+        self.0[word] |= bit;
+        fresh
+    }
 }
 
 /// All watching state. Shared by the walker thread (adds watches as it
@@ -189,11 +269,9 @@ impl WatchHub {
                 rescan_all: false,
                 limit: None,
                 sweep: 0,
+                unwatched_seen: None,
             }),
-            pending: Arc::new(Pending {
-                inner: Mutex::new(PendingInner::default()),
-                wake: Notify::new(),
-            }),
+            pending: Arc::new(Pending::new()),
             max_watches,
             os_limit: kernel_watch_limit(),
             watched: AtomicU64::new(0),
@@ -233,7 +311,13 @@ impl WatchHub {
     }
 
     fn note_unwatched(&self, g: &mut Inner, wire: &str) {
-        self.unwatched.fetch_add(1, Ordering::Relaxed);
+        // Rescans visit the same folders again and again: count each once.
+        if g.unwatched_seen
+            .get_or_insert_with(SeenSet::new)
+            .insert(wire)
+        {
+            self.unwatched.fetch_add(1, Ordering::Relaxed);
+        }
         if g.rescan_all {
             return;
         }
@@ -362,6 +446,7 @@ impl WatchHub {
         g.unwatched_tops.clear();
         g.rescan_all = false;
         g.limit = None;
+        g.unwatched_seen = None;
         self.unwatched.store(0, Ordering::Relaxed);
         g.sweep
     }
@@ -416,18 +501,19 @@ impl WatchHub {
             .store(g.watched.len() as u64, Ordering::Relaxed);
     }
 
-    /// Takes everything collected so far. The flag says events were lost or
-    /// too numerous: rescan the roots.
-    pub fn take_events(&self) -> (HashMap<PathBuf, u8>, bool) {
+    /// Takes everything collected so far. See [`Taken`] for the overflow
+    /// flags.
+    pub fn take_events(&self) -> Taken {
         let mut g = self
             .pending
             .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        (
-            std::mem::take(&mut g.paths),
-            std::mem::take(&mut g.overflow),
-        )
+        Taken {
+            paths: std::mem::take(&mut g.paths),
+            lost: std::mem::take(&mut g.overflow),
+            within: g.overflow_within.take(),
+        }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -436,7 +522,18 @@ impl WatchHub {
             .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        !g.paths.is_empty() || g.overflow
+        !g.paths.is_empty() || g.overflow || g.overflow_within.is_some()
+    }
+
+    /// Events for paths outside this scope (or ignored by it) are dropped as
+    /// they arrive, so churn in `node_modules` or `.git` never fills the
+    /// pending set.
+    pub fn set_scope(&self, scope: Arc<Scope>) {
+        *self
+            .pending
+            .scope
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(scope);
     }
 
     /// Resolves when the watcher recorded something.
@@ -499,18 +596,46 @@ fn native_of(wire: &str) -> Option<PathBuf> {
     }
 }
 
+/// Everything the watcher collected between two debounce rounds.
+#[derive(Debug, Default)]
+pub struct Taken {
+    pub paths: HashMap<PathBuf, u8>,
+    /// Events were lost and nobody knows where: rescan every root.
+    pub lost: bool,
+    /// The set overflowed: every dropped path lies inside this folder.
+    pub within: Option<PathBuf>,
+}
+
 /// What a debounce round found.
 #[derive(Debug, Default)]
 pub struct Processed {
     pub changes: Vec<IndexChange>,
-    /// Folders to list (recursively): new or moved-in ones.
+    /// Folders to list (recursively): new, moved-in or re-created ones.
     pub rescan: Vec<String>,
     /// Events were lost: list every root again.
     pub rescan_roots: bool,
 }
 
+/// True when `wire` or one of its ancestors is in `set`.
+fn covered(set: &HashSet<String>, wire: &str) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    let mut cur = wire;
+    loop {
+        if set.contains(cur) {
+            return true;
+        }
+        match path::parent(cur) {
+            Some(p) if p.len() < cur.len() => cur = p,
+            _ => return false,
+        }
+    }
+}
+
 /// Turns the collected events into index changes by looking at what is on disk
-/// now. Blocking (it stats files).
+/// now. Blocking (it stats files). Linear in the number of events (plus the
+/// depth of their paths), however many of them delete a whole tree.
 pub fn process_events(
     scope: &Scope,
     watch: Option<&WatchHub>,
@@ -529,16 +654,16 @@ pub fn process_events(
             Some((scope.unalias(wire), f))
         })
         .collect();
+    // Folders sort before everything inside them.
     items.sort();
 
-    let mut removed: Vec<String> = Vec::new();
-    let mut walked: Vec<String> = Vec::new();
+    let mut removed: HashSet<String> = HashSet::new();
+    let mut walked: HashSet<String> = HashSet::new();
     let mut upserted: HashSet<String> = HashSet::new();
     let mut parents: BTreeSet<String> = BTreeSet::new();
 
     for (wire, flags) in items {
-        if removed.iter().any(|r| is_within(r, &wire)) || walked.iter().any(|w| is_within(w, &wire))
-        {
+        if covered(&removed, &wire) || covered(&walked, &wire) {
             continue;
         }
         let Some(native) = native_of(&wire) else {
@@ -552,14 +677,16 @@ pub fn process_events(
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                 ) =>
             {
-                if scope.root_of(&wire).is_none() {
+                // Nothing was ever indexed for ignored paths and anything below
+                // an excluded mount: no removal to report.
+                if !scope.relevant(&wire) {
                     continue;
                 }
                 out.changes.push(IndexChange::Remove { path: wire.clone() });
                 if let Some(w) = watch {
                     w.forget_prefix(&wire);
                 }
-                removed.push(wire);
+                removed.insert(wire);
                 parents.extend(parent);
             }
             Err(_) => {}
@@ -579,9 +706,17 @@ pub fn process_events(
                     parent: parent_wire.clone(),
                     entry,
                 });
-                if real_dir && flags & NEWLY_SEEN != 0 {
+                if real_dir && flags & (NEWLY_SEEN | REMOVED | MOVED_OUT) != 0 {
+                    // A folder that was deleted (or moved away) and is here
+                    // again is a different folder to the kernel: its old
+                    // watch is dead, and the walk must make a new one.
+                    if flags & (REMOVED | MOVED_OUT | AMBIGUOUS) != 0
+                        && let Some(w) = watch
+                    {
+                        w.forget_prefix(&wire);
+                    }
                     out.rescan.push(wire.clone());
-                    walked.push(wire.clone());
+                    walked.insert(wire.clone());
                 }
                 if flags & (CREATED | REMOVED | MOVED_IN | MOVED_OUT | AMBIGUOUS) != 0 {
                     parents.insert(parent_wire);
@@ -592,7 +727,7 @@ pub fn process_events(
 
     // A folder whose children changed has a new mtime of its own.
     for dir in parents {
-        if upserted.contains(&dir) || walked.iter().any(|w| is_within(w, &dir)) {
+        if upserted.contains(&dir) || covered(&walked, &dir) {
             continue;
         }
         let Some(grand) = path::parent(&dir).map(str::to_string) else {
@@ -615,6 +750,89 @@ pub fn process_events(
         }
     }
     out
+}
+
+/// The folders whose fresh listings carry what `changes` say, in terms the
+/// walker can read: the parent of every upserted or removed path (a removed
+/// root is its own target, since nothing above it is in scope).
+pub fn folders_to_relist(scope: &Scope, changes: &[IndexChange]) -> BTreeSet<String> {
+    let mut dirs = BTreeSet::new();
+    for c in changes {
+        let dir = match c {
+            IndexChange::Upsert { parent, .. } => Some(parent.as_str()),
+            IndexChange::Remove { path } if scope.roots.contains(path) => Some(path.as_str()),
+            IndexChange::Remove { path } => path::parent(path),
+            IndexChange::Listing { dir, .. } | IndexChange::Clear { dir } => Some(dir.as_str()),
+        };
+        if let Some(d) = dir
+            && scope.allows(d, true)
+        {
+            dirs.insert(d.to_string());
+        }
+    }
+    dirs
+}
+
+/// Keeps a set of folders to relist within `max` entries by replacing them
+/// with their common ancestors, as deep as the bound allows. The flag says
+/// the result must be listed recursively (it stands for whole subtrees).
+pub fn bound_folders(scope: &Scope, dirs: BTreeSet<String>, max: usize) -> (Vec<String>, bool) {
+    if dirs.len() <= max {
+        return (dirs.into_iter().collect(), false);
+    }
+    let mut depth = dirs.iter().map(|d| path::segments(d).count()).max();
+    let mut cur = dirs;
+    while cur.len() > max
+        && let Some(d) = depth.filter(|d| *d > 0)
+    {
+        let d = d - 1;
+        depth = Some(d);
+        cur = cur
+            .into_iter()
+            .map(|dir| {
+                if path::segments(&dir).count() <= d {
+                    return dir;
+                }
+                let mut up = String::new();
+                for seg in path::segments(&dir).take(d) {
+                    up.push('/');
+                    up.push_str(seg);
+                }
+                if up.is_empty() {
+                    up.push('/');
+                }
+                // Never go above the root the folder belongs to.
+                if scope.root_of(&up).is_some() {
+                    up
+                } else {
+                    scope.root_of(&dir).map_or(dir.clone(), str::to_string)
+                }
+            })
+            .collect();
+    }
+    (cur.into_iter().collect(), true)
+}
+
+/// The folders to relist for an overflow that lost paths only inside `within`
+/// (a native path): that folder when it is in scope, else the roots below it.
+pub fn overflow_targets(scope: &Scope, within: &Path) -> Vec<String> {
+    let Some(wire) = within
+        .to_str()
+        .and_then(|s| paths::native_to_wire(paths::Flavor::CURRENT, s))
+        .map(|w| scope.unalias(w))
+    else {
+        return scope.roots.clone();
+    };
+    if scope.root_of(&wire).is_some() {
+        vec![wire]
+    } else {
+        scope
+            .roots
+            .iter()
+            .filter(|r| is_within(&wire, r))
+            .cloned()
+            .collect()
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -819,16 +1037,201 @@ mod tests {
 
     #[test]
     fn the_pending_set_is_bounded() {
-        let pending = Pending {
-            inner: Mutex::new(PendingInner::default()),
-            wake: Notify::new(),
-        };
+        let pending = Pending::new();
         for i in 0..(MAX_PENDING_PATHS + 10) {
             pending.add(PathBuf::from(format!("/x/{i}")), CREATED);
         }
         let g = pending.inner.lock().unwrap();
         assert_eq!(g.paths.len(), MAX_PENDING_PATHS);
-        assert!(g.overflow);
+        // The paths that didn't fit all lie in `/x`: that is what to rescan.
+        assert!(!g.overflow);
+        assert_eq!(g.overflow_within.as_deref(), Some(Path::new("/x")));
+    }
+
+    #[test]
+    fn removals_of_ignored_paths_are_not_reported() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir(r.join("docs")).unwrap();
+        let sc = scope_for(r);
+        let p = process_events(
+            &sc,
+            None,
+            ev(&[
+                (&r.join("node_modules/pkg/i.js"), REMOVED),
+                (&r.join("node_modules/deep/er/x.js"), REMOVED),
+                (&r.join("docs/scratch.tmp"), REMOVED),
+                (&r.join("docs/real.txt"), REMOVED),
+            ]),
+            false,
+        );
+        assert_eq!(removes(&p), [w(&r.join("docs/real.txt"))]);
+    }
+
+    #[test]
+    fn a_folder_that_was_deleted_and_recreated_is_listed_again() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir_all(r.join("again/sub")).unwrap();
+        let sc = scope_for(r);
+        // Deleted and re-created within one debounce window: the kernel sent
+        // both a delete and a create for it.
+        let p = process_events(
+            &sc,
+            None,
+            ev(&[(&r.join("again"), CREATED | REMOVED)]),
+            false,
+        );
+        assert_eq!(p.rescan, [w(&r.join("again"))]);
+        // A folder that only has a delete hint but exists is the same case.
+        let p = process_events(&sc, None, ev(&[(&r.join("again"), MOVED_OUT)]), false);
+        assert_eq!(p.rescan, [w(&r.join("again"))]);
+        // A plain modification isn't.
+        let p = process_events(&sc, None, ev(&[(&r.join("again"), MODIFIED)]), false);
+        assert!(p.rescan.is_empty());
+    }
+
+    #[test]
+    fn fifty_thousand_deletes_are_processed_in_linear_time() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let sc = scope_for(r);
+        let mut events = HashMap::new();
+        events.insert(r.join("gone"), REMOVED);
+        for d in 0..50 {
+            for f in 0..1000 {
+                events.insert(r.join(format!("gone/d{d}/f{f}")), REMOVED);
+            }
+        }
+        events.insert(r.join("gone-not"), REMOVED);
+        let started = std::time::Instant::now();
+        let p = process_events(&sc, None, events, false);
+        let took = started.elapsed();
+        // Everything below `gone` is covered by its removal.
+        assert_eq!(removes(&p), [w(&r.join("gone")), w(&r.join("gone-not"))]);
+        assert!(took < Duration::from_secs(3), "{took:?}");
+
+        // Spread over many folders: still one removal each, still quick.
+        let mut events = HashMap::new();
+        for d in 0..500 {
+            for f in 0..100 {
+                events.insert(r.join(format!("d{d}/f{f}")), REMOVED);
+            }
+        }
+        let started = std::time::Instant::now();
+        let p = process_events(&sc, None, events, false);
+        let took = started.elapsed();
+        assert_eq!(removes(&p).len(), 50_000);
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn events_for_ignored_paths_never_fill_the_pending_set() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let pending = Pending::new();
+        pending
+            .scope
+            .write()
+            .unwrap()
+            .replace(Arc::new(scope_for(r)));
+        for i in 0..(MAX_PENDING_PATHS + 100) {
+            pending.add(r.join(format!("node_modules/pkg/f{i}.js")), CREATED);
+            pending.add(r.join(format!("scratch{i}.tmp")), MODIFIED);
+        }
+        pending.add(r.join("kept.txt"), CREATED);
+        pending.add(PathBuf::from("/elsewhere/x"), CREATED);
+        let g = pending.inner.lock().unwrap();
+        assert!(!g.overflow && g.overflow_within.is_none());
+        assert_eq!(g.paths.keys().collect::<Vec<_>>(), [&r.join("kept.txt")]);
+    }
+
+    #[test]
+    fn overflow_remembers_where_the_lost_paths_were() {
+        let pending = Pending::new();
+        for i in 0..MAX_PENDING_PATHS {
+            pending.add(PathBuf::from(format!("/srv/a/f{i}")), CREATED);
+        }
+        pending.add(PathBuf::from("/srv/a/b/late"), CREATED);
+        pending.add(PathBuf::from("/srv/c/late"), CREATED);
+        {
+            let g = pending.inner.lock().unwrap();
+            assert_eq!(g.overflow_within.as_deref(), Some(Path::new("/srv")));
+            assert!(!g.overflow);
+        }
+        // Nothing in common: roots must be rescanned.
+        let p2 = Pending::new();
+        for i in 0..MAX_PENDING_PATHS {
+            p2.add(PathBuf::from(format!("/x/f{i}")), CREATED);
+        }
+        p2.add(PathBuf::from("rel/late"), CREATED);
+        p2.add(PathBuf::from("/x/late"), CREATED);
+        assert!(p2.inner.lock().unwrap().overflow);
+        // A lost-event error with no path is "unknown", whatever came before.
+        pending.overflow();
+        let g = pending.inner.lock().unwrap();
+        assert!(g.overflow && g.overflow_within.is_none());
+    }
+
+    #[test]
+    fn relist_targets_are_parents_and_bounded_by_common_ancestors() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let sc = scope_for(r);
+        let up = |parent: PathBuf| IndexChange::Upsert {
+            parent: w(&parent),
+            entry: keepnet_proto::agent::index::IndexEntry {
+                name: "x".into(),
+                kind: EntryKind::File,
+                size: 1,
+                mtime_ms: None,
+                symlink: false,
+                hidden: false,
+            },
+        };
+        let changes = vec![
+            up(r.join("a")),
+            up(r.join("a")),
+            IndexChange::Remove {
+                path: w(&r.join("b/gone.txt")),
+            },
+            // A removed root has no parent in scope: it is its own target.
+            IndexChange::Remove { path: w(r) },
+            // Ignored folders are not worth a listing.
+            up(r.join("node_modules")),
+        ];
+        let dirs = folders_to_relist(&sc, &changes);
+        assert_eq!(
+            dirs.iter().cloned().collect::<Vec<_>>(),
+            [w(r), w(&r.join("a")), w(&r.join("b"))]
+        );
+        // Within the bound: as they are.
+        let (v, recursive) = bound_folders(&sc, dirs.clone(), 10);
+        assert_eq!((v.len(), recursive), (3, false));
+
+        // Over the bound: common ancestors, as deep as the bound allows.
+        let many: BTreeSet<String> = (0..20)
+            .flat_map(|i| (0..5).map(move |j| (i, j)))
+            .map(|(i, j)| w(&r.join(format!("g{i}/h{j}"))))
+            .collect();
+        let (v, recursive) = bound_folders(&sc, many.clone(), 30);
+        assert!(recursive);
+        assert_eq!(v.len(), 20, "{v:?}");
+        assert!(v.contains(&w(&r.join("g3"))));
+        let (v, _) = bound_folders(&sc, many, 5);
+        assert_eq!(v, [w(r)], "never above the root");
+    }
+
+    #[test]
+    fn overflow_targets_stay_inside_the_scope() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let sc = scope_for(r);
+        assert_eq!(overflow_targets(&sc, &r.join("a/b")), [w(&r.join("a/b"))]);
+        // Above the root: just the roots below it.
+        assert_eq!(overflow_targets(&sc, r.parent().unwrap()), [w(r)]);
+        // Elsewhere: nothing.
+        assert!(overflow_targets(&sc, Path::new("/definitely/elsewhere")).is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -848,11 +1251,83 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let (events, overflow) = hub.take_events();
+        let Taken {
+            paths: events,
+            lost: overflow,
+            ..
+        } = hub.take_events();
         assert!(!overflow);
         assert!(events.contains_key(&r.join("watched/a.txt")), "{events:?}");
         assert!(!events.contains_key(&r.join("unwatched/b.txt")));
         assert!(!hub.has_pending());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_recreated_folder_gets_a_working_watch_again() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let dir = r.join("docs");
+        std::fs::create_dir(&dir).unwrap();
+        let sc = scope_for(r);
+        let hub = WatchHub::new(100);
+        hub.set_scope(Arc::new(scope_for(r)));
+        let generation = hub.begin_sweep();
+        hub.ensure(&w(&dir), generation);
+        // Deleted and created again before the debounce round runs.
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), hub.changed())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let taken = hub.take_events();
+        let p = process_events(&sc, Some(&hub), taken.paths, taken.lost);
+        assert_eq!(p.rescan, [w(&dir)], "the new folder is listed again");
+        // The walk that does it asks for a watch; the old one died with the
+        // old folder, so this must make a new one.
+        hub.ensure(&w(&dir), generation);
+        std::fs::write(dir.join("late.txt"), b"x").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                hub.changed().await;
+                if hub.take_events().paths.contains_key(&dir.join("late.txt")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("a file created in the new folder produced no event");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unwatched_folders_are_counted_once_however_often_they_are_visited() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir_all(r.join(d)).unwrap();
+        }
+        let hub = WatchHub::new(1);
+        let generation = hub.begin_sweep();
+        for d in ["a", "b", "c"] {
+            hub.ensure(&w(&r.join(d)), generation);
+        }
+        assert_eq!(hub.counts(), (1, 2));
+        // Scheduled rescans and stamp walks visit them again and again.
+        for _ in 0..10 {
+            for d in ["a", "b", "c"] {
+                hub.ensure(&w(&r.join(d)), generation);
+            }
+        }
+        assert_eq!(hub.counts(), (1, 2));
+        // A new walk starts the count afresh.
+        let gen2 = hub.begin_sweep();
+        assert_eq!(hub.counts().1, 0);
+        for d in ["a", "b", "c"] {
+            hub.ensure(&w(&r.join(d)), gen2);
+        }
+        assert_eq!(hub.counts(), (1, 2));
     }
 
     #[cfg(target_os = "linux")]

@@ -61,8 +61,12 @@ pub struct Journal {
     /// a listing stay contiguous.
     deferred: Vec<IndexChange>,
     deferred_weight: usize,
-    /// Watcher changes were dropped: only a walk or a reconcile can catch up.
+    /// Watcher changes were dropped (or a reconcile was promised and not yet
+    /// carried out): only a walk or a reconcile can catch up.
     needs_reconcile: bool,
+    /// Counts the times `needs_reconcile` was raised, so a reconcile that
+    /// started before the latest drop doesn't settle it.
+    reconcile_gen: u64,
     connected: bool,
     streaming: bool,
     conn_gen: u64,
@@ -81,6 +85,7 @@ impl Journal {
             deferred: Vec::new(),
             deferred_weight: 0,
             needs_reconcile: false,
+            reconcile_gen: 0,
             connected: false,
             streaming: false,
             conn_gen: 0,
@@ -105,6 +110,21 @@ impl Journal {
     }
     pub fn set_needs_reconcile(&mut self, v: bool) {
         self.needs_reconcile = v;
+        if v {
+            self.reconcile_gen += 1;
+        }
+    }
+    /// Identifies the current demand for a reconcile (see
+    /// [`Self::settle_reconcile`]).
+    pub fn reconcile_ticket(&self) -> u64 {
+        self.reconcile_gen
+    }
+    /// A reconcile that began at `ticket` was carried out. Does nothing when
+    /// the demand was raised again since.
+    pub fn settle_reconcile(&mut self, ticket: u64) {
+        if ticket == self.reconcile_gen {
+            self.needs_reconcile = false;
+        }
     }
     pub fn connected(&self) -> bool {
         self.connected
@@ -124,6 +144,7 @@ impl Journal {
             connected: self.connected,
             streaming: false,
             conn_gen: self.conn_gen,
+            reconcile_gen: self.reconcile_gen,
             ..Self::new(epoch)
         };
     }
@@ -183,7 +204,7 @@ impl Journal {
         if self.retained() + batches.len() > MAX_RETAINED_BATCHES
             || self.retained_weight + self.deferred_weight + w > MAX_RETAINED_CHANGES
         {
-            self.needs_reconcile = true;
+            self.set_needs_reconcile(true);
             return false;
         }
         if self.listing_open {
@@ -513,6 +534,30 @@ mod tests {
         j.push_watch(vec![rm(1)]);
         j.close_listing();
         assert_eq!(j.retained(), 2);
+    }
+
+    #[test]
+    fn a_reconcile_is_settled_only_by_the_one_that_began_after_the_last_demand() {
+        let mut j = Journal::new("e1".into());
+        j.set_needs_reconcile(true);
+        let first = j.reconcile_ticket();
+        // Changes were dropped while that reconcile ran.
+        for i in 0..200 {
+            j.push_watch(vec![rm(i)]);
+        }
+        assert!(j.needs_reconcile());
+        j.settle_reconcile(first);
+        assert!(j.needs_reconcile(), "the later drop is still unanswered");
+        let second = j.reconcile_ticket();
+        j.settle_reconcile(second);
+        assert!(!j.needs_reconcile());
+        // A reset keeps the count: an old ticket can't settle a new demand.
+        j.set_needs_reconcile(true);
+        let old = j.reconcile_ticket();
+        j.reset("e2".into());
+        j.set_needs_reconcile(true);
+        j.settle_reconcile(old);
+        assert!(j.needs_reconcile());
     }
 
     #[test]
