@@ -10,6 +10,16 @@ turned off, quick look says why, and the file stays one click from a download.
 `GET /api/v1/previews/capabilities` (and the startup log) lists what the hub
 found and what is disabled.
 
+## On a phone
+
+Quick look fills the screen on a phone (up to 767 px wide) and on a touch screen
+turned sideways, and stays above the on-screen keyboard while you edit text. Tap a
+file, or use its actions menu (⋮) and **Quick look**. Everything the keyboard does
+on a desktop has a button: previous, next, close and download in the header, find
+in the text tool bar and in the PDF toolbar, and Save and Discard in the editor's
+save bar. Pinch zooms a PDF and switches an image between fitting the screen and
+its actual size. Every control is at least 44 px.
+
 ## What each type needs
 
 | Type | How it's shown | Needs |
@@ -250,5 +260,8 @@ hostile-input-facing:
   replaced and complex layouts can shift. The first preview of a document takes a
   few seconds; later ones come from the cache.
 - **Password-protected or damaged files** show an error rather than a preview.
+- **Pinch on an image** switches between fit and actual size rather than zooming
+  freely; at actual size you pan by scrolling. There's no swipe between files: use
+  the previous and next buttons.
 - **Files over the limits** above, and files from an offline node that aren't
   cached yet, can't be previewed.
