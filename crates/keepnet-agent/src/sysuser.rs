@@ -18,6 +18,29 @@ pub fn user_name() -> Option<String> {
     })
 }
 
+/// The name for a command that grants access to this user: `DOMAIN\\name` on
+/// Windows when the domain is known (`%USERDOMAIN%` is the machine name for a
+/// local account), the plain name elsewhere. Empty values count as unset; with
+/// no name at all this is a placeholder to replace.
+pub fn qualified_user_name() -> String {
+    let domain = if cfg!(windows) {
+        std::env::var("USERDOMAIN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    } else {
+        None
+    };
+    qualify(domain.as_deref(), user_name().as_deref())
+}
+
+fn qualify(domain: Option<&str>, name: Option<&str>) -> String {
+    match (domain, name) {
+        (Some(domain), Some(name)) => format!("{domain}\\{name}"),
+        (None, Some(name)) => name.to_string(),
+        (_, None) => "<your user name>".to_string(),
+    }
+}
+
 /// The effective user ID.
 #[cfg(unix)]
 pub fn euid() -> u32 {
@@ -125,6 +148,17 @@ mod tests {
         if let Some(h) = home_dir() {
             assert!(h.is_absolute());
         }
+    }
+
+    #[test]
+    fn qualified_names() {
+        assert_eq!(
+            qualify(Some("WORKGROUP"), Some("alice")),
+            r"WORKGROUP\alice"
+        );
+        assert_eq!(qualify(None, Some("alice")), "alice");
+        assert_eq!(qualify(Some("WORKGROUP"), None), "<your user name>");
+        assert!(!qualified_user_name().is_empty());
     }
 
     #[cfg(unix)]

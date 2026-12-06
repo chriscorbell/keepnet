@@ -265,3 +265,109 @@ async fn environment_overrides_are_not_written_into_the_file() {
             .is_empty()
     );
 }
+
+/// Sets `dir` to `mode` and returns true when that really stops this user
+/// (reading it, or writing in it). When it doesn't, as for root, the folder
+/// is put back to 0700 and false means "skip the test".
+#[cfg(unix)]
+fn with_mode(dir: &std::path::Path, mode: u32, probe_read: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    let blocked = if probe_read {
+        std::fs::read_dir(dir).is_err()
+    } else {
+        std::fs::File::create(dir.join(".can-write")).is_err()
+    };
+    if !blocked {
+        let _ = std::fs::remove_file(dir.join(".can-write"));
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    blocked
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_config_folder_of_another_user_is_not_taken_for_not_enrolled() {
+    use std::os::unix::fs::PermissionsExt;
+    let hub = FakeHub::start().await;
+    let sb = Sandbox::new();
+    let config = sb.config_path();
+    let folder = config.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&config, "hub_url = \"x\"").unwrap();
+    // As if the volume were owned by another uid: nothing inside is reachable.
+    if !with_mode(&folder, 0o000, true) {
+        eprintln!("skipped: this user can read any folder (root)");
+        return;
+    }
+    let url = hub.url();
+    let vars = [
+        (ENV_HUB_URL, url.as_str()),
+        (ENV_JOIN_TOKEN, JOIN_TOKEN),
+        (ENV_ALLOW_INSECURE_HTTP, "true"),
+    ];
+    let err = bootstrap(&config, env(&vars)).await.unwrap_err();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let text = format!("{err:#}");
+    assert!(text.contains(config.to_str().unwrap()), "{text}");
+    assert!(text.contains("another user"), "{text}");
+    assert!(text.contains("chown"), "{text}");
+    assert_eq!(joins(&hub), 0, "the token must not be spent");
+    // Back to normal, the existing config is found.
+    assert_eq!(
+        bootstrap(&config, env(&vars)).await.unwrap(),
+        Bootstrap::AlreadyEnrolled {
+            token_ignored: true
+        }
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unwritable_config_folder_fails_before_the_token_is_spent() {
+    use std::os::unix::fs::PermissionsExt;
+    let hub = FakeHub::start().await;
+    let sb = Sandbox::new();
+    let url = hub.url();
+    let vars = [
+        (ENV_HUB_URL, url.as_str()),
+        (ENV_JOIN_TOKEN, JOIN_TOKEN),
+        (ENV_ALLOW_INSECURE_HTTP, "true"),
+    ];
+
+    // The folder exists but is read-only (a root-owned bind mount).
+    let folder = sb.dir.path().join("ro-existing");
+    std::fs::create_dir(&folder).unwrap();
+    let config = folder.join("agent.toml");
+    if !with_mode(&folder, 0o500, false) {
+        eprintln!("skipped: this user can write anywhere (root)");
+        return;
+    }
+    let err = bootstrap(&config, env(&vars)).await.unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains(folder.to_str().unwrap()), "{text}");
+    assert!(text.contains("uid"), "{text}");
+    assert!(text.contains("chown"), "{text}");
+    assert!(text.contains("unused"), "{text}");
+    assert!(!config.exists());
+
+    // The folder can't even be created under a read-only parent.
+    let config = folder.join("keepnet").join("agent.toml");
+    let err = bootstrap(&config, env(&vars)).await.unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("chown"), "{text}");
+    assert_eq!(joins(&hub), 0, "the token must not be spent");
+
+    // Once writable, the same call enrolls, and leaves no probe file behind.
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let got = within(30, "the bootstrap", bootstrap(&config, env(&vars)))
+        .await
+        .unwrap();
+    assert!(matches!(got, Bootstrap::Enrolled { .. }), "{got:?}");
+    assert_eq!(joins(&hub), 1);
+    let leftovers: Vec<_> = std::fs::read_dir(config.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+}

@@ -41,10 +41,22 @@ pub async fn bootstrap(
     let hub_url = var(ENV_HUB_URL);
     let token = var(ENV_JOIN_TOKEN);
 
-    if config_path.exists() {
-        return Ok(Bootstrap::AlreadyEnrolled {
-            token_ignored: token.is_some(),
-        });
+    // `exists()` is false on a permission error too, which would read as "not
+    // enrolled" and spend the join token again. Only Ok(false) means that.
+    match config_path.try_exists() {
+        Ok(true) => {
+            return Ok(Bootstrap::AlreadyEnrolled {
+                token_ignored: token.is_some(),
+            });
+        }
+        Ok(false) => {}
+        Err(e) => bail!(
+            "cannot look for the config file {}: {e}. The config folder belongs to another \
+             user: run the container as the uid that owns it, or chown the volume or folder \
+             to {}",
+            config_path.display(),
+            current_user()
+        ),
     }
     let (hub_url, token) = match (hub_url, token) {
         (None, None) => return Ok(Bootstrap::NotRequested),
@@ -65,10 +77,55 @@ pub async fn bootstrap(
         },
         ca_cert: var(ENV_CA_CERT).map(PathBuf::from),
     };
+    // The join token is single use: make sure the config can be written before
+    // the hub consumes it.
+    ensure_config_writable(config_path)?;
     let joined = enroll::join(&hub_url, &token, config_path, opts).await?;
     Ok(Bootstrap::Enrolled {
         node_name: joined.node_name,
     })
+}
+
+/// The user the agent runs as, for messages.
+fn current_user() -> String {
+    let name = crate::sysuser::user_name();
+    #[cfg(unix)]
+    {
+        let uid = crate::sysuser::euid();
+        match name {
+            Some(name) => format!("uid {uid} ({name})"),
+            None => format!("uid {uid}"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        name.unwrap_or_else(|| "the current user".into())
+    }
+}
+
+/// Creates the config folder and proves a file can be written there, so a
+/// read-only or foreign-owned folder fails before the join token is spent.
+fn ensure_config_writable(config_path: &Path) -> Result<()> {
+    let dir = match config_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let unusable = |e: &dyn std::fmt::Display| {
+        anyhow::anyhow!(
+            "cannot write to the config folder {}: {e}. Nothing was enrolled and the join \
+             token is unused. The agent runs as {}: chown the host folder or named volume \
+             to that user (or run the container as the user that owns it)",
+            dir.display(),
+            current_user()
+        )
+    };
+    crate::private::create_private_dir(dir).map_err(|e| unusable(&format!("{e:#}")))?;
+    let probe = dir.join(format!(".keepnet-write-probe-{}", std::process::id()));
+    let _ = std::fs::remove_file(&probe);
+    let file = crate::private::open_private(&probe).map_err(|e| unusable(&e))?;
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 fn parse_bool(name: &str, value: &str) -> Result<bool> {

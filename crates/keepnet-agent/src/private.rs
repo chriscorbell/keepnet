@@ -72,7 +72,9 @@ fn unix_problems(
             fix: format!("chmod {} {quoted}", if is_dir { "700" } else { "600" }),
         });
     }
-    if owner_uid != euid {
+    // Root reading another user's config isn't a privacy problem (root can read
+    // anything); the mode bits above still count.
+    if owner_uid != euid && euid != 0 {
         out.push(PrivacyProblem {
             message: format!("{kind} {shown} is owned by uid {owner_uid}, not by {user}"),
             fix: format!("sudo chown {user} {quoted}"),
@@ -83,10 +85,10 @@ fn unix_problems(
 
 /// The `icacls` command that makes a Windows file or folder owner-only.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn windows_fix(path: &Path, is_dir: bool) -> String {
+fn windows_fix(path: &Path, is_dir: bool, user: &str) -> String {
     let grant = if is_dir { "(OI)(CI)F" } else { "F" };
     format!(
-        "icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:{grant}\"",
+        "icacls \"{}\" /inheritance:r /grant:r \"{user}:{grant}\"",
         path.display()
     )
 }
@@ -389,7 +391,7 @@ mod imp {
 
         let shown = path.display();
         let kind = if is_dir { "folder" } else { "file" };
-        let fix = windows_fix(path, is_dir);
+        let fix = windows_fix(path, is_dir, &crate::sysuser::qualified_user_name());
         if dacl.is_null() {
             // No DACL at all means everyone has full access.
             return Ok(vec![PrivacyProblem {
@@ -505,6 +507,11 @@ mod tests {
         );
         // Both problems at once.
         assert_eq!(unix_problems(p, false, 0o100666, 0, 1000, "alice").len(), 2);
+        // Root reading someone else's private config is fine; loose modes still count.
+        assert!(unix_problems(p, false, 0o100600, 1000, 0, "root").is_empty());
+        let loose = unix_problems(p, false, 0o100644, 1000, 0, "root");
+        assert_eq!(loose.len(), 1);
+        assert!(loose[0].fix.starts_with("chmod 600"), "{:?}", loose[0]);
     }
 
     #[test]
@@ -512,13 +519,14 @@ mod tests {
         assert_eq!(
             windows_fix(
                 Path::new(r"C:\Users\alice\AppData\Roaming\keepnet\agent.toml"),
-                false
+                false,
+                r"DESKTOP-A\alice"
             ),
-            r#"icacls "C:\Users\alice\AppData\Roaming\keepnet\agent.toml" /inheritance:r /grant:r "%USERNAME%:F""#
+            r#"icacls "C:\Users\alice\AppData\Roaming\keepnet\agent.toml" /inheritance:r /grant:r "DESKTOP-A\alice:F""#
         );
         assert_eq!(
-            windows_fix(Path::new(r"C:\Users\alice\keepnet"), true),
-            r#"icacls "C:\Users\alice\keepnet" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F""#
+            windows_fix(Path::new(r"C:\Users\alice\keepnet"), true, "alice"),
+            r#"icacls "C:\Users\alice\keepnet" /inheritance:r /grant:r "alice:(OI)(CI)F""#
         );
     }
 
