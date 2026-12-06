@@ -76,6 +76,13 @@ pub struct Context {
     pub exists: fn(&Path) -> bool,
     /// Looks up another account by name (Unix; `None` when there is none).
     pub lookup_user: fn(&str) -> Option<UserInfo>,
+    /// The numeric owner of a file (Unix; `None` when it doesn't exist or the
+    /// platform has no such thing). Plans use it to catch a config file that
+    /// the account the service runs as can't read.
+    pub file_owner: fn(&Path) -> Option<u32>,
+    /// Whether the Windows service `keepnet-agent` already exists (`sc.exe
+    /// create` fails on an existing one, so a reinstall reconfigures it).
+    pub service_installed: bool,
 }
 
 fn real_exists(p: &Path) -> bool {
@@ -84,6 +91,27 @@ fn real_exists(p: &Path) -> bool {
 
 fn no_lookup(_: &str) -> Option<UserInfo> {
     None
+}
+
+fn no_owner(_: &Path) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn unix_file_owner(p: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().map(|m| m.uid())
+}
+
+/// True when `sc.exe query keepnet-agent` finds the service.
+#[cfg(windows)]
+fn windows_service_installed() -> bool {
+    std::process::Command::new("sc.exe")
+        .args(["query", SERVICE_NAME])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 impl Context {
@@ -103,6 +131,8 @@ impl Context {
             user_domain: None,
             exists: real_exists,
             lookup_user: no_lookup,
+            file_owner: no_owner,
+            service_installed: false,
         }
     }
 
@@ -125,12 +155,14 @@ impl Context {
             ctx.sudo_user = env("SUDO_USER").filter(|u| u != "root");
             ctx.xdg_config_home = abs_env("XDG_CONFIG_HOME");
             ctx.lookup_user = unix_lookup_user;
+            ctx.file_owner = unix_file_owner;
         }
         #[cfg(windows)]
         {
             ctx.local_app_data = abs_env("LOCALAPPDATA");
             ctx.app_data = abs_env("APPDATA");
             ctx.user_domain = env("USERDOMAIN");
+            ctx.service_installed = windows_service_installed();
         }
         #[cfg(not(any(unix, windows)))]
         let _ = abs_env;
@@ -254,13 +286,13 @@ pub struct Plan {
 }
 
 pub fn plan_install(ctx: &Context, req: &InstallRequest) -> Result<Plan> {
-    let binary = common::path_str(&req.binary)?;
+    let binary = common::platform_path(ctx.platform, &req.binary)?;
     if !common::is_abs(ctx.platform, &binary) {
         bail!("the agent binary path must be absolute: {binary}");
     }
     let config = match &req.config_path {
         Some(c) => {
-            let c = common::path_str(c)?;
+            let c = common::platform_path(ctx.platform, c)?;
             if !common::is_abs(ctx.platform, &c) {
                 bail!("the config path must be absolute: {c}");
             }

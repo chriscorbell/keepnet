@@ -11,6 +11,10 @@ use std::path::PathBuf;
 
 pub const LABEL: &str = "keepnet.agent";
 
+/// `sh -c` script: `$1` is the user ID, `$2` the plist path. Tries
+/// `launchctl bootstrap` up to 10 times, a second apart.
+const BOOTSTRAP_RETRY: &str = "i=0; until launchctl bootstrap \"gui/$1\" \"$2\"; do i=$((i+1)); [ \"$i\" -ge 10 ] && exit 1; sleep 1; done";
+
 fn home(ctx: &Context) -> Result<String> {
     path_str(&ctx.home)
 }
@@ -123,9 +127,13 @@ pub(crate) fn plan_install(
             PlannedCommand::new("launchctl", &["bootout", &format!("{domain}/{LABEL}")])
                 .ignoring_failure(),
         );
+        // launchd removes a booted-out job asynchronously, so an immediate
+        // bootstrap can fail with "Input/output error". Retry for a few
+        // seconds. The values are passed as positional arguments, never
+        // spliced into the script, so any path is safe.
         plan.commands.push(PlannedCommand::new(
-            "launchctl",
-            &["bootstrap", &domain, &plist],
+            "/bin/sh",
+            &["-c", BOOTSTRAP_RETRY, "sh", &uid.to_string(), &plist],
         ));
     } else {
         plan.notes.push(format!(

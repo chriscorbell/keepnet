@@ -1,7 +1,7 @@
 //! Windows: a per-user startup task by default, or a Windows service with
 //! `--service` (needs Administrator and the account the service runs as).
 
-use super::common::{join, parent, path_str, win_quote, xml_escape};
+use super::common::{join, parent, platform_path, win_quote, xml_escape};
 use super::{
     Context, FileEncoding, InstallRequest, Plan, PlannedCommand, PlannedFile, Platform,
     UninstallRequest, enroll_first,
@@ -15,10 +15,10 @@ const CONHOST: &str = "%SystemRoot%\\System32\\conhost.exe";
 
 fn local_app_data(ctx: &Context) -> Result<String> {
     match &ctx.local_app_data {
-        Some(p) => path_str(p),
+        Some(p) => platform_path(Platform::Windows, p),
         None => Ok(join(
             Platform::Windows,
-            &path_str(&ctx.home)?,
+            &platform_path(Platform::Windows, &ctx.home)?,
             &["AppData", "Local"],
         )),
     }
@@ -26,10 +26,10 @@ fn local_app_data(ctx: &Context) -> Result<String> {
 
 fn app_data(ctx: &Context) -> Result<String> {
     match &ctx.app_data {
-        Some(p) => path_str(p),
+        Some(p) => platform_path(Platform::Windows, p),
         None => Ok(join(
             Platform::Windows,
-            &path_str(&ctx.home)?,
+            &platform_path(Platform::Windows, &ctx.home)?,
             &["AppData", "Roaming"],
         )),
     }
@@ -242,27 +242,72 @@ fn service_install(
              --config C:\\Users\\alice\\AppData\\Roaming\\keepnet\\agent.toml"
         );
     };
-    let log = join(
-        Platform::Windows,
-        &parent(Platform::Windows, config_path),
-        &["agent.log"],
-    );
+    let config_dir = parent(Platform::Windows, config_path);
+    let dir_name = config_dir.rsplit(['\\', '/']).next().unwrap_or_default();
+    let unc_root = config_dir
+        .strip_prefix("\\\\")
+        .is_some_and(|rest| rest.split('\\').count() < 3);
+    if dir_name.is_empty() || dir_name.ends_with(':') || unc_root {
+        bail!(
+            "the config file {config_path} must be in a folder of its own, for example \
+             C:\\Users\\alice\\AppData\\Roaming\\keepnet\\agent.toml: the service account is \
+             given that whole folder"
+        );
+    }
+    let log = join(Platform::Windows, &config_dir, &["agent.log"]);
     let bin_path = format!(
         "{} service --config {} --log-file {}",
         win_quote(binary)?,
         win_quote(config_path)?,
         win_quote(&log)?
     );
-    let mut plan = Plan {
-        summary: format!(
+    let mut plan = Plan::default();
+    // `sc.exe create` fails with error 1073 on an existing service, so a
+    // reinstall reconfigures it instead (and stops it first so the new binary
+    // and config apply when it is started again).
+    let verb = if ctx.service_installed {
+        plan.summary = format!(
+            "Updated the Keepnet agent's existing Windows service \"{SERVICE_NAME}\" to run as {account}."
+        );
+        plan.before
+            .push(PlannedCommand::new("sc.exe", &["stop", SERVICE_NAME]).ignoring_failure());
+        "config"
+    } else {
+        plan.summary = format!(
             "Installed the Keepnet agent as the Windows service \"{SERVICE_NAME}\" running as {account}."
-        ),
-        ..Plan::default()
+        );
+        "create"
     };
+
+    // The config folder was made private to whoever ran `join`. Hand it to the
+    // service account so the service can read its config and write its log.
+    let grantee = icacls_account(account);
+    plan.commands.push(PlannedCommand::new(
+        "icacls.exe",
+        &[
+            &config_dir,
+            "/grant:r",
+            &format!("{grantee}:(OI)(CI)F"),
+            "/T",
+        ],
+    ));
+    plan.commands.push(PlannedCommand::new(
+        "icacls.exe",
+        &[&config_dir, "/setowner", &grantee, "/T"],
+    ));
+    let installer = task_user_id(ctx);
+    let same_account = same_account(ctx, account);
+    if !same_account {
+        plan.commands.push(PlannedCommand::new(
+            "icacls.exe",
+            &[&config_dir, "/remove:g", &installer, "/T"],
+        ));
+    }
+
     plan.commands.push(PlannedCommand::new(
         "sc.exe",
         &[
-            "create",
+            verb,
             SERVICE_NAME,
             "binPath=",
             &bin_path,
@@ -293,16 +338,45 @@ fn service_install(
             "restart/5000/restart/5000/restart/60000",
         ],
     ));
+    let access = if same_account {
+        format!("{grantee} has full control of it and owns it.")
+    } else {
+        format!(
+            "{grantee} has full control of it and owns it, and {installer} was removed from its \
+             access list, so it stays private to {grantee}."
+        )
+    };
     plan.notes.push(format!(
-        "The service is created but not started: Windows needs the account's password first. \
+        "The service is {} not started: Windows needs the account's password first. \
          Open services.msc, double-click Keepnet Agent, choose the Log On tab, and enter the \
          password for {account} (the password is never put on a command line). Then start it \
          from there or with: sc.exe start {SERVICE_NAME}\n\
-         The account needs the config file {config_path} (enroll as that account with \
-         keepnet-agent join, or pass --config when you do) and the right to log on as a \
-         service (Windows grants it when you set the password in services.msc).\n\
-         Log: {log}"
+         The right to log on as a service is granted when you set the password in services.msc.\n\
+         The config folder {config_dir} (the config file {config_path} and the log {log}) was \
+         handed to the service account with icacls: {access} Run `keepnet-agent doctor` as that \
+         account too, not as yourself, for example: runas /user:{account} \"{binary} doctor \
+         --config {config_path}\"\n\
+         Log: {log}",
+        if ctx.service_installed {
+            "updated and stopped, and is"
+        } else {
+            "created but"
+        }
     ));
+    if ctx.service_installed {
+        plan.notes.push(
+            "`sc.exe config` with obj= clears the stored password, so enter the password again \
+             in services.msc before starting the service."
+                .to_string(),
+        );
+    }
+    if !dir_name.eq_ignore_ascii_case("keepnet") {
+        plan.warnings.push(format!(
+            "The whole folder {config_dir} and everything in it is handed to {grantee}, because \
+             the service needs the config and log there. Use a folder that holds only the \
+             agent's files (for example ...\\keepnet\\agent.toml) unless that is what you want."
+        ));
+    }
     if privileged_account(account) {
         plan.warnings.push(format!(
             "The agent will run as {account}. The hub can then read and write everything on \
@@ -313,6 +387,38 @@ fn service_install(
         plan.blockers.push(enroll_first(config_path, true, None));
     }
     Ok(plan)
+}
+
+/// The account name as `icacls` wants it: the service manager's `LocalSystem`
+/// and `NT AUTHORITY\NetworkService` spellings aren't account names.
+fn icacls_account(account: &str) -> String {
+    let a = account.trim();
+    match a.to_lowercase().as_str() {
+        "localsystem" => "SYSTEM".to_string(),
+        "nt authority\\networkservice" => "NT AUTHORITY\\NETWORK SERVICE".to_string(),
+        "nt authority\\localservice" => "NT AUTHORITY\\LOCAL SERVICE".to_string(),
+        _ => a.to_string(),
+    }
+}
+
+/// Whether `account` is the account running the installer (so there is
+/// nobody to remove from the config folder's access list).
+fn same_account(ctx: &Context, account: &str) -> bool {
+    let a = account.trim().to_lowercase();
+    let (domain, name) = match a.rsplit_once('\\') {
+        Some((d, n)) => (Some(d), n),
+        None => (None, a.as_str()),
+    };
+    if name != ctx.user.to_lowercase() {
+        return false;
+    }
+    match domain {
+        None | Some(".") => true,
+        Some(d) => ctx
+            .user_domain
+            .as_deref()
+            .is_some_and(|ud| ud.to_lowercase() == d),
+    }
 }
 
 pub(crate) fn plan_uninstall(ctx: &Context, req: &UninstallRequest) -> Result<Plan> {

@@ -17,6 +17,32 @@ pub(crate) fn path_str(p: &Path) -> Result<String> {
     }
 }
 
+/// A path as text for `platform`'s service definitions. On Windows a
+/// verbatim prefix (`\\?\C:\...`, which `canonicalize` produces) is dropped:
+/// Task Scheduler and the service manager want the plain form.
+pub(crate) fn platform_path(platform: Platform, p: &Path) -> Result<String> {
+    let s = path_str(p)?;
+    Ok(match platform {
+        Platform::Windows => strip_verbatim(&s),
+        _ => s,
+    })
+}
+
+/// `\\?\C:\dir` becomes `C:\dir` and `\\?\UNC\server\share` becomes
+/// `\\server\share`. Anything else is returned unchanged.
+pub(crate) fn strip_verbatim(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest.is_char_boundary(4) && rest[..4].eq_ignore_ascii_case("UNC\\") {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
+}
+
 pub(crate) fn sep(platform: Platform) -> char {
     match platform {
         Platform::Windows => '\\',

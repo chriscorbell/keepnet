@@ -35,6 +35,14 @@ fn lookup(name: &str) -> Option<UserInfo> {
     }
 }
 
+fn owned_by_alice(_: &Path) -> Option<u32> {
+    Some(1000)
+}
+
+fn owned_by_nobody_known(_: &Path) -> Option<u32> {
+    None
+}
+
 fn linux() -> Context {
     let mut ctx = Context::new(Platform::Linux, "/home/alice", "alice");
     ctx.uid = Some(1000);
@@ -142,7 +150,8 @@ fn linux_user_unit() {
         lines(&plan),
         [
             "systemctl --user daemon-reload",
-            "systemctl --user enable --now keepnet-agent.service"
+            "systemctl --user enable keepnet-agent.service",
+            "systemctl --user restart keepnet-agent.service"
         ]
     );
     assert!(plan.blockers.is_empty());
@@ -302,7 +311,8 @@ fn linux_system_unit_via_sudo_user() {
         lines(&plan),
         [
             "systemctl daemon-reload",
-            "systemctl enable --now keepnet-agent.service"
+            "systemctl enable keepnet-agent.service",
+            "systemctl restart keepnet-agent.service"
         ]
     );
     assert!(plan.warnings.is_empty());
@@ -454,6 +464,121 @@ fn linux_uninstall_system() {
     assert!(err.contains("needs root"), "{err}");
 }
 
+#[test]
+fn linux_reinstall_restarts_a_running_agent() {
+    // `enable --now` is a no-op on a running unit; `restart` makes a new
+    // binary or config path take effect (and starts a stopped one).
+    let plan = plan_install(&linux(), &unix_req()).unwrap();
+    let l = lines(&plan);
+    let enable = l
+        .iter()
+        .position(|c| c.ends_with("enable keepnet-agent.service"))
+        .unwrap();
+    assert_eq!(
+        l[enable + 1],
+        "systemctl --user restart keepnet-agent.service"
+    );
+    assert!(!l.iter().any(|c| c.contains("--now")), "{l:?}");
+
+    let mut ctx = linux_root();
+    ctx.sudo_user = Some("bob".into());
+    let l = lines(&plan_install(&ctx, &unix_req()).unwrap());
+    assert_eq!(l.last().unwrap(), "systemctl restart keepnet-agent.service");
+
+    // --no-start neither starts nor restarts.
+    let mut r = unix_req();
+    r.start = false;
+    assert!(
+        !lines(&plan_install(&linux(), &r).unwrap())
+            .iter()
+            .any(|c| c.contains("restart"))
+    );
+}
+
+#[test]
+fn linux_system_unit_blocks_when_the_config_belongs_to_another_user() {
+    // `sudo keepnet-agent --config /home/alice/... install --system --user bob`:
+    // bob can't read alice's private config file.
+    let mut ctx = linux_root();
+    ctx.file_owner = owned_by_alice;
+    let mut r = unix_req();
+    r.system = true;
+    r.user = Some("bob".into());
+    r.config_path = Some(PathBuf::from("/home/alice/.config/keepnet/agent.toml"));
+    let plan = plan_install(&ctx, &r).unwrap();
+    let blocker = plan.blockers.join("\n");
+    assert!(blocker.contains("belongs to user ID 1000"), "{blocker}");
+    assert!(blocker.contains("bob (user ID 1001)"), "{blocker}");
+    assert!(
+        blocker.contains("sudo chown -R bob /home/alice/.config/keepnet"),
+        "{blocker}"
+    );
+    assert!(blocker.contains("`keepnet-agent join` as bob"), "{blocker}");
+    // A dry run still shows the plan, with the problem as a warning.
+    assert!(render(&plan, true).contains("Warning: a real run would stop here: the config file"));
+    assert!(err_text(apply(&plan)).contains("belongs to user ID 1000"));
+
+    // Paths with spaces are quoted in the fix.
+    r.config_path = Some(PathBuf::from("/home/alice/my files/agent.toml"));
+    let blocker = plan_install(&ctx, &r).unwrap().blockers.join("\n");
+    assert!(
+        blocker.contains("sudo chown -R bob '/home/alice/my files'"),
+        "{blocker}"
+    );
+
+    // Same owner, or an owner we can't tell: no blocker.
+    let mut ok = linux_root();
+    ok.file_owner = owned_by_nobody_known;
+    assert!(plan_install(&ok, &r).unwrap().blockers.is_empty());
+    let mut bob_owns = linux_root();
+    bob_owns.file_owner = |_| Some(1001);
+    assert!(plan_install(&bob_owns, &r).unwrap().blockers.is_empty());
+
+    // The invoking user's own user unit is checked too.
+    let mut me = linux();
+    me.file_owner = |_| Some(0);
+    let blocker = plan_install(&me, &unix_req()).unwrap().blockers.join("\n");
+    assert!(blocker.contains("belongs to user ID 0"), "{blocker}");
+    assert!(blocker.contains("sudo chown -R alice"), "{blocker}");
+}
+
+#[test]
+fn linux_uninstall_system_says_which_scope_was_removed() {
+    // With sudo but without --system, only the system unit is removed.
+    let mut ctx = linux_root();
+    ctx.sudo_user = Some("bob".into());
+    let plan = plan_uninstall(&ctx, &UninstallRequest::default()).unwrap();
+    assert!(
+        plan.summary
+            .contains("systemd system service (/etc/systemd/system/keepnet-agent.service)"),
+        "{}",
+        plan.summary
+    );
+    assert!(
+        plan.summary.contains("user service, if you have one"),
+        "{}",
+        plan.summary
+    );
+    let notes = plan.notes.join("\n");
+    assert!(
+        notes.contains("removed the system service only")
+            && notes.contains("`keepnet-agent uninstall` as bob, without sudo"),
+        "{notes}"
+    );
+
+    // Not via sudo (a root login): the note still points at the user unit.
+    let plan = plan_uninstall(&linux_root(), &UninstallRequest::default()).unwrap();
+    assert!(plan.notes.join("\n").contains("as that user, without sudo"));
+
+    // The user-unit uninstall names its scope.
+    let plan = plan_uninstall(&linux(), &UninstallRequest::default()).unwrap();
+    assert!(
+        plan.summary.contains("systemd user service"),
+        "{}",
+        plan.summary
+    );
+}
+
 // ---- macOS ---------------------------------------------------------------
 
 #[test]
@@ -483,14 +608,39 @@ fn macos_launch_agent() {
     ] {
         assert!(plist.contains(want), "missing {want:?} in\n{plist}");
     }
+    assert_eq!(plan.commands.len(), 2);
     assert_eq!(
-        lines(&plan),
-        [
-            "launchctl bootout gui/501/keepnet.agent",
-            "launchctl bootstrap gui/501 /Users/alice/Library/LaunchAgents/keepnet.agent.plist"
-        ]
+        cmd_line(&plan.commands[0]),
+        "launchctl bootout gui/501/keepnet.agent"
     );
     assert!(plan.commands[0].ignore_failure);
+    // The bootstrap retries (launchd removes a booted-out job asynchronously)
+    // and gets the user ID and plist as positional arguments.
+    let boot = &plan.commands[1];
+    assert_eq!(boot.program, "/bin/sh");
+    assert!(!boot.ignore_failure);
+    assert_eq!(boot.args[0], "-c");
+    assert_eq!(
+        boot.args[2..],
+        [
+            "sh",
+            "501",
+            "/Users/alice/Library/LaunchAgents/keepnet.agent.plist"
+        ]
+    );
+    for want in [
+        "until launchctl bootstrap \"gui/$1\" \"$2\"",
+        "-ge 10",
+        "sleep 1",
+        "exit 1",
+    ] {
+        assert!(
+            boot.args[1].contains(want),
+            "missing {want:?} in {}",
+            boot.args[1]
+        );
+    }
+    assert!(!boot.args[1].contains("501") && !boot.args[1].contains("Users"));
     let notes = plan.notes.join("\n");
     assert!(
         notes.contains("System Settings > Privacy & Security > Full Disk Access"),
@@ -684,9 +834,30 @@ fn windows_service() {
             .contains("Windows service \"keepnet-agent\" running as .\\alice")
     );
     assert!(plan.files.is_empty());
-    let [create, description, failure] = &plan.commands[..] else {
+    let [grant, owner, create, description, failure] = &plan.commands[..] else {
         panic!("{:?}", plan.commands)
     };
+    // The service account is the installing user here, so nobody is removed.
+    assert_eq!(grant.program, "icacls.exe");
+    assert_eq!(
+        grant.args,
+        [
+            r"C:\Users\alice\AppData\Roaming\keepnet",
+            "/grant:r",
+            r".\alice:(OI)(CI)F",
+            "/T"
+        ]
+    );
+    assert_eq!(
+        owner.args,
+        [
+            r"C:\Users\alice\AppData\Roaming\keepnet",
+            "/setowner",
+            r".\alice",
+            "/T"
+        ]
+    );
+    assert!(plan.before.is_empty());
     assert_eq!(create.program, "sc.exe");
     assert_eq!(
         create.args,
@@ -765,6 +936,233 @@ fn windows_service_errors() {
     }
 }
 
+fn service_installed_win() -> Context {
+    let mut ctx = elevated_win();
+    ctx.service_installed = true;
+    ctx
+}
+
+#[test]
+fn windows_service_hands_the_config_folder_to_another_account() {
+    let mut r = service_req();
+    r.service_account = Some(r".\svc-keepnet".into());
+    let plan = plan_install(&elevated_win(), &r).unwrap();
+    let dir = r"C:\Users\alice\AppData\Roaming\keepnet";
+    let l = lines(&plan);
+    assert_eq!(
+        l[..4],
+        [
+            format!(r"icacls.exe {dir} /grant:r .\svc-keepnet:(OI)(CI)F /T"),
+            format!(r"icacls.exe {dir} /setowner .\svc-keepnet /T"),
+            // The installing user comes off the folder, so it is private to
+            // the service account (what doctor checks, run as that account).
+            format!(r"icacls.exe {dir} /remove:g EXAMPLE-PC\alice /T"),
+            l[3].clone(),
+        ]
+    );
+    assert!(
+        l[3].starts_with("sc.exe create keepnet-agent binPath= "),
+        "{l:?}"
+    );
+    // Every icacls argument is its own argument.
+    for c in plan.commands.iter().filter(|c| c.program == "icacls.exe") {
+        assert_eq!(c.args[0], dir);
+        assert_eq!(c.args.last().unwrap(), "/T");
+        assert!(!c.ignore_failure);
+    }
+    let notes = plan.notes.join("\n");
+    assert!(
+        notes.contains(r"handed to the service account with icacls"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(r"EXAMPLE-PC\alice was removed from its access list"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(r".\svc-keepnet has full control of it and owns it"),
+        "{notes}"
+    );
+    assert!(notes.contains(r"runas /user:.\svc-keepnet"), "{notes}");
+    assert!(notes.contains("keepnet-agent doctor"), "{notes}");
+    assert!(
+        notes.contains("keepnet-agent.exe doctor --config"),
+        "{notes}"
+    );
+    // Rendered as pasteable Windows command lines.
+    let out = render(&plan, true);
+    assert!(
+        out.contains(r#"Would run icacls.exe C:\Users\alice\AppData\Roaming\keepnet /grant:r ".\svc-keepnet:(OI)(CI)F" /T"#),
+        "{out}"
+    );
+
+    // Same account as the installer (any spelling): nobody to remove.
+    for account in [r".\alice", "alice", r"EXAMPLE-PC\ALICE"] {
+        let mut r = service_req();
+        r.service_account = Some(account.into());
+        let plan = plan_install(&elevated_win(), &r).unwrap();
+        assert!(
+            !lines(&plan).iter().any(|c| c.contains("/remove:g")),
+            "{account}"
+        );
+    }
+    // A different domain with the same name is another account.
+    let mut r = service_req();
+    r.service_account = Some(r"OTHER\alice".into());
+    assert!(
+        lines(&plan_install(&elevated_win(), &r).unwrap())
+            .iter()
+            .any(|c| c.contains("/remove:g"))
+    );
+}
+
+#[test]
+fn windows_service_as_local_system_grants_system() {
+    let mut r = service_req();
+    r.service_account = Some("LocalSystem".into());
+    r.allow_root = true;
+    let plan = plan_install(&elevated_win(), &r).unwrap();
+    let l = lines(&plan);
+    assert!(l[0].contains("/grant:r SYSTEM:(OI)(CI)F /T"), "{l:?}");
+    assert!(l[1].contains("/setowner SYSTEM /T"), "{l:?}");
+    assert!(l[2].contains(r"/remove:g EXAMPLE-PC\alice /T"), "{l:?}");
+    // sc.exe still gets the service manager's own spelling.
+    let create = plan
+        .commands
+        .iter()
+        .find(|c| c.args[0] == "create")
+        .unwrap();
+    assert_eq!(
+        create.args[create.args.iter().position(|a| a == "obj=").unwrap() + 1],
+        "LocalSystem"
+    );
+
+    r.service_account = Some(r"NT AUTHORITY\NetworkService".into());
+    let l = lines(&plan_install(&elevated_win(), &r).unwrap());
+    assert!(
+        l[0].contains(r"/grant:r NT AUTHORITY\NETWORK SERVICE:(OI)(CI)F"),
+        "{l:?}"
+    );
+}
+
+#[test]
+fn windows_service_refuses_to_hand_over_a_drive_root() {
+    for config in [r"C:\agent.toml", r"\\server\share\agent.toml"] {
+        let mut r = service_req();
+        r.config_path = Some(PathBuf::from(config));
+        let err = err_text(plan_install(&elevated_win(), &r));
+        assert!(err.contains("folder of its own"), "{config}: {err}");
+    }
+    // An unusual folder name is allowed but warned about.
+    let mut r = service_req();
+    r.config_path = Some(PathBuf::from(r"C:\Users\alice\Documents\agent.toml"));
+    let plan = plan_install(&elevated_win(), &r).unwrap();
+    assert!(
+        plan.warnings
+            .join("\n")
+            .contains(r"C:\Users\alice\Documents and everything in it")
+    );
+}
+
+#[test]
+fn windows_service_reinstall_reconfigures_instead_of_creating() {
+    // `sc.exe create` fails with error 1073 on an existing service.
+    let plan = plan_install(&service_installed_win(), &service_req()).unwrap();
+    assert!(plan.summary.contains("Updated"), "{}", plan.summary);
+    assert_eq!(lines(&plan)[0], "sc.exe stop keepnet-agent");
+    assert!(plan.before[0].ignore_failure);
+    assert!(!lines(&plan).iter().any(|c| c.starts_with("sc.exe create")));
+    let config = plan
+        .commands
+        .iter()
+        .find(|c| c.program == "sc.exe" && c.args[0] == "config")
+        .unwrap();
+    assert_eq!(
+        config.args,
+        [
+            "config",
+            "keepnet-agent",
+            "binPath=",
+            "\"C:\\Program Files\\Keepnet\\keepnet-agent.exe\" service --config \"C:\\Users\\alice\\AppData\\Roaming\\keepnet\\agent.toml\" --log-file \"C:\\Users\\alice\\AppData\\Roaming\\keepnet\\agent.log\"",
+            "start=",
+            "auto",
+            "obj=",
+            ".\\alice",
+            "DisplayName=",
+            "Keepnet Agent"
+        ]
+    );
+    // Description and failure actions are still set, after the config.
+    let l = lines(&plan);
+    assert!(
+        l.iter()
+            .any(|c| c.starts_with("sc.exe description keepnet-agent"))
+    );
+    assert!(
+        l.iter()
+            .any(|c| c.starts_with("sc.exe failure keepnet-agent"))
+    );
+    let notes = plan.notes.join("\n");
+    assert!(notes.contains("clears the stored password"), "{notes}");
+
+    // A fresh install still creates (and has nothing to stop).
+    let plan = plan_install(&elevated_win(), &service_req()).unwrap();
+    assert!(
+        lines(&plan)
+            .iter()
+            .any(|c| c.starts_with("sc.exe create keepnet-agent"))
+    );
+    assert!(plan.before.is_empty());
+    assert!(!plan.notes.join("\n").contains("clears the stored password"));
+}
+
+#[test]
+fn windows_paths_lose_the_verbatim_prefix() {
+    // canonicalize() on Windows produces \\?\ paths; the task XML and the
+    // service binPath must carry the plain form.
+    let mut r = req(r"\\?\C:\Program Files\Keepnet\keepnet-agent.exe");
+    r.config_path = Some(PathBuf::from(
+        r"\\?\C:\Users\alice\AppData\Roaming\keepnet\agent.toml",
+    ));
+    let plan = plan_install(&win(), &r).unwrap();
+    let xml = text_of(&plan);
+    assert!(!xml.contains(r"\\?\"), "{xml}");
+    assert!(
+        xml.contains("&quot;C:\\Program Files\\Keepnet\\keepnet-agent.exe&quot; run --config &quot;C:\\Users\\alice\\AppData\\Roaming\\keepnet\\agent.toml&quot;"),
+        "{xml}"
+    );
+
+    let mut r = service_req();
+    r.binary = PathBuf::from(r"\\?\UNC\fileserver\tools\keepnet-agent.exe");
+    r.config_path = Some(PathBuf::from(
+        r"\\?\C:\Users\alice\AppData\Roaming\keepnet\agent.toml",
+    ));
+    let plan = plan_install(&elevated_win(), &r).unwrap();
+    let all = plan
+        .commands
+        .iter()
+        .flat_map(|c| c.args.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!all.contains(r"\\?\"), "{all}");
+    assert!(all.contains(r#""\\fileserver\tools\keepnet-agent.exe" service --config "C:\Users\alice\AppData\Roaming\keepnet\agent.toml""#), "{all}");
+    assert!(
+        all.contains(r"C:\Users\alice\AppData\Roaming\keepnet /grant:r"),
+        "{all}"
+    );
+
+    // A verbatim LOCALAPPDATA is cleaned as well, and other paths are untouched.
+    let mut ctx = win();
+    ctx.local_app_data = Some(PathBuf::from(r"\\?\C:\Users\alice\AppData\Local"));
+    let plan = plan_install(&ctx, &win_req()).unwrap();
+    assert_eq!(
+        plan.files[0].path,
+        PathBuf::from(r"C:\Users\alice\AppData\Local\keepnet\keepnet-agent-task.xml")
+    );
+    let plan = plan_install(&win(), &win_req()).unwrap();
+    assert!(text_of(&plan).contains(r"C:\Program Files\Keepnet"));
+}
+
 #[test]
 fn windows_uninstall() {
     let plan = plan_uninstall(&win(), &UninstallRequest::default()).unwrap();
@@ -831,7 +1229,7 @@ fn render_says_what_was_or_would_be_done() {
         "{dry}"
     );
     assert!(
-        dry.contains("Would run systemctl --user enable --now keepnet-agent.service"),
+        dry.contains("Would run systemctl --user restart keepnet-agent.service"),
         "{dry}"
     );
     assert!(!dry.contains("Wrote "));
@@ -875,10 +1273,16 @@ fn render_quotes_command_lines_readably() {
         out.contains("Would run schtasks /Run /TN \"Keepnet Agent\""),
         "{out}"
     );
-    let mut r = unix_req();
-    r.config_path = Some(PathBuf::from("/home/alice/it's/agent.toml"));
-    let plan = plan_install(&mac(), &r).unwrap();
-    assert!(render(&plan, true).contains("Would run launchctl bootstrap gui/501 /Users/alice/Library/LaunchAgents/keepnet.agent.plist"));
+    let plan = plan_install(&mac(), &unix_req()).unwrap();
+    let out = render(&plan, true);
+    assert!(
+        out.contains("Would run /bin/sh -c 'i=0; until launchctl bootstrap \"gui/$1\" \"$2\"; do"),
+        "{out}"
+    );
+    assert!(
+        out.contains("sleep 1; done' sh 501 /Users/alice/Library/LaunchAgents/keepnet.agent.plist"),
+        "{out}"
+    );
 }
 
 // ---- apply ---------------------------------------------------------------

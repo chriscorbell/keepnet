@@ -1,10 +1,10 @@
 //! systemd: a user unit by default, a system unit that runs as a named user
 //! with `--system` (or when run as root).
 
-use super::common::{join, path_str, systemd_word, valid_unix_user};
+use super::common::{join, parent, path_str, systemd_word, valid_unix_user};
 use super::{
     Context, InstallRequest, Plan, PlannedCommand, PlannedFile, Platform, UninstallRequest,
-    enroll_first,
+    enroll_first, quote_arg,
 };
 use anyhow::{Result, bail};
 use std::path::PathBuf;
@@ -15,6 +15,7 @@ const SYSTEM_UNIT_DIR: &str = "/etc/systemd/system";
 /// The account a system unit runs as, with the folders that depend on it.
 struct Target {
     name: String,
+    uid: Option<u32>,
     home: String,
     /// Whether `XDG_CONFIG_HOME` applies (only for the invoking user).
     own_env: bool,
@@ -42,6 +43,7 @@ impl Target {
 fn invoking_target(ctx: &Context) -> Result<Target> {
     Ok(Target {
         name: ctx.user.clone(),
+        uid: ctx.uid,
         home: path_str(&ctx.home)?,
         own_env: true,
     })
@@ -85,6 +87,7 @@ fn system_target(
     match (ctx.lookup_user)(&name) {
         Some(info) => Ok(Some(Target {
             name,
+            uid: Some(info.uid),
             home: path_str(&info.home)?,
             own_env: false,
         })),
@@ -176,9 +179,15 @@ fn user_install(
         &["--user", "daemon-reload"],
     ));
     if req.start {
+        // `enable --now` does nothing to a unit that is already running, so a
+        // reinstall would keep running the old binary and config until reboot.
         plan.commands.push(PlannedCommand::new(
             "systemctl",
-            &["--user", "enable", "--now", UNIT_NAME],
+            &["--user", "enable", UNIT_NAME],
+        ));
+        plan.commands.push(PlannedCommand::new(
+            "systemctl",
+            &["--user", "restart", UNIT_NAME],
         ));
     } else {
         plan.commands.push(PlannedCommand::new(
@@ -215,6 +224,7 @@ fn user_install(
         &config_path,
         req.config_path.is_some(),
         None,
+        &me,
     );
     Ok(plan)
 }
@@ -255,10 +265,10 @@ fn system_install(
     plan.commands
         .push(PlannedCommand::new("systemctl", &["daemon-reload"]));
     if req.start {
-        plan.commands.push(PlannedCommand::new(
-            "systemctl",
-            &["enable", "--now", UNIT_NAME],
-        ));
+        plan.commands
+            .push(PlannedCommand::new("systemctl", &["enable", UNIT_NAME]));
+        plan.commands
+            .push(PlannedCommand::new("systemctl", &["restart", UNIT_NAME]));
     } else {
         plan.commands
             .push(PlannedCommand::new("systemctl", &["enable", UNIT_NAME]));
@@ -283,6 +293,7 @@ fn system_install(
         &config_path,
         req.config_path.is_some(),
         as_user,
+        &target,
     );
     Ok(plan)
 }
@@ -293,10 +304,30 @@ fn check_config(
     config_path: &str,
     explicit: bool,
     as_user: Option<&str>,
+    target: &Target,
 ) {
-    if !(ctx.exists)(std::path::Path::new(config_path)) {
+    let path = std::path::Path::new(config_path);
+    if !(ctx.exists)(path) {
         plan.blockers
             .push(enroll_first(config_path, explicit, as_user));
+        return;
+    }
+    // The config file is private to its owner (mode 0600), so a service that
+    // runs as someone else can't read it.
+    if let (Some(owner), Some(uid)) = ((ctx.file_owner)(path), target.uid)
+        && owner != uid
+    {
+        let dir = parent(Platform::Linux, config_path);
+        plan.blockers.push(format!(
+            "the config file {config_path} belongs to user ID {owner}, but the agent will run \
+             as {} (user ID {uid}) and the file is private to its owner, so it couldn't read \
+             it. Hand the folder over with: sudo chown -R {} {} (or run `keepnet-agent join` as \
+             {} to create the config there)",
+            target.name,
+            target.name,
+            quote_arg(&dir, false),
+            target.name
+        ));
     }
 }
 
@@ -313,13 +344,24 @@ pub(crate) fn plan_uninstall(ctx: &Context, req: &UninstallRequest) -> Result<Pl
         }
         let unit_path = join(Platform::Linux, SYSTEM_UNIT_DIR, &[UNIT_NAME]);
         let mut plan = Plan {
-            summary: "Removed the Keepnet agent's systemd system service.".to_string(),
-            remove: vec![PathBuf::from(unit_path)],
+            summary: format!(
+                "Removed the Keepnet agent's systemd system service ({unit_path}). A systemd \
+                 user service, if you have one, is separate and was not touched."
+            ),
+            remove: vec![PathBuf::from(&unit_path)],
             ..Plan::default()
         };
         plan.before.push(
             PlannedCommand::new("systemctl", &["disable", "--now", UNIT_NAME]).ignoring_failure(),
         );
+        let who = match &ctx.sudo_user {
+            Some(u) => format!("as {u}, without sudo"),
+            None => "as that user, without sudo".to_string(),
+        };
+        plan.notes.push(format!(
+            "This removed the system service only. If you also installed a user service (an \
+             install made without sudo), remove it by running `keepnet-agent uninstall` {who}."
+        ));
         plan.commands
             .push(PlannedCommand::new("systemctl", &["daemon-reload"]));
         let target = system_target(ctx, req.user.as_deref(), false, false)?;
