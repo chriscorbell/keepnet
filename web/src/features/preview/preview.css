@@ -19,13 +19,20 @@
   left: 0;
   right: 0;
   /* The visible height: --ql-height follows the visual viewport while an on-screen keyboard is up. */
-  height: var(--ql-height, 100vh);
-  height: var(--ql-height, 100dvh);
+  /* No dvh (older browsers): the bottom edge holds the box to the screen. */
+  bottom: 0;
   z-index: 90;
   animation-name: ql-fade;
-  /* The header owns the top inset; the sides and bottom pad the whole panel. */
-  padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
+  /* The header owns the top inset; the sides and bottom pad the whole panel. A keyboard that is up
+     covers the home indicator, so its inset isn't kept then (--ql-pad-bottom). */
+  padding: 0 var(--safe-right) var(--ql-pad-bottom, var(--safe-bottom)) var(--safe-left);
   overscroll-behavior: contain;
+}
+@supports (height: 100dvh) {
+  .ql.is-overlay {
+    bottom: auto;
+    height: var(--ql-height, 100dvh);
+  }
 }
 @keyframes ql-in {
   from {

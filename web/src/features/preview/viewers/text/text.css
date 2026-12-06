@@ -232,6 +232,10 @@
   .text-viewer .cm-gutters {
     font-size: 11px;
   }
+  /* Line numbers share the editor's line height, or they sit above the 16 px text's baseline. */
+  .text-viewer.is-editable .cm-gutters {
+    font-size: inherit;
+  }
 
   /* CodeMirror's search panel: touch-sized fields and buttons, the close button in the corner. */
   .text-viewer .cm-panel.cm-search {
@@ -291,8 +295,15 @@
     flex: none;
     max-width: 9em;
   }
+  .text-bars > .text-savebar .text-bar-note {
+    max-width: 12em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .text-viewer .cm-panel.cm-search {
-    max-height: 45vh;
+    /* Of what's visible: with the keyboard up that can be very little. */
+    max-height: calc(var(--ql-height, 100dvh) * 0.4);
     overflow-y: auto;
   }
 }

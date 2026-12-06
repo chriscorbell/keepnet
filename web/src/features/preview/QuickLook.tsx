@@ -76,9 +76,11 @@ function useVisibleViewport(ref: { current: HTMLElement | null }, active: boolea
       if (vv.scale <= 1.01 && window.innerHeight - vv.height > 80) {
         el.style.setProperty('--ql-top', `${Math.max(0, vv.offsetTop)}px`)
         el.style.setProperty('--ql-height', `${vv.height}px`)
+        el.style.setProperty('--ql-pad-bottom', '0px')
       } else {
         el.style.removeProperty('--ql-top')
         el.style.removeProperty('--ql-height')
+        el.style.removeProperty('--ql-pad-bottom')
       }
     }
     apply()
@@ -89,6 +91,7 @@ function useVisibleViewport(ref: { current: HTMLElement | null }, active: boolea
       vv.removeEventListener('scroll', apply)
       el.style.removeProperty('--ql-top')
       el.style.removeProperty('--ql-height')
+      el.style.removeProperty('--ql-pad-bottom')
     }
   }, [ref, active])
 }
@@ -296,14 +299,12 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
   )
 
   // A modal dialog on a phone, a complementary region beside the list elsewhere. The list's key
-  // handler ignores events inside dialogs, so the overlay handles its own keys above.
-  return phone ? (
-    <div {...common} role="dialog" aria-modal="true">
+  // handler ignores events inside dialogs, so the overlay handles its own keys above. One element
+  // either way: switching (a keyboard making a sideways tablet short, say) must not remount the
+  // viewer and lose an edit in progress.
+  return (
+    <section {...common} role={phone ? 'dialog' : 'complementary'} aria-modal={phone ? true : undefined}>
       {content}
-    </div>
-  ) : (
-    <aside {...common} role="complementary">
-      {content}
-    </aside>
+    </section>
   )
 }
