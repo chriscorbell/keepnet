@@ -100,6 +100,29 @@
   font-size: 12px;
   color: var(--danger);
 }
+.transfer-verify {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.transfer-verify svg {
+  flex: none;
+}
+.transfer-verify.is-verified {
+  color: var(--ok);
+}
+.transfer-verify.is-mismatch {
+  color: var(--danger);
+}
+.transfer-note {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.transfer.is-waiting_node .transfer-icon {
+  color: var(--warn);
+}
 .transfer-actions {
   display: flex;
   flex: none;
@@ -121,6 +144,12 @@
 }
 .transfer.is-waiting .transfer-fill {
   background: var(--warn);
+}
+.transfer.is-waiting_node .transfer-fill {
+  background: var(--warn);
+}
+.transfer.is-paused .transfer-fill {
+  background: var(--text-faint);
 }
 .transfer-bar.is-indeterminate .transfer-fill {
   width: 35%;

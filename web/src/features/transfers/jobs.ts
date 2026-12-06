@@ -3,7 +3,19 @@
  * ids, status changes, and the speed and time-left estimates; the work itself (uploads, copies)
  * lives with whoever creates the job. Pure apart from an injectable clock, so it is easy to test.
  */
-import type { Job, JobControls, JobInit, JobUpdate, TransferStore } from './types'
+import { describeError, isApiError } from '../../api/client'
+import type { TransferJob } from '../../proto/generated'
+import { serverJobFields, serverJobId } from './serverJobs'
+import {
+  cancelTransfer,
+  clearTransfers,
+  deleteTransfer,
+  pauseTransfer,
+  refreshServerJobs,
+  resumeTransfer,
+  retryTransfer,
+} from './server'
+import type { Job, JobControls, JobInit, TransferStore } from './types'
 
 export interface TransferStoreOptions {
   /** Milliseconds since an arbitrary start; defaults to `Date.now`. */
@@ -21,6 +33,8 @@ interface Entry {
   /** Time and byte count of the last speed sample. */
   sampleAt: number
   sampleBytes: number
+  /** Hub jobs: the hub's last answer, and a problem with the user's last control action. */
+  server?: { updatedAt: number; controlError: string | null }
 }
 
 const FINISHED = new Set<Job['status']>(['done', 'failed', 'cancelled'])
@@ -71,7 +85,7 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
     return { ...job, etaSeconds: Math.max(0, (bytesTotal - job.bytesDone) / speedBps) }
   }
 
-  function apply(e: Entry, patch: JobUpdate): Job {
+  function apply(e: Entry, patch: Partial<Job>): Job {
     const before = e.job
     let job: Job = { ...before, ...patch }
     if (job.status !== before.status) {
@@ -103,6 +117,65 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
       canRetry: status !== 'done' && e.controls.retry !== undefined,
     }
     publish()
+  }
+
+  /** Hub ids the user dismissed that the hub may still list for a moment. */
+  const dismissed = new Set<string>()
+
+  const sameJob = (a: Job, b: Job): boolean => {
+    for (const key of Object.keys(a) as (keyof Job)[]) {
+      if (key === 'notes') continue
+      if (a[key] !== b[key]) return false
+    }
+    return a.notes.length === b.notes.length && a.notes.every((n, i) => n === b.notes[i])
+  }
+
+  /** Runs a call to the hub for a job; the hub's answer arrives through the next sync. */
+  function hubCall(id: string, call: (serverId: string) => Promise<unknown>) {
+    const e = entries.get(id)
+    if (!e?.job.serverId || !e.server) return
+    const serverId = e.job.serverId
+    if (e.server.controlError !== null) {
+      e.server.controlError = null
+      e.job = { ...e.job, error: null }
+      publish()
+    }
+    call(serverId)
+      .catch((err: unknown) => {
+        const cur = entries.get(id)
+        if (!cur?.server) return
+        const message = describeError(err)
+        cur.server.controlError = message
+        cur.job = { ...cur.job, error: message }
+        publish()
+      })
+      .finally(() => void refreshServerJobs())
+  }
+
+  function serverControls(id: string): JobControls {
+    return {
+      cancel: () => hubCall(id, cancelTransfer),
+      retry: () => hubCall(id, retryTransfer),
+      pause: () => hubCall(id, pauseTransfer),
+      resume: () => hubCall(id, resumeTransfer),
+    }
+  }
+
+  /** Folds the hub's answer for a job into its entry. Returns true when the job changed. */
+  function updateServerEntry(e: Entry, t: TransferJob): boolean {
+    const server = e.server!
+    if (server.updatedAt !== t.updated_at_ms) server.controlError = null
+    server.updatedAt = t.updated_at_ms
+    const fields = serverJobFields(t)
+    if (server.controlError !== null) fields.error = server.controlError
+    const before = e.job
+    let job = apply(e, fields)
+    // Bytes that stood still for a poll or two must pull the speed down, too.
+    if (before.status === 'running' && job.status === 'running' && job.bytesDone === before.bytesDone && job.bytesTotal === before.bytesTotal) {
+      job = sampleSpeed(e, job)
+    }
+    e.job = job
+    return !sameJob(before, job)
   }
 
   return {
@@ -159,6 +232,8 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
       const e = entries.get(id)
       if (!e || isFinished(e.job)) return
       e.controls.cancel()
+      // A hub job follows what the hub says (the next sync); it may refuse (already done).
+      if (e.job.serverId !== null) return
       // The work may have finished the job itself while winding down (it calls `finish`).
       finish(id, 'cancelled')
     },
@@ -166,6 +241,10 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
     retry(id) {
       const e = entries.get(id)
       if (!e || !e.job.canRetry || !e.controls.retry) return
+      if (e.job.serverId !== null) {
+        e.controls.retry()
+        return
+      }
       e.job = {
         ...e.job,
         status: 'running',
@@ -180,19 +259,66 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
       e.controls.retry()
     },
 
-    // M5 contract stubs; the transfers builder implements them.
     pause(id) {
-      entries.get(id)?.controls.pause?.()
+      const e = entries.get(id)
+      if (e && (e.job.serverId === null || e.job.canPause)) e.controls.pause?.()
     },
 
     resume(id) {
-      entries.get(id)?.controls.resume?.()
+      const e = entries.get(id)
+      if (e && (e.job.serverId === null || e.job.canResume)) e.controls.resume?.()
     },
 
-    syncServerJobs() {},
+    syncServerJobs(list) {
+      let changed = false
+      const listed = new Set(list.map((t) => t.id))
+      for (const hubId of dismissed) if (!listed.has(hubId)) dismissed.delete(hubId)
+      // Jobs the hub no longer lists (cleared, or its history trimmed) go away here too.
+      for (const id of order) {
+        const e = entries.get(id)!
+        if (e.job.serverId !== null && !listed.has(e.job.serverId)) {
+          entries.delete(id)
+          changed = true
+        }
+      }
+      const added: string[] = []
+      for (const t of list) {
+        if (dismissed.has(t.id)) continue
+        const id = serverJobId(t.id)
+        const e = entries.get(id)
+        if (e) {
+          if (updateServerEntry(e, t)) changed = true
+          continue
+        }
+        const t0 = now()
+        const fields = serverJobFields(t)
+        const job: Job = { ...fields, id, speedBps: null, etaSeconds: null }
+        entries.set(id, { job, controls: serverControls(id), sampleAt: t0, sampleBytes: job.bytesDone, server: { updatedAt: t.updated_at_ms, controlError: null } })
+        added.push(id)
+        changed = true
+      }
+      if (!changed) return
+      // The hub lists newest first; new jobs go in front of what the panel already shows.
+      order = [...added, ...order.filter((id) => entries.has(id))]
+      publish()
+    },
 
     remove(id) {
-      if (!entries.delete(id)) return
+      const e = entries.get(id)
+      if (!e) return
+      const serverId = e.job.serverId
+      if (serverId !== null) {
+        // The hub keeps unfinished jobs; only a finished one can be dismissed.
+        if (!isFinished(e.job)) return
+        dismissed.add(serverId)
+        void deleteTransfer(serverId)
+          .catch((err: unknown) => {
+            // Already gone is fine; otherwise it comes back with the next poll.
+            if (!(isApiError(err) && err.status === 404)) dismissed.delete(serverId)
+          })
+          .finally(() => void refreshServerJobs())
+      }
+      entries.delete(id)
       order = order.filter((x) => x !== id)
       publish()
     },
@@ -200,9 +326,23 @@ export function createTransferStore(options: TransferStoreOptions = {}): Transfe
     clearFinished() {
       const keep = order.filter((id) => !isFinished(entries.get(id)!.job))
       if (keep.length === order.length) return
-      for (const id of order) if (!keep.includes(id)) entries.delete(id)
+      const hubIds: string[] = []
+      for (const id of order) {
+        if (keep.includes(id)) continue
+        const serverId = entries.get(id)!.job.serverId
+        if (serverId !== null) hubIds.push(serverId)
+        entries.delete(id)
+      }
       order = keep
       publish()
+      if (hubIds.length > 0) {
+        for (const h of hubIds) dismissed.add(h)
+        void clearTransfers()
+          .catch(() => {
+            for (const h of hubIds) dismissed.delete(h)
+          })
+          .finally(() => void refreshServerJobs())
+      }
     },
 
     subscribe(listener) {

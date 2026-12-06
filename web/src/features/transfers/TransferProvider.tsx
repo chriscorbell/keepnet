@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react'
 import { addLeaveBlocker } from '../../app/unsaved'
 import { createTransferStore, isActive } from './jobs'
+import { getServerJobs, refreshServerJobs, resetServerJobs, subscribeServerJobs } from './server'
 import type { Job, TransferStore } from './types'
 
 interface Transfers {
@@ -10,11 +11,58 @@ interface Transfers {
 
 const Ctx = createContext<Transfers | null>(null)
 
+/** How often the hub's jobs are polled while one is unfinished, and while none is. */
+export const POLL_BUSY_MS = 1000
+export const POLL_IDLE_MS = 15_000
+
+const unfinished = (state: string) => state !== 'done' && state !== 'failed' && state !== 'cancelled'
+
 /** Owns the one job store of the app and re-renders consumers when any job changes. */
 export function TransferProvider({ children }: { children: ReactNode }) {
   const store = useMemo(() => createTransferStore(), [])
   // Closing or reloading the tab would cut uploads and copies short: the browser asks first.
-  useEffect(() => addLeaveBlocker(() => store.getSnapshot().some(isActive)), [store])
+  // Jobs on the hub keep going without the tab, so only this tab's own jobs count.
+  useEffect(() => addLeaveBlocker(() => store.getSnapshot().some((j) => j.serverId === null && isActive(j))), [store])
+
+  // Mirror the hub's jobs: poll quickly while one is unfinished, slowly otherwise, not while the
+  // tab is hidden, and right away when something changes the list or the tab comes back. The
+  // provider only exists while signed in (it sits inside the sign-in gate), so this stops with it.
+  useEffect(() => {
+    let timer: number | undefined
+    let stopped = false
+
+    const schedule = () => {
+      window.clearTimeout(timer)
+      if (stopped || document.visibilityState !== 'visible') return
+      const busy = getServerJobs().some((j) => unfinished(j.state))
+      timer = window.setTimeout(poll, busy ? POLL_BUSY_MS : POLL_IDLE_MS)
+    }
+    const poll = () => {
+      window.clearTimeout(timer)
+      void refreshServerJobs().then(schedule)
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') poll()
+      else window.clearTimeout(timer)
+    }
+    const unsubscribe = subscribeServerJobs(() => {
+      store.syncServerJobs(getServerJobs())
+      schedule()
+    })
+
+    store.syncServerJobs(getServerJobs())
+    if (document.visibilityState === 'visible') poll()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+      unsubscribe()
+      // What the session fetched goes with it.
+      resetServerJobs()
+    }
+  }, [store])
+
   const jobs = useSyncExternalStore(store.subscribe, store.getSnapshot)
   const value = useMemo(() => ({ jobs, store }), [jobs, store])
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>

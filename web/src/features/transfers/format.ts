@@ -45,8 +45,12 @@ export function jobDetail(job: Job): string {
       return 'Waiting to start…'
     case 'waiting':
       return 'Waiting for your answer…'
+    case 'waiting_node':
+      return `Waiting for ${job.waitingFor ?? 'a node'} to come back online`
+    case 'paused':
+      return job.bytesTotal ? `Paused · ${formatSize(job.bytesDone)} of ${formatSize(job.bytesTotal)}` : 'Paused'
     case 'running': {
-      if (job.bytesTotal !== null) {
+      if (job.bytesTotal !== null && job.bytesTotal > 0) {
         parts.push(`${formatSize(job.bytesDone)} of ${formatSize(job.bytesTotal)}`)
         if (job.speedBps !== null && job.speedBps > 0) parts.push(`${formatSize(job.speedBps)}/s`)
         if (job.etaSeconds !== null) parts.push(formatEta(job.etaSeconds))
@@ -72,4 +76,20 @@ export function jobDetail(job: Job): string {
   if (job.itemsFailed > 0) parts.push(`${job.itemsFailed} failed`)
   if (job.itemsSkipped > 0) parts.push(`${job.itemsSkipped} skipped`)
   return parts.join(' · ')
+}
+
+/** The line about checking the copy, or null when the job has none. */
+export function verificationText(v: Job['verification']): string | null {
+  switch (v) {
+    case 'checking':
+      return 'Checking what was already copied…'
+    case 'verifying':
+      return 'Verifying…'
+    case 'verified':
+      return 'Verified'
+    case 'mismatch':
+      return 'Hash mismatch'
+    default:
+      return null
+  }
 }

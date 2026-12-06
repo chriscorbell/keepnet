@@ -1,21 +1,60 @@
 import { useState } from 'react'
-import { ChevronDown, ChevronUp, CircleAlert, CircleCheck, Copy, FolderInput, RotateCcw, Upload, X } from 'lucide-react'
+import {
+  ChevronDown,
+  ChevronUp,
+  CircleAlert,
+  CircleCheck,
+  Copy,
+  FolderInput,
+  Pause,
+  Play,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldEllipsis,
+  Upload,
+  WifiOff,
+  X,
+} from 'lucide-react'
 import { isActive, isFinished } from './jobs'
-import { jobDetail, jobFraction, overallPercent } from './format'
+import { jobDetail, jobFraction, overallPercent, verificationText } from './format'
 import { useTransfers } from './TransferProvider'
-import type { Job, JobKind } from './types'
+import type { Job, JobKind, Verification } from './types'
 import './transfers.css'
 
 const KIND_ICON: Record<JobKind, typeof Upload> = { upload: Upload, copy: Copy, move: FolderInput }
 
-function JobRow({ job, onCancel, onRetry, onDismiss }: { job: Job; onCancel: () => void; onRetry: () => void; onDismiss: () => void }) {
-  const Icon = job.status === 'done' ? CircleCheck : job.status === 'failed' ? CircleAlert : KIND_ICON[job.kind]
+const VERIFY_ICON: Record<Verification, typeof ShieldCheck> = {
+  checking: ShieldEllipsis,
+  verifying: ShieldEllipsis,
+  verified: ShieldCheck,
+  mismatch: ShieldAlert,
+}
+
+interface RowActions {
+  onCancel: () => void
+  onRetry: () => void
+  onPause: () => void
+  onResume: () => void
+  onDismiss: () => void
+}
+
+function JobRow({ job, onCancel, onRetry, onPause, onResume, onDismiss }: { job: Job } & RowActions) {
+  const Icon =
+    job.status === 'done' ? CircleCheck : job.status === 'failed' ? CircleAlert : job.status === 'waiting_node' ? WifiOff : KIND_ICON[job.kind]
+  const VerifyIcon = job.verification ? VERIFY_ICON[job.verification] : null
+  const verifyText = verificationText(job.verification)
   const fraction = jobFraction(job)
   const active = isActive(job)
   const indeterminate = active && fraction === null && job.status === 'running'
   const pct = fraction === null ? undefined : Math.round(fraction * 100)
   return (
-    <li className={`transfer is-${job.status}`} data-testid="transfer-job">
+    <li
+      className={`transfer is-${job.status}`}
+      data-testid="transfer-job"
+      data-job-status={job.status}
+      data-verification={job.verification ?? undefined}
+    >
       <Icon size={16} aria-hidden="true" className="transfer-icon" />
       <div className="transfer-main">
         <div className="transfer-title" title={job.title}>
@@ -34,14 +73,35 @@ function JobRow({ job, onCancel, onRetry, onDismiss }: { job: Job; onCancel: () 
           </div>
         )}
         <div className="transfer-detail">{jobDetail(job)}</div>
+        {VerifyIcon && verifyText && (
+          <div className={`transfer-verify is-${job.verification}`}>
+            <VerifyIcon size={13} aria-hidden="true" />
+            <span>{verifyText}</span>
+          </div>
+        )}
         {active && job.currentItem && (
           <div className="transfer-current" title={job.currentItem}>
             {job.currentItem}
           </div>
         )}
         {job.error && <div className="transfer-error">{job.error}</div>}
+        {job.notes.map((note) => (
+          <div key={note} className="transfer-note">
+            {note}
+          </div>
+        ))}
       </div>
       <div className="transfer-actions">
+        {job.canPause && (
+          <button type="button" className="icon-btn" aria-label={`Pause ${job.title}`} title="Pause" onClick={onPause}>
+            <Pause size={15} aria-hidden="true" />
+          </button>
+        )}
+        {job.canResume && (
+          <button type="button" className="icon-btn" aria-label={`Resume ${job.title}`} title="Resume" onClick={onResume}>
+            <Play size={15} aria-hidden="true" />
+          </button>
+        )}
         {job.canRetry && (
           <button type="button" className="icon-btn" aria-label={`Retry ${job.title}`} title="Retry" onClick={onRetry}>
             <RotateCcw size={15} aria-hidden="true" />
@@ -114,7 +174,15 @@ export function TransferPanel() {
           </header>
           <ul className="transfers-list">
             {jobs.map((job) => (
-              <JobRow key={job.id} job={job} onCancel={() => store.cancel(job.id)} onRetry={() => store.retry(job.id)} onDismiss={() => store.remove(job.id)} />
+              <JobRow
+                key={job.id}
+                job={job}
+                onCancel={() => store.cancel(job.id)}
+                onRetry={() => store.retry(job.id)}
+                onPause={() => store.pause(job.id)}
+                onResume={() => store.resume(job.id)}
+                onDismiss={() => store.remove(job.id)}
+              />
             ))}
           </ul>
         </>
