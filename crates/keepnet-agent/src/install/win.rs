@@ -244,12 +244,12 @@ fn service_install(
     };
     let config_dir = parent(Platform::Windows, config_path);
     let dir_name = config_dir.rsplit(['\\', '/']).next().unwrap_or_default();
-    let unc_root = config_dir
-        .strip_prefix("\\\\")
-        .is_some_and(|rest| rest.split('\\').count() < 3);
-    if dir_name.is_empty() || dir_name.ends_with(':') || unc_root {
+    // The whole folder is handed to the service account (recursively), so it
+    // must be the agent's own: never a profile, a drive root or a share.
+    if !dir_name.eq_ignore_ascii_case("keepnet") {
         bail!(
-            "the config file {config_path} must be in a folder of its own, for example \
+            "the config file {config_path} must be in a folder named keepnet that holds only \
+             the agent's files, for example \
              C:\\Users\\alice\\AppData\\Roaming\\keepnet\\agent.toml: the service account is \
              given that whole folder"
         );
@@ -279,8 +279,14 @@ fn service_install(
         "create"
     };
 
-    // The config folder was made private to whoever ran `join`. Hand it to the
-    // service account so the service can read its config and write its log.
+    // The config folder was made private to whoever ran `join`. Give the
+    // service account full control so the service can read its config and
+    // write its status and log, and keep the Administrators group (by SID, so
+    // it works in every language) so an elevated reinstall can still reach
+    // it. Then take the installing user off it, so it stays private to the
+    // service account (what doctor checks, run as that account; it accepts
+    // SYSTEM and Administrators). The removal comes second: the
+    // Administrators entry keeps the elevated installer able to walk the tree.
     let grantee = icacls_account(account);
     plan.commands.push(PlannedCommand::new(
         "icacls.exe",
@@ -288,12 +294,9 @@ fn service_install(
             &config_dir,
             "/grant:r",
             &format!("{grantee}:(OI)(CI)F"),
+            &format!("{ADMINISTRATORS_SID}:(OI)(CI)F"),
             "/T",
         ],
-    ));
-    plan.commands.push(PlannedCommand::new(
-        "icacls.exe",
-        &[&config_dir, "/setowner", &grantee, "/T"],
     ));
     let installer = task_user_id(ctx);
     let same_account = same_account(ctx, account);
@@ -339,11 +342,11 @@ fn service_install(
         ],
     ));
     let access = if same_account {
-        format!("{grantee} has full control of it and owns it.")
+        format!("{grantee} and the Administrators group have full control of it.")
     } else {
         format!(
-            "{grantee} has full control of it and owns it, and {installer} was removed from its \
-             access list, so it stays private to {grantee}."
+            "{grantee} and the Administrators group have full control of it, and {installer} \
+             was removed from its access list, so it stays private to {grantee}."
         )
     };
     plan.notes.push(format!(
@@ -354,8 +357,8 @@ fn service_install(
          The right to log on as a service is granted when you set the password in services.msc.\n\
          The config folder {config_dir} (the config file {config_path} and the log {log}) was \
          handed to the service account with icacls: {access} Run `keepnet-agent doctor` as that \
-         account too, not as yourself, for example: runas /user:{account} \"{binary} doctor \
-         --config {config_path}\"\n\
+         account too, not as yourself, for example: runas /user:{account} \"\\\"{binary}\\\" \
+         doctor --config \\\"{config_path}\\\"\"\n\
          Log: {log}",
         if ctx.service_installed {
             "updated and stopped, and is"
@@ -370,13 +373,6 @@ fn service_install(
                 .to_string(),
         );
     }
-    if !dir_name.eq_ignore_ascii_case("keepnet") {
-        plan.warnings.push(format!(
-            "The whole folder {config_dir} and everything in it is handed to {grantee}, because \
-             the service needs the config and log there. Use a folder that holds only the \
-             agent's files (for example ...\\keepnet\\agent.toml) unless that is what you want."
-        ));
-    }
     if privileged_account(account) {
         plan.warnings.push(format!(
             "The agent will run as {account}. The hub can then read and write everything on \
@@ -388,6 +384,9 @@ fn service_install(
     }
     Ok(plan)
 }
+
+/// The built-in Administrators group, as `icacls` takes a SID.
+const ADMINISTRATORS_SID: &str = "*S-1-5-32-544";
 
 /// The account name as `icacls` wants it: the service manager's `LocalSystem`
 /// and `NT AUTHORITY\NetworkService` spellings aren't account names.

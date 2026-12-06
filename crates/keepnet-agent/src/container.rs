@@ -120,8 +120,11 @@ fn ensure_config_writable(config_path: &Path) -> Result<()> {
         )
     };
     crate::private::create_private_dir(dir).map_err(|e| unusable(&format!("{e:#}")))?;
-    let probe = dir.join(format!(".keepnet-write-probe-{}", std::process::id()));
-    let _ = std::fs::remove_file(&probe);
+    // Random: every container is pid 1, and two may share one volume.
+    let probe = dir.join(format!(
+        ".keepnet-write-probe-{:016x}",
+        rand::random::<u64>()
+    ));
     let file = crate::private::open_private(&probe).map_err(|e| unusable(&e))?;
     drop(file);
     let _ = std::fs::remove_file(&probe);

@@ -86,7 +86,9 @@ pub struct Context {
 }
 
 fn real_exists(p: &Path) -> bool {
-    p.exists()
+    // A path this user may not look at (a Windows service's config folder
+    // after the hand-off, for example) still exists.
+    p.try_exists().unwrap_or(true)
 }
 
 fn no_lookup(_: &str) -> Option<UserInfo> {

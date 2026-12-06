@@ -834,7 +834,7 @@ fn windows_service() {
             .contains("Windows service \"keepnet-agent\" running as .\\alice")
     );
     assert!(plan.files.is_empty());
-    let [grant, owner, create, description, failure] = &plan.commands[..] else {
+    let [grant, create, description, failure] = &plan.commands[..] else {
         panic!("{:?}", plan.commands)
     };
     // The service account is the installing user here, so nobody is removed.
@@ -845,15 +845,7 @@ fn windows_service() {
             r"C:\Users\alice\AppData\Roaming\keepnet",
             "/grant:r",
             r".\alice:(OI)(CI)F",
-            "/T"
-        ]
-    );
-    assert_eq!(
-        owner.args,
-        [
-            r"C:\Users\alice\AppData\Roaming\keepnet",
-            "/setowner",
-            r".\alice",
+            "*S-1-5-32-544:(OI)(CI)F",
             "/T"
         ]
     );
@@ -950,18 +942,20 @@ fn windows_service_hands_the_config_folder_to_another_account() {
     let dir = r"C:\Users\alice\AppData\Roaming\keepnet";
     let l = lines(&plan);
     assert_eq!(
-        l[..4],
+        l[..3],
         [
-            format!(r"icacls.exe {dir} /grant:r .\svc-keepnet:(OI)(CI)F /T"),
-            format!(r"icacls.exe {dir} /setowner .\svc-keepnet /T"),
+            // Administrators stay, so an elevated reinstall can reach it.
+            format!(
+                r"icacls.exe {dir} /grant:r .\svc-keepnet:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /T"
+            ),
             // The installing user comes off the folder, so it is private to
             // the service account (what doctor checks, run as that account).
             format!(r"icacls.exe {dir} /remove:g EXAMPLE-PC\alice /T"),
-            l[3].clone(),
+            l[2].clone(),
         ]
     );
     assert!(
-        l[3].starts_with("sc.exe create keepnet-agent binPath= "),
+        l[2].starts_with("sc.exe create keepnet-agent binPath= "),
         "{l:?}"
     );
     // Every icacls argument is its own argument.
@@ -980,19 +974,22 @@ fn windows_service_hands_the_config_folder_to_another_account() {
         "{notes}"
     );
     assert!(
-        notes.contains(r".\svc-keepnet has full control of it and owns it"),
+        notes.contains(r".\svc-keepnet and the Administrators group have full control of it"),
         "{notes}"
     );
     assert!(notes.contains(r"runas /user:.\svc-keepnet"), "{notes}");
-    assert!(notes.contains("keepnet-agent doctor"), "{notes}");
+    // Paths with spaces stay whole inside runas's one command argument.
     assert!(
-        notes.contains("keepnet-agent.exe doctor --config"),
+        notes.contains(
+            r#"runas /user:.\svc-keepnet "\"C:\Program Files\Keepnet\keepnet-agent.exe\" doctor --config \""#
+        ),
         "{notes}"
     );
+    assert!(notes.contains("keepnet-agent doctor"), "{notes}");
     // Rendered as pasteable Windows command lines.
     let out = render(&plan, true);
     assert!(
-        out.contains(r#"Would run icacls.exe C:\Users\alice\AppData\Roaming\keepnet /grant:r ".\svc-keepnet:(OI)(CI)F" /T"#),
+        out.contains(r#"Would run icacls.exe C:\Users\alice\AppData\Roaming\keepnet /grant:r ".\svc-keepnet:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T"#),
         "{out}"
     );
 
@@ -1023,9 +1020,11 @@ fn windows_service_as_local_system_grants_system() {
     r.allow_root = true;
     let plan = plan_install(&elevated_win(), &r).unwrap();
     let l = lines(&plan);
-    assert!(l[0].contains("/grant:r SYSTEM:(OI)(CI)F /T"), "{l:?}");
-    assert!(l[1].contains("/setowner SYSTEM /T"), "{l:?}");
-    assert!(l[2].contains(r"/remove:g EXAMPLE-PC\alice /T"), "{l:?}");
+    assert!(
+        l[0].contains("/grant:r SYSTEM:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /T"),
+        "{l:?}"
+    );
+    assert!(l[1].contains(r"/remove:g EXAMPLE-PC\alice /T"), "{l:?}");
     // sc.exe still gets the service manager's own spelling.
     let create = plan
         .commands
@@ -1046,22 +1045,24 @@ fn windows_service_as_local_system_grants_system() {
 }
 
 #[test]
-fn windows_service_refuses_to_hand_over_a_drive_root() {
-    for config in [r"C:\agent.toml", r"\\server\share\agent.toml"] {
+fn windows_service_hands_over_only_a_keepnet_folder() {
+    // The folder is handed over recursively, so a drive root, a share, a
+    // profile or any other shared folder is refused.
+    for config in [
+        r"C:\agent.toml",
+        r"\\server\share\agent.toml",
+        r"C:\Users\alice\agent.toml",
+        r"C:\Users\alice\Documents\agent.toml",
+        r"C:\ProgramData\agent.toml",
+    ] {
         let mut r = service_req();
         r.config_path = Some(PathBuf::from(config));
         let err = err_text(plan_install(&elevated_win(), &r));
-        assert!(err.contains("folder of its own"), "{config}: {err}");
+        assert!(err.contains("folder named keepnet"), "{config}: {err}");
     }
-    // An unusual folder name is allowed but warned about.
     let mut r = service_req();
-    r.config_path = Some(PathBuf::from(r"C:\Users\alice\Documents\agent.toml"));
-    let plan = plan_install(&elevated_win(), &r).unwrap();
-    assert!(
-        plan.warnings
-            .join("\n")
-            .contains(r"C:\Users\alice\Documents and everything in it")
-    );
+    r.config_path = Some(PathBuf::from(r"C:\ProgramData\Keepnet\agent.toml"));
+    plan_install(&elevated_win(), &r).unwrap();
 }
 
 #[test]
