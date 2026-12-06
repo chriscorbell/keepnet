@@ -170,10 +170,31 @@ async fn walking_a_large_tree_stays_small_and_fast() {
     let after = rss_kib(pid);
     let status = conn.status.clone().unwrap();
 
-    // Idle CPU once the walk is done and the tree is only being watched.
-    let (t0, c0) = (Instant::now(), cpu_ticks(pid));
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    // Idle CPU and memory once the walk is done and the tree is only being
+    // watched, sampled every second from /proc. KEEPNET_IDLE_SECS sets the
+    // window (default 10 s; scripts/bench-agent.sh uses 60 s).
+    let window: u64 = std::env::var("KEEPNET_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10);
     let ticks_per_sec = 100.0; // CLK_TCK is 100 on Linux
+    let (t0, c0) = (Instant::now(), cpu_ticks(pid));
+    let (mut idle_rss_max, mut idle_rss_sum, mut samples) = (0u64, 0u64, 0u64);
+    let mut per_ten = Vec::new();
+    let mut last = (Instant::now(), c0);
+    for s in 1..=window {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let rss = rss_kib(pid);
+        idle_rss_max = idle_rss_max.max(rss);
+        idle_rss_sum += rss;
+        samples += 1;
+        if s % 10 == 0 || s == window {
+            let c = cpu_ticks(pid);
+            per_ten
+                .push((c - last.1) as f64 / ticks_per_sec / last.0.elapsed().as_secs_f64() * 100.0);
+            last = (Instant::now(), c);
+        }
+    }
     let idle_cpu =
         (cpu_ticks(pid) - c0) as f64 / ticks_per_sec / t0.elapsed().as_secs_f64() * 100.0;
 
@@ -197,12 +218,26 @@ async fn walking_a_large_tree_stays_small_and_fast() {
         "watched folders: {}, unwatched: {}",
         status.watched_dirs, status.unwatched_dirs
     );
-    eprintln!("idle CPU after the walk: {idle_cpu:.2}%");
+    eprintln!(
+        "idle for {window}s after the walk: CPU {idle_cpu:.2}% (per 10 s: {}), RSS mean {} MiB, max {} MiB ({idle_rss_max} KiB)",
+        per_ten
+            .iter()
+            .map(|c| format!("{c:.2}%"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        idle_rss_sum / samples.max(1) / 1024,
+        idle_rss_max / 1024,
+    );
     child.kill().unwrap();
     child.wait().unwrap();
 
     assert!(entries as f64 >= total, "{entries} < {total}");
     assert!(after < 40 * 1024, "RSS after the walk: {after} KiB");
+    // The product target: under 30 MB at idle with watchers on a big tree.
+    assert!(
+        idle_rss_max < 30 * 1024,
+        "idle RSS after the walk: {idle_rss_max} KiB is over the 30 MB target"
+    );
     assert!(peak < 100 * 1024, "peak RSS: {peak} KiB");
     assert!(idle_cpu < 1.0, "idle CPU {idle_cpu:.2}%");
 }
