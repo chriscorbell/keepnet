@@ -245,6 +245,20 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
     handle.cancel.cancel();
     let _ = writer.await;
     maint.abort();
+    // Read (and discard) what the agent still sends until it answers our close
+    // frame, briefly: dropping a socket with unread data resets it, and the
+    // reset can destroy the goodbye and close frame we just sent before the
+    // agent reads them, losing the reason it was disconnected.
+    if !state.shutdown.is_cancelled() {
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(Ok(m)) = stream.next().await {
+                if matches!(m, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
     let id = node.id.clone();
     let _ = state
         .db
