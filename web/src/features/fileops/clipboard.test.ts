@@ -1,18 +1,47 @@
 import { act, renderHook } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { TransferJob } from '../../proto/generated'
 import { entry, folder } from '../browser/testData'
+import { hubJob } from '../transfers/testData'
 import { testNode } from './testNodes'
 import {
   clearClipboard,
   copyToClipboard,
   cutToClipboard,
+  followMove,
   getClipboard,
+  holdForMove,
   pasteDecision,
+  releaseMove,
   useClipboard,
   type ClipboardState,
 } from './clipboard'
 
-afterEach(clearClipboard)
+// The hub's job list, as the clipboard watches it.
+const hub = vi.hoisted(() => ({
+  jobs: [] as TransferJob[],
+  loaded: true,
+  listeners: new Set<() => void>(),
+}))
+vi.mock('../transfers/server', () => ({
+  getServerJobs: () => hub.jobs,
+  serverJobsLoaded: () => hub.loaded,
+  subscribeServerJobs: (l: () => void) => {
+    hub.listeners.add(l)
+    return () => hub.listeners.delete(l)
+  },
+}))
+function setJobs(...jobs: TransferJob[]) {
+  hub.jobs = jobs
+  for (const l of [...hub.listeners]) l()
+}
+
+afterEach(() => {
+  clearClipboard()
+  hub.jobs = []
+  hub.loaded = true
+  hub.listeners.clear()
+})
 
 const nodeA = testNode()
 const nodeB = testNode({ id: 'id-b', name: 'node-b', hostname: 'node-b' })
@@ -138,5 +167,90 @@ describe('the clipboard store', () => {
     expect(result.current.clip?.mode).toBe('cut')
     act(() => result.current.clear())
     expect(result.current.clip).toBeNull()
+  })
+})
+
+describe('a cut that the hub moves to another node', () => {
+  const move = (state: TransferJob['state']) => hubJob({ id: 'm1', kind: 'move', state })
+
+  /** Cuts `a`, marks it as moving and hands it to hub job `m1`. */
+  function cutAndHand() {
+    cutToClipboard('node-a', '/srv/data', [a])
+    const held = holdForMove(getClipboard()!)!
+    followMove(held, 'm1')
+    return held
+  }
+
+  it('refuses a second paste while the move is going', () => {
+    cutToClipboard('node-a', '/srv/data', [a])
+    const held = holdForMove(getClipboard()!)!
+    // Even before the hub has answered with a job.
+    expect(getClipboard()?.moving).toEqual({ job: null })
+    const refusal = pasteDecision(getClipboard(), { node: 'node-b', dir: '/srv/dest' }, nodes)
+    expect(refusal).toEqual({ ok: false, reason: 'These items are already being moved. Wait for the move to finish.' })
+    setJobs(move('queued'))
+    followMove(held, 'm1')
+    expect(getClipboard()?.moving).toEqual({ job: 'm1' })
+    expect(pasteDecision(getClipboard(), { node: 'node-b', dir: '/srv/dest' }, nodes).ok).toBe(false)
+    for (const state of ['running', 'paused', 'waiting_node', 'needs_answer'] as const) {
+      setJobs(move(state))
+      expect(getClipboard()?.moving, state).toEqual({ job: 'm1' })
+    }
+  })
+
+  it('is spent when the move is done', () => {
+    setJobs(move('running'))
+    cutAndHand()
+    setJobs(move('done'))
+    expect(getClipboard()).toBeNull()
+    expect(hub.listeners.size).toBe(0)
+  })
+
+  it('is spent at once when the job is done before anyone looks', () => {
+    setJobs(move('done'))
+    cutAndHand()
+    expect(getClipboard()).toBeNull()
+  })
+
+  it.each(['failed', 'cancelled'] as const)('stays, and can be pasted again, when the move %s', (state) => {
+    setJobs(move('running'))
+    cutAndHand()
+    setJobs(move(state))
+    expect(getClipboard()).toMatchObject({ mode: 'cut', items: [a] })
+    expect(getClipboard()?.moving).toBeUndefined()
+    expect(pasteDecision(getClipboard(), { node: 'node-b', dir: '/srv/dest' }, nodes)).toEqual({ ok: true, op: 'move' })
+    expect(hub.listeners.size).toBe(0)
+  })
+
+  it('stays when the job disappears from the list unseen (and waits while the list is not loaded)', () => {
+    hub.loaded = false
+    cutAndHand()
+    expect(getClipboard()?.moving).toEqual({ job: 'm1' })
+    hub.loaded = true
+    setJobs()
+    expect(getClipboard()).toMatchObject({ mode: 'cut', items: [a] })
+    expect(getClipboard()?.moving).toBeUndefined()
+  })
+
+  it('is handed back when the hub refuses the move', () => {
+    cutToClipboard('node-a', '/srv/data', [a])
+    const held = holdForMove(getClipboard()!)!
+    releaseMove(held)
+    expect(getClipboard()).toMatchObject({ mode: 'cut', items: [a] })
+    expect(getClipboard()?.moving).toBeUndefined()
+  })
+
+  it('leaves a clipboard the user replaced meanwhile alone', () => {
+    setJobs(move('running'))
+    cutAndHand()
+    copyToClipboard('node-a', '/srv/data', [docs])
+    const replaced = getClipboard()
+    setJobs(move('done'))
+    expect(getClipboard()).toBe(replaced)
+    expect(hub.listeners.size).toBe(0)
+    // And a stale mark can't touch the new clipboard either.
+    expect(holdForMove(cutOf())).toBeNull()
+    releaseMove(cutOf())
+    expect(getClipboard()).toBe(replaced)
   })
 })

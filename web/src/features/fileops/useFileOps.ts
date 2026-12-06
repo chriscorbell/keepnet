@@ -2,13 +2,13 @@ import { useMemo } from 'react'
 import { ApiError, describeError } from '../../api/client'
 import { baseName, joinPath, parentPath } from '../../app/paths'
 import { confirmDiscardEdits, editWithin } from '../../app/unsaved'
-import type { ErrorBody, FileEntry, ItemResult, NodeSummary } from '../../proto/generated'
+import type { ErrorBody, FileEntry, ItemResult, NodeSummary, TransferJob } from '../../proto/generated'
 import { getKnownNodes } from '../nodes/nodes'
 import type { TransferStore } from '../transfers/types'
 import { createTransfer } from '../transfers/server'
 import { useTransfers } from '../transfers/TransferProvider'
 import * as api from './api'
-import { clearClipboard, getClipboard, pasteDecision } from './clipboard'
+import { clearClipboard, followMove, getClipboard, holdForMove, pasteDecision, releaseMove } from './clipboard'
 import { notifyFolderChanged, notifyTrashChanged, publishChange } from './changes'
 import { createConflictPolicy, runWithConflicts, type RunOutcome } from './conflicts'
 import type { ConflictResolver } from './conflictTypes'
@@ -234,11 +234,11 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     entries: readonly FileEntry[],
     destNode: string,
     destDir: string,
-  ): Promise<{ ok: boolean }> {
+  ): Promise<{ ok: boolean; job?: TransferJob }> {
     if (entries.length === 0) return { ok: true }
     if (op === 'move' && editWithin(node, entries) && !(await confirmDiscardEdits())) return { ok: false }
     try {
-      await createTransfer({
+      const job = await createTransfer({
         kind: op,
         source_node: node,
         sources: entries.map((e) => e.path),
@@ -246,7 +246,7 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
         dest_dir: destDir,
         conflict: 'ask',
       })
-      return { ok: true }
+      return { ok: true, job }
     } catch (e) {
       notices.error(`Couldn't start ${op === 'copy' ? 'copying' : 'moving'} ${itemsLabel(entries)} to ${destNode}. ${describeError(e)}`)
       return { ok: false }
@@ -271,12 +271,20 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
       notices.info(decision.ok ? 'Nothing to paste.' : decision.reason)
       return
     }
-    const { ok } =
-      clip.node === target.node
-        ? await runTransfer(decision.op, clip.node, clip.items, target.dir)
-        : await runHubTransfer(decision.op, clip.node, clip.items, target.node, target.dir)
-    // A cut that went through (or that the hub took) is spent; one that didn't stays so the user can try again.
-    if (ok && clip.mode === 'cut' && getClipboard() === clip) clearClipboard()
+    if (clip.node === target.node) {
+      const { ok } = await runTransfer(decision.op, clip.node, clip.items, target.dir)
+      // A cut that went through is spent; one that didn't stays so the user can try again.
+      if (ok && clip.mode === 'cut' && getClipboard() === clip) clearClipboard()
+      return
+    }
+    // A cut that goes to another node is spent when the hub's move succeeds, not when the hub takes
+    // the job: it can still fail or be cancelled, and the cut must survive that. Until then it is
+    // marked as moving, so pasting it again is refused instead of starting a second move.
+    const held = clip.mode === 'cut' ? holdForMove(clip) : null
+    const { ok, job } = await runHubTransfer(decision.op, clip.node, clip.items, target.node, target.dir)
+    if (!held) return
+    if (ok && job) followMove(held, job.id)
+    else releaseMove(held)
   }
 
   async function trash(node: string, entries: readonly FileEntry[]): Promise<void> {

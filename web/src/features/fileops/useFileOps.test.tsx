@@ -11,20 +11,30 @@ import { subscribeChanges, type Change } from './changes'
 import { clearClipboard, copyToClipboard, cutToClipboard, getClipboard } from './clipboard'
 import { registerUnsavedEdit } from '../../app/unsaved'
 import { createTransfer } from '../transfers/server'
+import { hubJob as makeHubJob } from '../transfers/testData'
 import { FileOpsProvider } from './FileOpsProvider'
 import { testNode } from './testNodes'
 import { useFileOps } from './useFileOps'
 
 vi.mock('./api')
+// The hub's job list, as the clipboard watches it to settle a cut that is moving.
+const hubList = vi.hoisted(() => ({ jobs: [] as unknown[], listeners: new Set<() => void>() }))
 vi.mock('../transfers/server', () => ({
   createTransfer: vi.fn(),
   resolveTransfer: vi.fn(),
   cancelTransfer: vi.fn(),
-  getServerJobs: () => [],
-  subscribeServerJobs: () => () => undefined,
+  getServerJobs: () => hubList.jobs,
+  subscribeServerJobs: (l: () => void) => {
+    hubList.listeners.add(l)
+    return () => hubList.listeners.delete(l)
+  },
   refreshServerJobs: () => Promise.resolve(),
   serverJobsLoaded: () => true,
 }))
+function setHubJobs(...jobs: unknown[]) {
+  hubList.jobs = jobs
+  for (const l of [...hubList.listeners]) l()
+}
 let nodeList: NodeSummary[] = []
 vi.mock('../nodes/nodes', () => ({ getKnownNodes: () => nodeList }))
 
@@ -66,6 +76,8 @@ beforeEach(() => {
 afterEach(() => {
   unsubscribe()
   clearClipboard()
+  hubList.jobs = []
+  hubList.listeners.clear()
   cleanup()
   vi.resetAllMocks()
 })
@@ -461,6 +473,11 @@ describe('notices', () => {
 
 describe('between nodes', () => {
   const hubJob = { id: 'job-1' } as TransferJob
+  /** The hub takes the next job as `queued`, and has it in its list (as `createTransfer` does). */
+  const hubQueuesTheMove = () => {
+    vi.mocked(createTransfer).mockResolvedValue(hubJob)
+    setHubJobs(makeHubJob({ id: 'job-1', kind: 'move', state: 'queued' }))
+  }
 
   it('hands a drop on another node to the hub, with no local job', async () => {
     vi.mocked(createTransfer).mockResolvedValue(hubJob)
@@ -510,13 +527,59 @@ describe('between nodes', () => {
     expect(getClipboard()).not.toBeNull()
   })
 
-  it('pastes a cut into another node as a hub move and clears the clipboard', async () => {
-    vi.mocked(createTransfer).mockResolvedValue(hubJob)
+  it('pastes a cut into another node as a hub move and keeps the cut until the move is done', async () => {
+    hubQueuesTheMove()
     cutToClipboard('node-a', '/srv/src', [a])
     const ops = setup()
     await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/dest' }))
     expect(vi.mocked(createTransfer).mock.calls[0]![0]).toMatchObject({ kind: 'move', sources: [a.path] })
+    // The hub has the job, but the move hasn't happened yet: the cut stays.
+    expect(getClipboard()).toMatchObject({ mode: 'cut', moving: { job: 'job-1' } })
+    act(() => setHubJobs(makeHubJob({ id: 'job-1', kind: 'move', state: 'running' })))
+    expect(getClipboard()).not.toBeNull()
+    act(() => setHubJobs(makeHubJob({ id: 'job-1', kind: 'move', state: 'done' })))
     expect(getClipboard()).toBeNull()
+  })
+
+  it('refuses to paste the same cut again while its move is going', async () => {
+    hubQueuesTheMove()
+    cutToClipboard('node-a', '/srv/src', [a])
+    const ops = setup()
+    await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/dest' }))
+    await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/other' }))
+    expect(await screen.findByText(/already being moved/)).toBeTruthy()
+    expect(createTransfer).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses a second paste started before the hub answered the first', async () => {
+    let answer: (job: TransferJob) => void = () => undefined
+    vi.mocked(createTransfer).mockReturnValue(new Promise((resolve) => (answer = resolve)))
+    setHubJobs(makeHubJob({ id: 'job-1', kind: 'move', state: 'queued' }))
+    cutToClipboard('node-a', '/srv/src', [a])
+    const ops = setup()
+    let first: Promise<void> = Promise.resolve()
+    act(() => {
+      first = ops.current.paste({ node: 'node-b', dir: '/srv/dest' })
+    })
+    await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/dest' }))
+    expect(createTransfer).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      answer(hubJob)
+      await first
+    })
+    expect(getClipboard()?.moving).toEqual({ job: 'job-1' })
+  })
+
+  it.each(['failed', 'cancelled'])('keeps the cut, ready to paste again, when the hub move %s', async (state) => {
+    hubQueuesTheMove()
+    cutToClipboard('node-a', '/srv/src', [a])
+    const ops = setup()
+    await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/dest' }))
+    act(() => setHubJobs(makeHubJob({ id: 'job-1', kind: 'move', state: state as TransferJob['state'] })))
+    expect(getClipboard()).toMatchObject({ mode: 'cut', items: [a] })
+    expect(getClipboard()?.moving).toBeUndefined()
+    await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/dest' }))
+    expect(createTransfer).toHaveBeenCalledTimes(2)
   })
 
   it('keeps a cut the hub refused', async () => {

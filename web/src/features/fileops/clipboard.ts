@@ -1,5 +1,6 @@
 import { useMemo, useSyncExternalStore } from 'react'
 import type { FileEntry, NodeSummary } from '../../proto/generated'
+import { getServerJobs, serverJobsLoaded, subscribeServerJobs } from '../transfers/server'
 import { crossNodeBlockReason } from './permissions'
 
 export interface ClipboardState {
@@ -7,6 +8,12 @@ export interface ClipboardState {
   node: string
   sourceDir: string
   items: readonly FileEntry[]
+  /**
+   * Set while a cut is being moved to another node by the hub: `job` is the hub's job once it has
+   * one (`null` while the request is out). The cut is spent only once that job is done; until then
+   * it can't be pasted again.
+   */
+  moving?: { job: string | null }
 }
 
 export type PasteDecision = { ok: true; op: 'copy' | 'move' } | { ok: false; reason: string }
@@ -28,6 +35,7 @@ export function pasteDecision(
   nodes: readonly NodeSummary[],
 ): PasteDecision {
   if (!clip || clip.items.length === 0) return { ok: false, reason: 'Nothing to paste.' }
+  if (clip.moving) return { ok: false, reason: 'These items are already being moved. Wait for the move to finish.' }
   const op = clip.mode === 'cut' ? 'move' : 'copy'
   if (clip.node !== target.node) {
     const reason = crossNodeBlockReason(
@@ -84,6 +92,54 @@ export function cutToClipboard(node: string, sourceDir: string, items: readonly 
 
 export function clearClipboard(): void {
   if (current) set(null)
+}
+
+/**
+ * A cut is about to be pasted onto another node: marks it as moving, so a second paste (a double
+ * click, say) can't start the same move again. Returns the marked clipboard, or `null` when
+ * `clip` is no longer what the clipboard holds.
+ */
+export function holdForMove(clip: ClipboardState): ClipboardState | null {
+  if (current !== clip) return null
+  const held: ClipboardState = { ...clip, moving: { job: null } }
+  set(held)
+  return held
+}
+
+/** The hub didn't take the move: the cut can be pasted again. */
+export function releaseMove(held: ClipboardState): void {
+  if (current === held) set(withoutMove(held))
+}
+
+function withoutMove({ moving: _moving, ...rest }: ClipboardState): ClipboardState {
+  return rest
+}
+
+/**
+ * The hub took the move (job `jobId`): keeps the cut on the clipboard until the job ends. Done
+ * spends the cut; failed or cancelled (or a job that vanished from the list) hands it back, so the
+ * user can paste it again. Does nothing when the clipboard is no longer `held` (the user copied
+ * something else meanwhile).
+ */
+export function followMove(held: ClipboardState, jobId: string): void {
+  if (current !== held) return
+  const following: ClipboardState = { ...held, moving: { job: jobId } }
+  set(following)
+  let stop: (() => void) | null = null
+  const check = () => {
+    if (current !== following) {
+      // Replaced or cleared by the user: nothing left to settle.
+      stop?.()
+      return
+    }
+    const job = getServerJobs().find((j) => j.id === jobId)
+    // Still going (or the list isn't loaded yet, so it can't say).
+    if (job ? job.state !== 'done' && job.state !== 'failed' && job.state !== 'cancelled' : !serverJobsLoaded()) return
+    stop?.()
+    set(job?.state === 'done' ? null : withoutMove(following))
+  }
+  stop = subscribeServerJobs(check)
+  check()
 }
 
 /** The app-wide Keepnet clipboard (not the system clipboard). */
