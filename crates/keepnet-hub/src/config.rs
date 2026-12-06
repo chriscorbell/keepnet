@@ -69,6 +69,37 @@ impl Default for TransfersConfig {
     }
 }
 
+impl TransfersConfig {
+    /// Applies `KEEPNET_TRANSFERS_*` overrides.
+    pub fn apply_env(&mut self, get: &impl Fn(&str) -> Option<String>) -> Result<()> {
+        let nonempty = |k: &str| get(k).filter(|v| !v.trim().is_empty());
+        if let Some(v) = nonempty("KEEPNET_TRANSFERS_MAX_ACTIVE") {
+            self.max_active = v.trim().parse().context("KEEPNET_TRANSFERS_MAX_ACTIVE")?;
+        }
+        if let Some(v) = nonempty("KEEPNET_TRANSFERS_PER_NODE") {
+            self.per_node = v.trim().parse().context("KEEPNET_TRANSFERS_PER_NODE")?;
+        }
+        if let Some(v) = nonempty("KEEPNET_TRANSFERS_MAX_BYTES_PER_SEC") {
+            self.max_bytes_per_sec = v
+                .trim()
+                .parse()
+                .context("KEEPNET_TRANSFERS_MAX_BYTES_PER_SEC")?;
+        }
+        Ok(())
+    }
+
+    /// `max_active` and `per_node` must allow at least one stream.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_active < 1 {
+            bail!("[transfers] max_active (KEEPNET_TRANSFERS_MAX_ACTIVE) must be at least 1");
+        }
+        if self.per_node < 1 {
+            bail!("[transfers] per_node (KEEPNET_TRANSFERS_PER_NODE) must be at least 1");
+        }
+        Ok(())
+    }
+}
+
 /// The hub's own TLS certificate (`[tls]`). Both files are PEM and are
 /// re-read on SIGHUP and when they change on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +216,7 @@ impl Config {
             (None, None) => {}
         }
         self.previews.apply_env(&get)?;
+        self.transfers.apply_env(&get)?;
         Ok(())
     }
 
@@ -201,6 +233,7 @@ impl Config {
             );
         }
         self.previews.validate()?;
+        self.transfers.validate()?;
         Ok(())
     }
 
@@ -379,6 +412,63 @@ mod tests {
         );
         c.public_url = "https://hub.example.lan:7340".into();
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn transfers_from_file_and_env() {
+        let c: Config =
+            toml::from_str("[transfers]\nmax_active = 6\nper_node = 3\nmax_bytes_per_sec = 1000\n")
+                .unwrap();
+        assert_eq!(
+            c.transfers,
+            TransfersConfig {
+                max_active: 6,
+                per_node: 3,
+                max_bytes_per_sec: 1000
+            }
+        );
+        assert!(toml::from_str::<Config>("[transfers]\nbogus = 1").is_err());
+        let mut c = c;
+        let env: HashMap<&str, &str> = [
+            ("KEEPNET_TRANSFERS_MAX_ACTIVE", "2"),
+            ("KEEPNET_TRANSFERS_PER_NODE", " 1 "),
+            ("KEEPNET_TRANSFERS_MAX_BYTES_PER_SEC", "5242880"),
+        ]
+        .into_iter()
+        .collect();
+        c.apply_env(|k| env.get(k).map(|v| v.to_string())).unwrap();
+        assert_eq!(c.transfers.max_active, 2);
+        assert_eq!(c.transfers.per_node, 1);
+        assert_eq!(c.transfers.max_bytes_per_sec, 5_242_880);
+        assert!(c.validate().is_ok());
+        // Blank counts as unset.
+        let mut c = Config::default();
+        c.apply_env(|k| (k == "KEEPNET_TRANSFERS_MAX_ACTIVE").then(|| "  ".to_string()))
+            .unwrap();
+        assert_eq!(c.transfers, TransfersConfig::default());
+    }
+
+    #[test]
+    fn transfers_limits_are_validated() {
+        let mut c = Config::default();
+        assert_eq!(c.transfers, TransfersConfig::default());
+        assert!(c.validate().is_ok());
+        for bad in ["0", "-1", "many"] {
+            let mut c = Config::default();
+            let r = c.apply_env(|k| (k == "KEEPNET_TRANSFERS_PER_NODE").then(|| bad.to_string()));
+            if r.is_ok() {
+                assert!(c.validate().is_err(), "{bad}");
+            }
+        }
+        c.transfers.max_active = 0;
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("KEEPNET_TRANSFERS_MAX_ACTIVE"), "{err}");
+        c.transfers.max_active = 1;
+        c.transfers.per_node = 0;
+        assert!(c.validate().is_err());
+        c.transfers.per_node = 1;
+        c.transfers.max_bytes_per_sec = 0;
+        assert!(c.validate().is_ok(), "0 bytes per second means unlimited");
     }
 
     #[test]

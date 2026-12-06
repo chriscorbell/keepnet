@@ -54,6 +54,21 @@ impl Pulls {
     /// its transfer id and a ticket. Dropping the ticket withdraws an
     /// unclaimed offer.
     pub fn offer(&self, node_id: &str, body: Body, length: u64) -> (String, PullTicket) {
+        self.offer_for(node_id, body, length, TRANSFER_WAIT)
+    }
+
+    /// Like [`Pulls::offer`], but the offer stays claimable for `ttl`
+    /// instead of [`TRANSFER_WAIT`]. Copies between nodes use a long one: a
+    /// destination that resumes rehashes what it already has before it
+    /// pulls, which takes a while for a big file. The ticket still withdraws
+    /// the offer as soon as it is dropped.
+    pub fn offer_for(
+        &self,
+        node_id: &str,
+        body: Body,
+        length: u64,
+        ttl: std::time::Duration,
+    ) -> (String, PullTicket) {
         let id = crate::util::random_token(18);
         let (claimed, rx) = watch::channel(false);
         let now = Instant::now();
@@ -66,7 +81,7 @@ impl Pulls {
                 body,
                 length,
                 claimed,
-                expires: now + TRANSFER_WAIT,
+                expires: now + ttl,
             },
         );
         drop(slots);
@@ -197,6 +212,21 @@ mod tests {
         drop(ticket);
         assert_eq!(p.pending_count(), 0);
         assert!(matches!(p.claim(&id, "n1"), PullClaim::Gone));
+    }
+
+    #[tokio::test]
+    async fn a_long_offer_outlives_the_default_wait() {
+        let p = Pulls::new();
+        let (id, ticket) = p.offer_for("n1", Body::empty(), 0, Duration::from_secs(600));
+        let expires = p.slots.lock().unwrap().get(&id).unwrap().expires;
+        assert!(expires > Instant::now() + TRANSFER_WAIT * 2);
+        // The ticket still withdraws it.
+        drop(ticket);
+        assert_eq!(p.pending_count(), 0);
+        // The ordinary offer keeps the ordinary wait.
+        let (id, _t) = p.offer("n1", Body::empty(), 0);
+        let expires = p.slots.lock().unwrap().get(&id).unwrap().expires;
+        assert!(expires <= Instant::now() + TRANSFER_WAIT);
     }
 
     #[tokio::test]

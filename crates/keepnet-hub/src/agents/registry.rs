@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 /// How long the hub waits for one response frame from an agent.
@@ -292,15 +292,36 @@ impl Drop for CancelGuard {
 }
 
 /// All online agents, by node id.
-#[derive(Default)]
 pub struct AgentRegistry {
     online: Mutex<HashMap<String, Arc<AgentHandle>>>,
     next_conn: AtomicU64,
+    /// Bumped whenever a node comes online or goes offline.
+    changes: watch::Sender<u64>,
+}
+
+impl Default for AgentRegistry {
+    fn default() -> Self {
+        AgentRegistry {
+            online: Mutex::new(HashMap::new()),
+            next_conn: AtomicU64::new(0),
+            changes: watch::channel(0).0,
+        }
+    }
 }
 
 impl AgentRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A receiver that wakes whenever any node comes online or goes
+    /// offline. Waiters should also re-check on a timer: this is a hint.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn next_conn_id(&self) -> u64 {
@@ -309,10 +330,13 @@ impl AgentRegistry {
 
     /// Registers a connection; returns the connection it replaced, if any.
     pub fn register(&self, handle: Arc<AgentHandle>) -> Option<Arc<AgentHandle>> {
-        self.online
+        let old = self
+            .online
             .lock()
             .expect("registry poisoned")
-            .insert(handle.node_id.clone(), handle)
+            .insert(handle.node_id.clone(), handle);
+        self.changed();
+        old
     }
 
     /// Removes the connection, but only if it is still the registered one.
@@ -320,6 +344,8 @@ impl AgentRegistry {
         let mut m = self.online.lock().expect("registry poisoned");
         if m.get(node_id).is_some_and(|h| h.conn_id == conn_id) {
             m.remove(node_id);
+            drop(m);
+            self.changed();
         }
     }
 
@@ -354,6 +380,7 @@ impl AgentRegistry {
             .remove(node_id);
         if let Some(h) = removed {
             h.close(goodbye, code, reason);
+            self.changed();
         }
     }
 
@@ -604,6 +631,31 @@ mod tests {
             h.request_stream(AgentRequest::Volumes).err().unwrap().code,
             ErrorCode::Unsupported
         );
+    }
+
+    #[tokio::test]
+    async fn arrivals_and_departures_wake_subscribers() {
+        let reg = AgentRegistry::new();
+        let mut rx = reg.subscribe();
+        let (a, _ra) = handle();
+        reg.register(a);
+        assert!(rx.has_changed().unwrap(), "a node came online");
+        rx.borrow_and_update();
+        reg.unregister("n1", 99);
+        assert!(
+            !rx.has_changed().unwrap(),
+            "a stale unregister is no change"
+        );
+        reg.disconnect("n1", None, 1001, "test");
+        assert!(rx.has_changed().unwrap(), "a node went offline");
+        rx.borrow_and_update();
+        reg.disconnect("n1", None, 1001, "test");
+        assert!(!rx.has_changed().unwrap(), "nothing was online");
+        let (a, _ra) = handle();
+        reg.register(a);
+        rx.borrow_and_update();
+        reg.unregister("n1", 1);
+        assert!(rx.has_changed().unwrap());
     }
 
     #[tokio::test]
