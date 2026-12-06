@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { useEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { entry } from '../browser/testData'
@@ -101,7 +102,8 @@ describe('notices with an action', () => {
       notices.info('Plain')
       notices.error('Broken')
     })
-    expect(screen.getByRole('status').textContent).toBe('Plain')
+    // The stack is the live region; info notices are announced through it, errors are alerts.
+    expect(screen.getByRole('status').contains(screen.getByText('Plain'))).toBe(true)
     expect(screen.getByRole('alert').textContent).toBe('Broken')
     expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
   })
@@ -133,7 +135,7 @@ describe('notices with an action', () => {
       mountNotices()
       act(() => notices.info('Done', { durationMs: 1000 }))
       await act(() => vi.advanceTimersByTimeAsync(1100))
-      expect(screen.queryByRole('status')).toBeNull()
+      expect(screen.queryByText('Done')).toBeNull()
     })
   })
 
@@ -142,7 +144,7 @@ describe('notices with an action', () => {
       mountNotices()
       act(() => notices.info('Done', { action: { label: 'Undo', run: () => undefined } }))
       await act(() => vi.advanceTimersByTimeAsync(6000))
-      const status = screen.getByRole('status')
+      const status = screen.getByText('Done').closest('.notice')!
       fireEvent.pointerEnter(status)
       await act(() => vi.advanceTimersByTimeAsync(20_000))
       expect(screen.getByRole('button', { name: 'Undo' })).toBeTruthy()
@@ -185,9 +187,9 @@ describe('notices with an action', () => {
     })
     expect(run).toHaveBeenCalledTimes(1)
     expect((undo as HTMLButtonElement).disabled).toBe(true)
-    expect(screen.getByRole('status')).toBeTruthy()
+    expect(screen.getByText('Done')).toBeTruthy()
     await act(async () => finish())
-    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByText('Done')).toBeNull()
     expect(run).toHaveBeenCalledTimes(1)
   })
 
@@ -198,10 +200,27 @@ describe('notices with an action', () => {
       act(() => notices.info('Done', { action: { label: 'Undo', run: () => new Promise<void>((r) => (finish = r)) } }))
       await act(async () => screen.getByRole('button', { name: 'Undo' }).click())
       await act(() => vi.advanceTimersByTimeAsync(30_000))
-      expect(screen.getByRole('status')).toBeTruthy()
+      expect(screen.getByText('Done')).toBeTruthy()
       await act(async () => finish())
-      expect(screen.queryByRole('status')).toBeNull()
+      expect(screen.queryByText('Done')).toBeNull()
     })
+  })
+
+  it('gives focus back to where the keyboard came from after Undo', async () => {
+    render(
+      <FileOpsProvider>
+        <GrabNotices />
+        <button type="button">Before</button>
+      </FileOpsProvider>,
+    )
+    act(() => notices.info('Done', { action: { label: 'Undo', run: () => undefined } }))
+    const before = screen.getByRole('button', { name: 'Before' })
+    before.focus()
+    await userEvent.setup().tab()
+    // The stack comes after the button in the page, so Tab lands on Undo.
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Undo' }))
+    await userEvent.setup().keyboard('{Enter}')
+    await waitFor(() => expect(document.activeElement).toBe(before))
   })
 
   it('removes the notice even when the action throws', async () => {
@@ -220,7 +239,7 @@ describe('notices with an action', () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     await act(async () => screen.getByRole('button', { name: 'Undo' }).click())
     log.mockRestore()
-    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByText('Done')).toBeNull()
   })
 
   it('shows one undo notice at a time: a new one replaces the old, other notices stay', () => {

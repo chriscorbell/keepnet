@@ -33,6 +33,8 @@ function NoticeItem({ notice, onDismiss }: { notice: Notice; onDismiss(id: numbe
   const [focused, setFocused] = useState(false)
   const [running, setRunning] = useState(false)
   const started = useRef(false)
+  /** Where focus was before the keyboard reached this notice: it goes back there after Undo. */
+  const returnFocus = useRef<HTMLElement | null>(null)
   const remaining = useRef(notice.durationMs ?? (action ? UNDO_NOTICE_MS : INFO_NOTICE_MS))
   const paused = hovered || focused || running
 
@@ -61,17 +63,30 @@ function NoticeItem({ notice, onDismiss }: { notice: Notice; onDismiss(id: numbe
       // The action reports its own failures; a stray throw only needs to leave the notice unstuck.
       console.error(e)
     } finally {
+      // The button that had focus is about to go away: give focus back to where the user was
+      // (or to the file list), not to the page.
+      const back = returnFocus.current
       onDismiss(id)
+      requestAnimationFrame(() => {
+        const active = document.activeElement
+        if (active && active !== document.body && document.contains(active)) return
+        if (back && document.contains(back)) back.focus({ preventScroll: true })
+        else document.querySelector<HTMLElement>('[data-focus-scope="files"]')?.focus({ preventScroll: true })
+      })
     }
   }
 
   return (
     <div
       className={`notice notice-${kind}${action ? ' has-action' : ''}`}
-      role={kind === 'error' ? 'alert' : 'status'}
+      role={kind === 'error' ? 'alert' : undefined}
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => setHovered(false)}
-      onFocus={() => setFocused(true)}
+      onFocus={(e) => {
+        const from = e.relatedTarget
+        if (from instanceof HTMLElement && !e.currentTarget.contains(from)) returnFocus.current = from
+        setFocused(true)
+      }}
       onBlur={leave}
     >
       {kind === 'error' ? <CircleAlert size={16} aria-hidden /> : <Info size={16} aria-hidden />}
@@ -88,11 +103,14 @@ function NoticeItem({ notice, onDismiss }: { notice: Notice; onDismiss(id: numbe
   )
 }
 
-/** Bottom-left, so the transfer panel at the bottom right stays visible. */
+/**
+ * Bottom-left, so the transfer panel at the bottom right stays visible. The stack is always
+ * mounted and is the live region itself: screen readers announce what is added to a live region
+ * that already exists, not one that appears with its text already in it. Errors are alerts.
+ */
 export function NoticeStack({ notices, onDismiss }: { notices: readonly Notice[]; onDismiss(id: number): void }) {
-  if (notices.length === 0) return null
   return (
-    <div className="notice-stack">
+    <div className="notice-stack" role="status" aria-live="polite" data-testid="notices">
       {notices.map((n) => (
         <NoticeItem key={n.id} notice={n} onDismiss={onDismiss} />
       ))}

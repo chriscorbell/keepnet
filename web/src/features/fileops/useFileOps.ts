@@ -102,17 +102,29 @@ function uniqueParents(entries: readonly FileEntry[]): string[] {
   return [...new Set(entries.map((e) => parentPath(e.path)))]
 }
 
-/** Runs `call` over chunks of at most one batch request each and joins the results in order. */
+/**
+ * Runs `call` over chunks of at most one batch request each and joins the results in order. With
+ * `out`, results land there as each batch answers, so a later batch that throws doesn't lose what
+ * the earlier ones did.
+ */
 async function inBatches(
   paths: readonly string[],
   call: (paths: string[]) => Promise<{ results: ItemResult[] }>,
+  out: ItemResult[] = [],
 ): Promise<ItemResult[]> {
-  const out: ItemResult[] = []
   for (let i = 0; i < paths.length; i += api.MAX_BATCH_ITEMS) {
     const res = await call(paths.slice(i, i + api.MAX_BATCH_ITEMS))
     out.push(...res.results)
   }
   return out
+}
+
+/** What a copy or move within a node did: each item that went through, before and after. */
+interface TransferResult {
+  ok: boolean
+  moved: Array<{ from: FileEntry; to: FileEntry }>
+  /** The user stopped it (cancelled the job or a conflict question). */
+  cancelled: boolean
 }
 
 export function createFileOps(deps: FileOpsDeps): FileOps {
@@ -131,10 +143,10 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     entries: readonly FileEntry[],
     destDir: string,
     { offerUndo = true }: { offerUndo?: boolean } = {},
-  ): Promise<{ ok: boolean; moved: FileEntry[] }> {
-    if (entries.length === 0) return { ok: true, moved: [] }
+  ): Promise<TransferResult> {
+    if (entries.length === 0) return { ok: true, moved: [], cancelled: false }
     // Moving the file that is open in the editor with unsaved changes would lose them.
-    if (op === 'move' && editWithin(node, entries) && !(await confirmDiscardEdits())) return { ok: false, moved: [] }
+    if (op === 'move' && editWithin(node, entries) && !(await confirmDiscardEdits())) return { ok: false, moved: [], cancelled: true }
     const word = op === 'copy' ? 'Copying' : 'Moving'
     let userCancelled = false
     let current: AbortController | null = null
@@ -163,6 +175,8 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     let doneCount = 0
     let skippedCount = 0
     let failedCount = 0
+    /** Items that went through with Replace: whatever they replaced went to the trash. */
+    const replaced = new Set<string>()
 
     // One request per item: the job shows progress and a cancel takes effect between items.
     const send = async (items: FileEntry[], mode: Parameters<typeof call>[1]['conflict']): Promise<ItemResult[]> => {
@@ -174,7 +188,9 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
         current = ac
         try {
           const res = await call(node, { sources: [item.path], dest_dir: destDir, conflict: mode }, ac.signal)
-          results.push(res.results[0] ?? failedResult(item.path, new Error('The node sent no answer for this item.')))
+          const result = res.results[0] ?? failedResult(item.path, new Error('The node sent no answer for this item.'))
+          if (mode === 'replace' && result.status === 'done') replaced.add(item.path)
+          results.push(result)
         } catch (e) {
           if (userCancelled) break
           results.push(failedResult(item.path, e))
@@ -227,7 +243,7 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
       for (const dir of uniqueParents(moved)) notifyFolderChanged(node, dir)
       if (moved.some((e) => e.kind === 'dir')) publishChange({ kind: 'node', node })
     }
-    if (!outcome) return { ok: false, moved: [] }
+    if (!outcome) return { ok: false, moved: [], cancelled: userCancelled }
 
     store.update(jobId, { currentItem: null })
     const failures = outcome.failed.map((f) => ({ name: byPath.get(f.result.source)?.name ?? baseName(f.result.source), error: f.result.error }))
@@ -242,26 +258,52 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     } else {
       store.finish(jobId, 'done', summary)
     }
-    const moved = outcome.done.map((d) => d.result.entry ?? { ...d.item, path: joinPath(destDir, d.item.name) })
+    const moved = outcome.done.map((d) => ({ from: d.item, to: d.result.entry ?? { ...d.item, path: joinPath(destDir, d.item.name) } }))
     if (offerUndo && outcome.done.length > 0 && !outcome.cancelled && !userCancelled) {
       const names = outcome.done.map((d) => d.item.name)
-      const done = outcome.done
+      // Moving back can't bring back a file that Replace sent to the trash, so those items aren't
+      // part of the undo (the trash still has what they replaced).
+      const undoable = outcome.done.filter((d) => !replaced.has(d.item.path))
       if (op === 'copy') notices.info(copiedMessage(names, destLabel(node, destDir)))
-      else notices.info(movedMessage(names, destLabel(node, destDir)), undoOffer(() => undoMove(node, done, destDir)))
+      else
+        notices.info(
+          movedMessage(names, destLabel(node, destDir)),
+          undoable.length > 0 ? undoOffer(() => undoMove(node, undoable, destDir)) : undefined,
+        )
     }
-    return { ok: failures.length === 0 && !outcome.cancelled && !userCancelled, moved }
+    return { ok: failures.length === 0 && !outcome.cancelled && !userCancelled, moved, cancelled: outcome.cancelled || userCancelled }
   }
 
   const undoOffer = (run: () => Promise<void>): NoticeOptions => ({ action: { label: 'Undo', run }, durationMs: UNDO_NOTICE_MS })
 
-  /** Moves what a move moved back to the folders it came from. A name that is taken there goes through the conflict dialog. */
+  /**
+   * Moves what a move moved back to the folders it came from. A name that is taken there goes
+   * through the conflict dialog; cancelling it stops the whole undo. An item that "Keep both" had
+   * given a number gets its own name back once it is home (unless that name is taken by then).
+   */
   async function undoMove(node: string, done: Parameters<typeof planMoveBack>[0], destDir: string): Promise<void> {
-    const back: FileEntry[] = []
+    const originalName = new Map<string, string>()
+    for (const { item, result } of done) originalName.set(result.entry?.path ?? joinPath(destDir, item.name), item.name)
+    const back: string[] = []
     for (const { dir, entries } of planMoveBack(done, destDir)) {
       const res = await runTransfer('move', node, entries, dir, { offerUndo: false })
-      back.push(...res.moved)
+      for (const { from, to } of res.moved) {
+        const name = originalName.get(from.path) ?? to.name
+        // Only when it came back under the name it had at the destination: a "Keep both" in the
+        // move back was the user's own choice.
+        if (name !== to.name && to.name === from.name) {
+          try {
+            await api.rename(node, { path: to.path, new_name: name })
+            notifyFolderChanged(node, dir)
+          } catch (e) {
+            notices.error(e instanceof ApiError && e.code === 'conflict' ? renameUndoTakenMessage(name) : `Couldn't rename ${quote(to.name)} back. ${describeError(e)}`)
+          }
+        }
+        back.push(name)
+      }
+      if (res.cancelled) break
     }
-    if (back.length > 0) notices.info(movedBackMessage(back.map((e) => e.name)))
+    if (back.length > 0) notices.info(movedBackMessage(back))
   }
 
   /**
@@ -337,19 +379,25 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     const trashedNames: string[] = []
     const trashedResults: ItemResult[] = []
     let deleted = 0
-    try {
-      const results = await inBatches(
-        entries.map((e) => e.path),
-        (paths) => api.trash(node, { paths }),
-      )
-      const cannot: string[] = []
-      for (const r of results) {
+    // Filled batch by batch: if a later batch fails, what earlier ones trashed can still be undone.
+    const results: ItemResult[] = []
+    const cannot: string[] = []
+    const takeTrashed = () => {
+      for (const r of results.splice(0)) {
         if (r.status === 'done') {
           trashedNames.push(nameOf(r.source))
           trashedResults.push(r)
         } else if (r.error?.code === 'cannot_trash') cannot.push(r.source)
         else problems.push({ name: nameOf(r.source), error: r.error })
       }
+    }
+    try {
+      await inBatches(
+        entries.map((e) => e.path),
+        (paths) => api.trash(node, { paths }),
+        results,
+      )
+      takeTrashed()
       if (cannot.length > 0) {
         const names = cannot.map(nameOf)
         const shown = names.slice(0, 5).map((n) => `• ${n}`)
@@ -371,6 +419,7 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
         }
       }
     } catch (e) {
+      takeTrashed()
       notices.error(`Couldn't move ${itemsLabel(entries)} to the trash. ${describeError(e)}`)
     } finally {
       for (const dir of uniqueParents(entries)) notifyFolderChanged(node, dir)
