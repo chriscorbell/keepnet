@@ -8,6 +8,9 @@
 #   scripts/check.sh           everything
 #   scripts/check.sh --fast    skip cross builds, the preview tool tests in a
 #                              container and Playwright end-to-end tests
+#
+# Every step has a time limit (see run below); a step that hangs is stopped
+# and reported as failed.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,10 +21,48 @@ fast=0
 
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 failures=()
+current=
+watchdog=
+# Ctrl+C or a kill stops the running step and its watchdog too (each runs in
+# its own process group, see run).
+stop_step() {
+  local g
+  for g in "$current" "$watchdog"; do
+    [ -z "$g" ] || kill -TERM -- "-$g" 2>/dev/null || true
+  done
+}
+trap 'stop_step; exit 130' INT TERM
+
+# run <name> <limit-seconds> <command...>: runs one step with a time limit.
+# A step that is still running when its limit is up is stopped (its whole
+# process group: cargo, test binaries, the dev hub and agents, browsers) and
+# counts as failed, so a hung test can't hang the whole check.
+# KEEPNET_CHECK_STEP_TIMEOUT=<seconds> overrides every limit.
 run() {
-  local name=$1; shift
+  local name=$1 limit=${KEEPNET_CHECK_STEP_TIMEOUT:-$2}; shift 2
   step "$name"
-  if "$@"; then :; else failures+=("$name"); fi
+  local status=0
+  # Job control gives the step and its watchdog their own process groups;
+  # stdin is closed so a background group never stops waiting on the terminal.
+  set -m
+  "$@" </dev/null &
+  current=$!
+  (
+    sleep "$limit"
+    if kill -0 "$current" 2>/dev/null; then
+      printf '\033[31mcheck: "%s" still running after %ss; stopping it\033[0m\n' "$name" "$limit" >&2
+      kill -TERM -- "-$current" 2>/dev/null
+      sleep 10
+      kill -KILL -- "-$current" 2>/dev/null
+    fi
+  ) </dev/null &
+  watchdog=$!
+  set +m
+  wait "$current" || status=$?
+  kill -TERM -- "-$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || true
+  current= watchdog=
+  if [ "$status" != 0 ]; then failures+=("$name"); fi
 }
 
 privacy_scan() {
@@ -74,23 +115,23 @@ e2e() {
     pnpm -C web e2e
 }
 
-run "privacy scan" privacy_scan
-run "cargo fmt" cargo fmt --all --check
-run "cargo clippy" cargo clippy -q --workspace --all-targets -- -D warnings
+run "privacy scan" 300 privacy_scan
+run "cargo fmt" 300 cargo fmt --all --check
+run "cargo clippy" 1800 cargo clippy -q --workspace --all-targets -- -D warnings
 # Includes the proto TypeScript freshness test (crates/keepnet-proto/tests/ts_bindings.rs)
 # and the Rust end-to-end Range relay / zip tests with the real agent.
-run "cargo test" cargo test -q --workspace
+run "cargo test" 2700 cargo test -q --workspace
 # Builds the tool image (ffmpeg, libvips, ImageMagick, pdfium, LibreOffice) and
 # runs the tool-dependent preview tests in it. Skips itself without docker.
-[ "$fast" = 1 ] || run "preview tool tests (container)" scripts/check-previews.sh
-[ "$fast" = 1 ] || run "agent cross builds (windows, macos)" cross_build
-run "web install" pnpm -C web install --frozen-lockfile
-run "web typecheck" pnpm -C web typecheck
-run "web lint" pnpm -C web lint
-run "web unit tests" pnpm -C web test
-run "web build" pnpm -C web build
-run "web size budget" pnpm -C web size
-[ "$fast" = 1 ] || run "end-to-end proofs (Playwright)" e2e
+[ "$fast" = 1 ] || run "preview tool tests (container)" 2700 scripts/check-previews.sh
+[ "$fast" = 1 ] || run "agent cross builds (windows, macos)" 1800 cross_build
+run "web install" 900 pnpm -C web install --frozen-lockfile
+run "web typecheck" 600 pnpm -C web typecheck
+run "web lint" 600 pnpm -C web lint
+run "web unit tests" 900 pnpm -C web test
+run "web build" 900 pnpm -C web build
+run "web size budget" 300 pnpm -C web size
+[ "$fast" = 1 ] || run "end-to-end proofs (Playwright)" 1800 e2e
 
 echo
 if [ ${#failures[@]} -gt 0 ]; then
