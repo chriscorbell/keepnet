@@ -6,6 +6,7 @@ import type { Route } from '../../app/router'
 import { Link } from '../../ui/Link'
 import { useNow } from '../../ui/hooks'
 import { AccountMenu } from '../auth/AccountMenu'
+import { SearchButton } from '../search/SearchProvider'
 import { useNodes } from './nodes'
 import { VolumeBars } from './VolumeBars'
 import './sidebar.css'
@@ -36,6 +37,8 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
           <X size={18} aria-hidden="true" />
         </button>
       </div>
+
+      <SearchButton className="search-btn" />
 
       <div className="side-scroll">
         <h2 className="side-heading">Nodes</h2>

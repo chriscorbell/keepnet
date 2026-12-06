@@ -6,6 +6,7 @@ import { AuthGate, useSession } from './features/auth/session'
 import { BrowserPage } from './features/browser/BrowserPage'
 import { NodesProvider, useNodes } from './features/nodes/nodes'
 import { Sidebar } from './features/nodes/Sidebar'
+import { SearchIconButton, SearchProvider } from './features/search/SearchProvider'
 import { VolumeBars } from './features/nodes/VolumeBars'
 import { EmptyState } from './ui/EmptyState'
 import { Link } from './ui/Link'
@@ -66,7 +67,7 @@ function Home() {
   return (
     <div className="page">
       <h1>Nodes</h1>
-      <p className="muted">Every node is offline right now. Browsing needs a node online for now.</p>
+      <p className="muted">Every node is offline right now. You can still browse and search what's in the index.</p>
       <ul className="node-cards">
         {nodes.map((n) => (
           <li key={n.id} className="node-card">
@@ -139,6 +140,7 @@ function Shell() {
           <MenuIcon size={20} aria-hidden="true" />
         </button>
         <span className="mobilebar-title">Keepnet</span>
+        <SearchIconButton className="icon-btn mobilebar-search" />
       </header>
       <Sidebar route={route} onClose={() => setOpenAt(null)} />
       <div className="drawer-backdrop" onClick={() => setOpenAt(null)} />
@@ -153,7 +155,9 @@ export default function App() {
   return (
     <AuthGate>
       <NodesProvider>
-        <Shell />
+        <SearchProvider>
+          <Shell />
+        </SearchProvider>
       </NodesProvider>
     </AuthGate>
   )

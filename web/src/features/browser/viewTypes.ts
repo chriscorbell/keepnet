@@ -11,7 +11,7 @@ export interface EntryViewProps {
   selected: ReadonlySet<string>
   /** The keyboard cursor (wire path). */
   focusPath: string | null
-  /** The node is offline: downloads can't start. */
+  /** The listing is cached (the node is offline): downloads and drag-out can't start. */
   disabled: boolean
   onEntryClick: (e: MouseEvent, entry: FileEntry) => void
   onEntryOpen: (entry: FileEntry) => void
@@ -19,4 +19,5 @@ export interface EntryViewProps {
   ref?: Ref<ViewHandle>
 }
 
-export const OFFLINE_TITLE = 'This node is offline, so files can’t be downloaded right now'
+/** Why actions that need the node are disabled while its cached index is shown. */
+export const offlineTitle = (node: string) => `${node} is offline. Downloads need the node online.`

@@ -7,7 +7,7 @@ import { browseHref } from '../../api/urls'
 import { parentPath } from '../../app/paths'
 import type { SortKey, SortState } from './sort'
 import type { ViewMode } from './viewPrefs'
-import { OFFLINE_TITLE } from './viewTypes'
+import { offlineTitle } from './viewTypes'
 import { planZip, ZIP_TOO_LARGE_TITLE } from './zipPlan'
 
 interface Props {
@@ -91,7 +91,8 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
               className="tool-link is-disabled"
               data-testid="download-zip"
               aria-disabled="true"
-              title={disabled ? OFFLINE_TITLE : ZIP_TOO_LARGE_TITLE}
+              aria-description={disabled ? offlineTitle(node) : ZIP_TOO_LARGE_TITLE}
+              title={disabled ? offlineTitle(node) : ZIP_TOO_LARGE_TITLE}
             >
               <FileArchive size={16} aria-hidden="true" />
               Download as zip
@@ -106,7 +107,13 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
           only &&
           only.kind === 'file' &&
           (disabled ? (
-            <span className="tool-link is-disabled" data-testid="download-file" aria-disabled="true" title={OFFLINE_TITLE}>
+            <span
+              className="tool-link is-disabled"
+              data-testid="download-file"
+              aria-disabled="true"
+              aria-description={offlineTitle(node)}
+              title={offlineTitle(node)}
+            >
               <Download size={16} aria-hidden="true" />
               Download
             </span>

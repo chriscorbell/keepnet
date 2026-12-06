@@ -42,19 +42,22 @@ const files: FileEntry[] = [
 
 function mockHub(opts: { node?: NodeSummary; list?: () => Response } = {}) {
   const requests: string[] = []
+  const state = { node: opts.node ?? node(), list: opts.list }
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string) => {
       requests.push(String(url))
-      if (url.startsWith('/api/v1/nodes?') || url === '/api/v1/nodes') return json(200, { nodes: [opts.node ?? node()] })
+      if (url.startsWith('/api/v1/nodes?') || url === '/api/v1/nodes') return json(200, { nodes: [state.node] })
       if (url.includes('/list?')) {
-        return opts.list?.() ?? json(200, { node: 'node-a', path: '/data', entries: files, cached: false })
+        return state.list?.() ?? json(200, { node: 'node-a', path: '/data', entries: files, cached: false })
       }
       return json(404, { error: { code: 'not_found', message: 'nope' } })
     }),
   )
-  return requests
+  return Object.assign(requests, { state })
 }
+
+const cachedList = () => json(200, { node: 'node-a', path: '/data', entries: files, cached: true })
 
 const mount = (path = '/data') =>
   render(
@@ -231,12 +234,109 @@ describe('BrowserPage', () => {
     expect(JSON.parse(window.localStorage.getItem('keepnet:sort')!)).toEqual({ key: 'size', dir: 'desc' })
   })
 
-  it('shows an offline panel without listing the folder', async () => {
-    const requests = mockHub({ node: node({ online: false, last_seen_ms: Date.now() - 3 * 3_600_000 }) })
+  it('shows the cached index of an offline node with a banner', async () => {
+    const hub = mockHub({ node: node({ online: false, last_seen_ms: Date.now() - 5 * 60_000 }), list: cachedList })
     mount()
-    const panel = await screen.findByTestId('offline-panel')
-    expect(panel.textContent).toContain('node-a is offline (last seen 3 h ago). Browsing needs the node online for now.')
-    expect(requests.some((u) => u.includes('/list?'))).toBe(false)
+    await screen.findAllByTestId('file-row')
+    expect(hub.some((u) => u.includes('/list?'))).toBe(true)
+    expect(rowPaths()).toEqual(['/data/docs', '/data/a.png', '/data/b.txt'])
+    const banner = screen.getByTestId('offline-banner')
+    expect(banner.textContent).toContain(
+      'node-a is offline (last seen 5 min ago). Showing the cached index; it may be out of date.',
+    )
+    expect(document.querySelector('.folder')?.classList.contains('is-cached')).toBe(true)
+    expect(document.querySelector('.browser')?.classList.contains('is-offline')).toBe(true)
+  })
+
+  it('disables downloads, zips and drag-out on a cached listing, each with its reason', async () => {
+    mockHub({ node: node({ online: false }), list: cachedList })
+    mount()
+    const rows = await screen.findAllByTestId('file-row')
+    const reason = 'node-a is offline. Downloads need the node online.'
+
+    // Names of files are inert, with the reason attached; folders still navigate.
+    const fileLink = rows[2]!.querySelector('a')!
+    expect(fileLink.hasAttribute('href')).toBe(false)
+    expect(fileLink.getAttribute('aria-disabled')).toBe('true')
+    expect(fileLink.getAttribute('title')).toBe(reason)
+    expect(fileLink.getAttribute('aria-description')).toBe(reason)
+    expect(rows[0]!.querySelector('a')?.getAttribute('href')).toBe('/n/node-a/data/docs')
+    expect(rows.every((r) => r.getAttribute('draggable') === 'false')).toBe(true)
+
+    // The toolbar's download controls explain themselves too.
+    fireEvent.click(rows[2]!)
+    const download = screen.getByTestId('download-file')
+    expect(download.tagName).toBe('SPAN')
+    expect(download.getAttribute('aria-disabled')).toBe('true')
+    expect(download.getAttribute('title')).toBe(reason)
+    expect(download.getAttribute('aria-description')).toBe(reason)
+    fireEvent.click(rows[1]!, { ctrlKey: true })
+    const zip = screen.getByTestId('download-zip')
+    expect(zip.getAttribute('aria-disabled')).toBe('true')
+    expect(zip.getAttribute('title')).toBe(reason)
+    expect(zip.hasAttribute('href')).toBe(false)
+
+    // Opening a file (Enter) must not start a download either.
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    press('Escape')
+    press('ArrowDown')
+    press('ArrowDown')
+    press('Enter')
+    expect(click).not.toHaveBeenCalled()
+  })
+
+  it('keeps folder navigation working in the cached index', async () => {
+    mockHub({ node: node({ online: false }), list: cachedList })
+    mount()
+    await screen.findAllByTestId('file-row')
+    press('ArrowDown')
+    press('Enter')
+    expect(window.location.pathname).toBe('/n/node-a/data/docs')
+  })
+
+  it('says so when an offline node has no index for the folder, with a way up', async () => {
+    mockHub({
+      node: node({ online: false, last_seen_ms: Date.now() - 3 * 3_600_000 }),
+      list: () => json(503, { error: { code: 'node_offline', message: "node-a is offline and this folder isn't in the index" } }),
+    })
+    mount('/data/docs')
+    const panel = await screen.findByTestId('not-in-index')
+    expect(panel.textContent).toContain("node-a is offline (last seen 3 h ago), and this folder isn't in the index.")
+    expect(panel.querySelector('a')?.getAttribute('href')).toBe('/n/node-a/data')
+    expect(screen.queryByTestId('folder-error')).toBeNull()
+  })
+
+  it('swaps the cached listing for the live one when the node comes back', async () => {
+    const hub = mockHub({ node: node({ online: false }), list: cachedList })
+    mount()
+    await screen.findByTestId('offline-banner')
+    expect(screen.getAllByTestId('file-row')).toHaveLength(3)
+
+    // Back online: the next node poll flips the flag, and the folder is fetched again.
+    const live = [entry('b.txt', { size: 2048, category: 'document' }, '/data'), entry('new-file.txt', {}, '/data')]
+    hub.state.node = node({ online: true })
+    hub.state.list = () => json(200, { node: 'node-a', path: '/data', entries: live, cached: false })
+    act(() => void document.dispatchEvent(new Event('visibilitychange')))
+
+    await waitFor(() => expect(screen.queryByTestId('offline-banner')).toBeNull())
+    expect(rowPaths()).toEqual(['/data/b.txt', '/data/new-file.txt'])
+    expect(document.querySelector('.folder')?.classList.contains('is-cached')).toBe(false)
+    // Downloads work again.
+    expect(screen.getAllByTestId('file-row')[0]!.querySelector('a')?.getAttribute('href')).toContain('/raw/data/b.txt')
+    expect(hub.filter((u) => u.includes('/list?'))).toHaveLength(2)
+  })
+
+  it('switches to the cached index when a live node drops', async () => {
+    const hub = mockHub()
+    mount()
+    await screen.findAllByTestId('file-row')
+    expect(screen.queryByTestId('offline-banner')).toBeNull()
+
+    hub.state.node = node({ online: false })
+    hub.state.list = cachedList
+    act(() => void document.dispatchEvent(new Event('visibilitychange')))
+    expect(await screen.findByTestId('offline-banner')).toBeTruthy()
+    expect(screen.getAllByTestId('file-row')).toHaveLength(3)
   })
 
   it('explains errors by code', async () => {

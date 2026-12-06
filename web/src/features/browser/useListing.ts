@@ -4,7 +4,6 @@ import * as api from '../../api/endpoints'
 import type { ListResponse } from '../../proto/generated'
 
 export type Listing =
-  | { status: 'idle' }
   | { status: 'loading' }
   | { status: 'ready'; data: ListResponse }
   | { status: 'error'; error: ApiError }
@@ -12,16 +11,18 @@ export type Listing =
 type Result = { key: string; data: ListResponse } | { key: string; error: ApiError }
 
 /**
- * Loads one folder. While `enabled` is false (the node is offline) nothing is fetched; data
- * already on screen stays, and a fetch runs again when it turns true. `reload` refetches.
+ * Loads one folder. An offline node is fetched too: the hub answers from its index
+ * (`data.cached`), or with `node_offline` when the folder isn't indexed. The fetch runs again
+ * whenever `online` flips, so a live listing replaces the cached one when the node comes back
+ * (and the cached one replaces a live one when it drops). What's on screen stays until the new
+ * answer arrives. `reload` refetches.
  */
-export function useListing(node: string, path: string, enabled: boolean): Listing & { reload: () => void } {
+export function useListing(node: string, path: string, online: boolean): Listing & { reload: () => void } {
   const [reloads, setReloads] = useState(0)
   const [result, setResult] = useState<Result | null>(null)
   const key = `${node}\n${path}`
 
   useEffect(() => {
-    if (!enabled) return
     const ac = new AbortController()
     api
       .listDir(node, path, ac.signal)
@@ -34,7 +35,7 @@ export function useListing(node: string, path: string, enabled: boolean): Listin
         })
       })
     return () => ac.abort()
-  }, [node, path, key, enabled, reloads])
+  }, [node, path, key, online, reloads])
 
   const reload = useCallback(() => setReloads((n) => n + 1), [])
   const current = result?.key === key ? result : null
@@ -42,6 +43,6 @@ export function useListing(node: string, path: string, enabled: boolean): Listin
   let listing: Listing
   if (current && 'data' in current) listing = { status: 'ready', data: current.data }
   else if (current) listing = { status: 'error', error: current.error }
-  else listing = enabled ? { status: 'loading' } : { status: 'idle' }
+  else listing = { status: 'loading' }
   return { ...listing, reload }
 }

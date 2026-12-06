@@ -42,12 +42,14 @@ interface Props {
   entries: readonly FileEntry[]
   /** The node is offline: keep what's on screen, but downloads can't start. */
   disabled: boolean
+  /** The listing comes from the index: dim it a little. */
+  cached?: boolean
   banner?: ReactNode
   onReload: () => void
 }
 
 /** A loaded folder: sorting, selection, keyboard, drag-out and the list/grid views. */
-export function FolderView({ node, path, entries, disabled, banner, onReload }: Props) {
+export function FolderView({ node, path, entries, disabled, cached = false, banner, onReload }: Props) {
   const [sort, setSort] = useState<SortState>(loadSort)
   const [view, setView] = useState<ViewMode>(() => getViewMode(node, path))
   const [sel, setSel] = useState(emptySelection)
@@ -208,7 +210,7 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
   }
 
   return (
-    <div className="folder">
+    <div className={`folder${cached ? ' is-cached' : ''}`}>
       <Toolbar
         node={node}
         path={path}

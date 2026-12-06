@@ -170,6 +170,19 @@
   color: var(--warn);
   font-size: 13px;
 }
+.banner svg {
+  flex: none;
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+/* An offline node: the cached index is shown a little dimmer than live data. */
+.browser.is-offline .browser-head,
+.folder.is-cached .filelist,
+.folder.is-cached .filegrid {
+  opacity: 0.8;
+  transition: opacity var(--dur) var(--ease);
+}
 
 /* List */
 .filelist,

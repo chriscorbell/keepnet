@@ -15,13 +15,19 @@ import { FolderView } from './FolderView'
 import { useListing } from './useListing'
 import './browser.css'
 
-export function OfflinePanel({ node, lastSeen }: { node: NodeSummary; lastSeen: string }) {
+/** The node is offline and this folder was never indexed: there is nothing cached to show. */
+function NotInIndex({ node, path, lastSeen, revoked, onRetry }: { node: string; path: string; lastSeen: string; revoked: boolean; onRetry: () => void }) {
   return (
-    <EmptyState icon={CloudOff} title={`${node.name} is offline`} testId="offline-panel">
+    <EmptyState icon={CloudOff} title={`${node} is offline`} testId="not-in-index">
       <p>
-        {node.name} is offline (last seen {lastSeen}). Browsing needs the node online for now.
+        {node} is offline (last seen {lastSeen}), and {path === '/' ? 'nothing from it is in the index yet' : "this folder isn't in the index"}.
+        There is no cached listing to show.
       </p>
-      {node.revoked && <p>Its credential was revoked. Re-enroll it from Admin to bring it back.</p>}
+      {revoked && <p>Its credential was revoked. Re-enroll it from Admin to bring it back.</p>}
+      <div className="empty-actions">
+        <Button onClick={onRetry}>Try again</Button>
+        {path !== '/' && <Link href={browseHref(node, parentPath(path))}>Go up a level</Link>}
+      </div>
     </EmptyState>
   )
 }
@@ -31,7 +37,6 @@ function FolderContents({ node, path, summary }: { node: string; path: string; s
   const listing = useListing(node, path, summary.online)
   const lastSeen = formatRelative(summary.last_seen_ms, now)
 
-  if (listing.status === 'idle') return <OfflinePanel node={summary} lastSeen={lastSeen} />
   if (listing.status === 'loading') {
     return (
       <div className="pane-center">
@@ -41,6 +46,9 @@ function FolderContents({ node, path, summary }: { node: string; path: string; s
   }
   if (listing.status === 'error') {
     const { error } = listing
+    if (error.code === 'node_offline') {
+      return <NotInIndex node={node} path={path} lastSeen={lastSeen} revoked={summary.revoked} onRetry={listing.reload} />
+    }
     if (error.code === 'not_a_directory') {
       return (
         <EmptyState icon={FileQuestion} title={`${baseName(path)} is a file`} testId="folder-error">
@@ -68,18 +76,30 @@ function FolderContents({ node, path, summary }: { node: string; path: string; s
       </EmptyState>
     )
   }
+
+  // A cached listing (or a live one the node's just lost) can't serve files: everything that
+  // needs the node is disabled, each with its reason. Folder navigation keeps working.
+  const cached = listing.data.cached || !summary.online
   return (
     <FolderView
       node={node}
       path={path}
       entries={listing.data.entries}
-      disabled={!summary.online}
+      disabled={cached}
+      cached={cached}
       onReload={listing.reload}
       banner={
-        !summary.online && (
+        cached && (
           <div className="banner" role="status" data-testid="offline-banner">
             <CloudOff size={15} aria-hidden="true" />
-            {node} is offline (last seen {lastSeen}). Downloads are disabled until it is back.
+            {summary.online ? (
+              <span>{node} is back online. Updating the listing…</span>
+            ) : (
+              <span>
+                {node} is offline (last seen {lastSeen}). Showing the cached index; it may be out of date. Downloads and
+                drag-out need the node online.
+              </span>
+            )}
           </div>
         )
       }
@@ -110,7 +130,7 @@ export function BrowserPage({ node, path }: { node: string; path: string }) {
   }
 
   return (
-    <section className="browser" aria-label={`Files on ${node}`}>
+    <section className={`browser${summary && !summary.online ? ' is-offline' : ''}`} aria-label={`Files on ${node}`}>
       <header className="browser-head">
         <Breadcrumb node={node} path={path} />
       </header>

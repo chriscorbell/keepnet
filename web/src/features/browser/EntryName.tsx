@@ -5,7 +5,7 @@ import type { FileEntry } from '../../proto/generated'
 import { usePhone } from '../../ui/hooks'
 import { Link } from '../../ui/Link'
 import { CategoryIcon } from './icons'
-import { OFFLINE_TITLE } from './viewTypes'
+import { offlineTitle } from './viewTypes'
 
 /** Clicks with Ctrl, Cmd or Shift are selection gestures, not navigation or downloads. */
 const isSelectionClick = (e: MouseEvent) => e.ctrlKey || e.metaKey || e.shiftKey
@@ -71,7 +71,13 @@ export function EntryName({ node, entry, disabled, icon = true, iconSize = 18 }:
     return (
       <>
         {glyph}
-        <a className="entry-name is-disabled" aria-disabled="true" title={OFFLINE_TITLE} tabIndex={-1}>
+        <a
+          className="entry-name is-disabled"
+          aria-disabled="true"
+          aria-description={offlineTitle(node)}
+          title={offlineTitle(node)}
+          tabIndex={-1}
+        >
           {entry.name}
         </a>
         {tail}

@@ -1,4 +1,5 @@
 import { useDocumentTitle } from '../../ui/hooks'
+import { IndexingSection } from '../indexing/IndexingSection'
 import { AuditTable } from './AuditTable'
 import { JoinTokenPanel } from './JoinTokenPanel'
 import { NodeTable } from './NodeTable'
@@ -11,6 +12,7 @@ export default function AdminPage() {
       <h1>Admin</h1>
       <JoinTokenPanel />
       <NodeTable />
+      <IndexingSection />
       <AuditTable />
     </div>
   )
