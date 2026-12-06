@@ -176,79 +176,83 @@ async fn create(
     let id = random_token(18);
     debug_assert!(valid_upload_id(&id));
     let location = fileops::location(&row.name, &target);
-
-    let answer = fileops::write_request(
-        &state,
-        &row.id,
-        WriteRequest::UploadOpen {
-            upload_id: id.clone(),
-            path: target.clone(),
-            size: req.size,
-            conflict,
-        },
-    )
-    .await;
-    let answer = match answer {
-        Ok(a) => a,
-        Err(e) => {
-            if !matches!(e.code, ErrorCode::NodeOffline | ErrorCode::Unsupported) {
-                fileops::audit_file(&state, ACTION, &location, Err(&e), "open").await;
-            }
-            return Err(e.into());
-        }
-    };
-    match answer {
-        WriteResponse::UploadState { offset } => {
-            let (sid, nid, p) = (id.clone(), row.id.clone(), target.clone());
-            let (size, mtime, mode) = (req.size, req.mtime_ms, conflict_str(conflict));
-            let now = now_ms();
-            let inserted = state
-                .db
-                .call(move |c| {
-                    c.execute(
-                        "INSERT INTO uploads(id, node_id, path, size, mtime_ms, conflict, created_at, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                        params![sid, nid, p, size as i64, mtime, mode, now],
-                    )
-                })
-                .await;
-            if let Err(e) = inserted {
-                // Don't leave a partial nobody can resume.
-                let _ = fileops::write_request(
-                    &state,
-                    &row.id,
-                    WriteRequest::UploadAbort {
-                        upload_id: id,
-                        path: target,
-                    },
-                )
-                .await;
+    // Opening and recording the session go together: a browser that gives up
+    // in between must not leave a partial file nobody can resume.
+    fileops::detached(async move {
+        let answer = fileops::write_request(
+            &state,
+            &row.id,
+            WriteRequest::UploadOpen {
+                upload_id: id.clone(),
+                path: target.clone(),
+                size: req.size,
+                conflict,
+            },
+        )
+        .await;
+        let answer = match answer {
+            Ok(a) => a,
+            Err(e) => {
+                if !matches!(e.code, ErrorCode::NodeOffline | ErrorCode::Unsupported) {
+                    fileops::audit_file(&state, ACTION, &location, Err(&e), "open").await;
+                }
                 return Err(e.into());
             }
-            Ok(Json(CreateUploadResponse {
-                status: UploadOpenStatus::Ready,
-                session: Some(UploadSession {
-                    id,
-                    node: row.name,
-                    path: target,
-                    size: req.size,
-                    offset,
-                }),
-                existing: None,
-            }))
+        };
+        match answer {
+            WriteResponse::UploadState { offset } => {
+                let (sid, nid, p) = (id.clone(), row.id.clone(), target.clone());
+                let (size, mtime, mode) = (req.size, req.mtime_ms, conflict_str(conflict));
+                let now = now_ms();
+                let inserted = state
+                    .db
+                    .call(move |c| {
+                        c.execute(
+                            "INSERT INTO uploads(id, node_id, path, size, mtime_ms, conflict, created_at, updated_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                            params![sid, nid, p, size as i64, mtime, mode, now],
+                        )
+                    })
+                    .await;
+                if let Err(e) = inserted {
+                    // Don't leave a partial nobody can resume.
+                    let _ = fileops::write_request(
+                        &state,
+                        &row.id,
+                        WriteRequest::UploadAbort {
+                            upload_id: id,
+                            path: target,
+                        },
+                    )
+                    .await;
+                    return Err(e.into());
+                }
+                Ok(Json(CreateUploadResponse {
+                    status: UploadOpenStatus::Ready,
+                    session: Some(UploadSession {
+                        id,
+                        node: row.name,
+                        path: target,
+                        size: req.size,
+                        offset,
+                    }),
+                    existing: None,
+                }))
+            }
+            WriteResponse::Conflict { existing } => Ok(Json(CreateUploadResponse {
+                status: UploadOpenStatus::Conflict,
+                session: None,
+                existing: Some(existing),
+            })),
+            WriteResponse::Skipped { existing } => Ok(Json(CreateUploadResponse {
+                status: UploadOpenStatus::Skipped,
+                session: None,
+                existing: Some(existing),
+            })),
+            other => Err(unexpected("opening an upload", other)),
         }
-        WriteResponse::Conflict { existing } => Ok(Json(CreateUploadResponse {
-            status: UploadOpenStatus::Conflict,
-            session: None,
-            existing: Some(existing),
-        })),
-        WriteResponse::Skipped { existing } => Ok(Json(CreateUploadResponse {
-            status: UploadOpenStatus::Skipped,
-            session: None,
-            existing: Some(existing),
-        })),
-        other => Err(unexpected("opening an upload", other)),
-    }
+    })
+    .await
 }
 
 async fn status(
@@ -367,16 +371,27 @@ async fn finish(
         serde_json::from_slice(&body).map_err(|e| ApiErr::invalid(e.to_string()))?
     };
     let session = load_session(&state, &id).await?;
+    // Detached: once the agent starts moving the file into place, the answer
+    // is audited and the session forgotten whether or not the browser waits.
+    fileops::detached(async move { finish_session(&state, session, req).await }).await
+}
+
+async fn finish_session(
+    state: &AppState,
+    session: Session,
+    req: FinishUploadRequest,
+) -> ApiResult<Json<ItemResult>> {
     let location = fileops::location(&session.node, &session.path);
+    let mode = req.conflict.unwrap_or(session.conflict);
     let answer = fileops::write_request(
-        &state,
+        state,
         &session.node_id,
         WriteRequest::UploadFinish {
             upload_id: session.id.clone(),
             path: session.path.clone(),
             size: session.size,
             mtime_ms: session.mtime_ms,
-            conflict: req.conflict.unwrap_or(session.conflict),
+            conflict: mode,
         },
     )
     .await;
@@ -384,7 +399,7 @@ async fn finish(
         Ok(a) => a,
         Err(e) => {
             if !matches!(e.code, ErrorCode::NodeOffline | ErrorCode::Unsupported) {
-                fileops::audit_file(&state, ACTION, &location, Err(&e), "finish").await;
+                fileops::audit_file(state, ACTION, &location, Err(&e), "finish").await;
             }
             return Err(e.into());
         }
@@ -399,20 +414,23 @@ async fn finish(
     };
     match answer {
         WriteResponse::Done { entry } => {
-            delete_row(&state, &session.id).await;
+            delete_row(state, &session.id).await;
             let mut detail = format!("{} bytes", entry.size);
             if entry.path != session.path {
                 detail.push_str(&format!(", saved as {}", entry.name));
             }
-            fileops::audit_file(&state, ACTION, &location, Ok(()), &detail).await;
+            if mode == ConflictMode::Replace {
+                detail.push_str(" (replace; any existing item went to the trash)");
+            }
+            fileops::audit_file(state, ACTION, &location, Ok(()), &detail).await;
             Ok(Json(item(ItemStatus::Done, Some(entry), None)))
         }
         WriteResponse::Conflict { existing } => {
-            touch(&state, &session.id).await;
+            touch(state, &session.id).await;
             Ok(Json(item(ItemStatus::Conflict, None, Some(existing))))
         }
         WriteResponse::Skipped { existing } => {
-            delete_row(&state, &session.id).await;
+            delete_row(state, &session.id).await;
             Ok(Json(item(ItemStatus::Skipped, None, Some(existing))))
         }
         other => Err(unexpected("finishing an upload", other)),
@@ -424,42 +442,63 @@ async fn cancel(
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let session = load_session(&state, &id).await?;
-    let location = fileops::location(&session.node, &session.path);
-    let answer = fileops::write_request(
-        &state,
-        &session.node_id,
-        WriteRequest::UploadAbort {
-            upload_id: session.id.clone(),
-            path: session.path.clone(),
-        },
-    )
-    .await;
-    match answer {
-        Ok(WriteResponse::Ack) => {}
-        Ok(other) => return Err(unexpected("cancelling an upload", other)),
-        Err(e) => {
-            if !matches!(e.code, ErrorCode::NodeOffline | ErrorCode::Unsupported) {
-                fileops::audit_file(&state, ACTION, &location, Err(&e), "cancel").await;
+    // Detached, so the partial and the session row go together.
+    fileops::detached(async move {
+        let location = fileops::location(&session.node, &session.path);
+        let answer = fileops::write_request(
+            &state,
+            &session.node_id,
+            WriteRequest::UploadAbort {
+                upload_id: session.id.clone(),
+                path: session.path.clone(),
+            },
+        )
+        .await;
+        match answer {
+            Ok(WriteResponse::Ack) => {}
+            Ok(other) => return Err(unexpected("cancelling an upload", other)),
+            Err(e) => {
+                if !matches!(e.code, ErrorCode::NodeOffline | ErrorCode::Unsupported) {
+                    fileops::audit_file(&state, ACTION, &location, Err(&e), "cancel").await;
+                }
+                return Err(e.into());
             }
-            return Err(e.into());
         }
-    }
-    delete_row(&state, &session.id).await;
-    crate::audit::record(&state.db, "owner", ACTION, &location, "cancelled", "").await;
-    Ok(StatusCode::NO_CONTENT)
+        delete_row(&state, &session.id).await;
+        crate::audit::record(&state.db, "owner", ACTION, &location, "cancelled", "").await;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// Aborts and forgets every session untouched since `cutoff_ms` (Unix ms).
-/// A node that is offline keeps its partial file (it can't be told); the row
-/// goes either way. Returns how many sessions were removed.
+/// A row goes only once its partial file is gone: the agent acknowledged the
+/// abort or said it never heard of it. A node that is offline (or can't be
+/// told) keeps its row, and the next pass tries again, so no hidden partial
+/// stays behind on a node forever. Returns how many sessions were removed.
 pub async fn cleanup_stale(state: &AppState, cutoff_ms: i64) -> usize {
+    cleanup(state, cutoff_ms, None).await
+}
+
+/// [`cleanup_stale`] for one node, run when its agent connects: whatever
+/// couldn't be aborted while it was away is retried at once.
+pub async fn cleanup_node(state: &AppState, node_id: &str) -> usize {
+    cleanup(state, now_ms() - STALE_AFTER_MS, Some(node_id)).await
+}
+
+async fn cleanup(state: &AppState, cutoff_ms: i64, only_node: Option<&str>) -> usize {
+    let only = only_node.map(str::to_string);
     let rows: Vec<(String, String, String)> = match state
         .db
         .call(move |c| {
-            let mut stmt =
-                c.prepare("SELECT id, node_id, path FROM uploads WHERE updated_at < ?1")?;
+            let mut stmt = c.prepare(
+                "SELECT id, node_id, path FROM uploads \
+                 WHERE updated_at < ?1 AND (?2 IS NULL OR node_id = ?2)",
+            )?;
             let rows = stmt
-                .query_map([cutoff_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map(params![cutoff_ms, only], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
@@ -473,16 +512,24 @@ pub async fn cleanup_stale(state: &AppState, cutoff_ms: i64) -> usize {
     };
     let mut removed = 0;
     for (id, node_id, upload_path) in rows {
-        if state.agents.is_online(&node_id) {
-            let _ = fileops::write_request(
-                state,
-                &node_id,
-                WriteRequest::UploadAbort {
-                    upload_id: id.clone(),
-                    path: upload_path,
-                },
-            )
-            .await;
+        if !state.agents.is_online(&node_id) {
+            continue;
+        }
+        let abort = WriteRequest::UploadAbort {
+            upload_id: id.clone(),
+            path: upload_path,
+        };
+        match fileops::write_request(state, &node_id, abort).await {
+            Ok(WriteResponse::Ack) => {}
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            Ok(other) => {
+                tracing::warn!("aborting an abandoned upload: unexpected answer {other:?}");
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!("aborting an abandoned upload failed, will retry: {e}");
+                continue;
+            }
         }
         delete_row(state, &id).await;
         removed += 1;

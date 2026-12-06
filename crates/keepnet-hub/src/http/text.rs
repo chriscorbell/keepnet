@@ -44,12 +44,17 @@ async fn save(
     let expect = if force {
         None
     } else {
+        // Both, so the stale check isn't size-only: an edit that keeps the
+        // size would slip through otherwise.
         let size = q
             .base_size
             .ok_or_else(|| ApiErr::invalid("base_size is required unless force is set"))?;
+        let mtime_ms = q
+            .base_mtime_ms
+            .ok_or_else(|| ApiErr::invalid("base_mtime_ms is required unless force is set"))?;
         Some(FileBaseline {
             size,
-            mtime_ms: q.base_mtime_ms,
+            mtime_ms: Some(mtime_ms),
         })
     };
     if !state.agents.is_online(&row.id) {
@@ -79,40 +84,44 @@ async fn save(
     let length = bytes.len() as u64;
 
     let location = fileops::location(&row.name, &wire);
-    let (transfer_id, _ticket) = state.pulls.offer(&row.id, Body::from(bytes), length);
-    let answer = fileops::write_request(
-        &state,
-        &row.id,
-        WriteRequest::WriteFile {
-            path: wire,
-            transfer_id,
-            length,
-            expect,
-        },
-    )
-    .await;
-    match answer {
-        Ok(WriteResponse::Done { entry }) => {
-            let detail = if force {
-                format!("{} bytes, forced", entry.size)
-            } else {
-                format!("{} bytes", entry.size)
-            };
-            fileops::audit_file(&state, ACTION, &location, Ok(()), &detail).await;
-            Ok(Json(StatResponse {
-                node: row.name,
-                entry,
-            }))
-        }
-        Ok(other) => Err(ApiErr::new(
-            ErrorCode::Internal,
-            format!("unexpected answer to a text save: {other:?}"),
-        )),
-        Err(e) => {
-            if !matches!(e.code, ErrorCode::NodeOffline | ErrorCode::Unsupported) {
-                fileops::audit_file(&state, ACTION, &location, Err(&e), "").await;
+    // Detached: the replacement is audited even if the browser goes away.
+    fileops::detached(async move {
+        let (transfer_id, _ticket) = state.pulls.offer(&row.id, Body::from(bytes), length);
+        let answer = fileops::write_request(
+            &state,
+            &row.id,
+            WriteRequest::WriteFile {
+                path: wire,
+                transfer_id,
+                length,
+                expect,
+            },
+        )
+        .await;
+        match answer {
+            Ok(WriteResponse::Done { entry }) => {
+                let detail = if force {
+                    format!("{} bytes, forced", entry.size)
+                } else {
+                    format!("{} bytes", entry.size)
+                };
+                fileops::audit_file(&state, ACTION, &location, Ok(()), &detail).await;
+                Ok(Json(StatResponse {
+                    node: row.name,
+                    entry,
+                }))
             }
-            Err(e.into())
+            Ok(other) => Err(ApiErr::new(
+                ErrorCode::Internal,
+                format!("unexpected answer to a text save: {other:?}"),
+            )),
+            Err(e) => {
+                if !matches!(e.code, ErrorCode::NodeOffline | ErrorCode::Unsupported) {
+                    fileops::audit_file(&state, ACTION, &location, Err(&e), "").await;
+                }
+                Err(e.into())
+            }
         }
-    }
+    })
+    .await
 }

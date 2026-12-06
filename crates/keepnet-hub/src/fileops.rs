@@ -2,6 +2,7 @@
 //! `fs.write` request to a node and recording what happened in the audit
 //! log. The endpoints live in `http::{fileops, trash, upload, text}`.
 
+use crate::error::{ApiErr, ApiResult};
 use crate::state::AppState;
 use keepnet_proto::agent::write::{WriteRequest, WriteResponse};
 use keepnet_proto::agent::{AgentRequest, AgentResponse, CAP_FS_WRITE};
@@ -28,6 +29,35 @@ pub async fn write_request(
                     format!("unexpected answer to a write request: {other:?}"),
                 ));
             }
+        }
+    }
+}
+
+/// Runs a file change to the end even when the browser goes away. axum drops
+/// a handler's future when the client disconnects (closed tab, proxy
+/// timeout), and dropping a pending agent request cancels it on the node: a
+/// big delete or cross-drive move would stop halfway, with no audit row and
+/// no pins or recent updates. Every handler that changes files therefore
+/// runs its whole change (all items of a batch, the audit rows, the library
+/// updates) in a task of its own and only waits for the answer here; if the
+/// wait is dropped, the task carries on. Reads, previews and upload chunk
+/// pulls don't use this: cancelling those is what we want.
+///
+/// The task ends when the agent answers (or its connection closes, which
+/// fails the pending request), so it can't outlive a shutdown for long.
+pub async fn detached<T, F>(work: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = ApiResult<T>> + Send + 'static,
+{
+    match tokio::spawn(work).await {
+        Ok(result) => result,
+        Err(e) => {
+            tracing::error!("a file change task failed: {e}");
+            Err(ApiErr::new(
+                ErrorCode::Internal,
+                "the file change stopped unexpectedly",
+            ))
         }
     }
 }

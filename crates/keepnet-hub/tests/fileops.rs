@@ -234,6 +234,14 @@ async fn copy_with_each_conflict_mode() {
     assert_eq!(items[0].name, "a.txt");
     assert_eq!(items[0].original_path, env.p("dst/a.txt"));
 
+    let rows = env.audit_rows("file.copy").await;
+    assert!(
+        rows.iter().any(|r| r
+            .2
+            .ends_with("(replace; any existing item went to the trash)")),
+        "{rows:?}"
+    );
+
     // Copying into the folder an item is already in makes a numbered duplicate with keep_both.
     let b = env
         .batch(
@@ -324,6 +332,12 @@ async fn move_with_each_conflict_mode() {
     let rows = env.audit_rows("file.move").await;
     assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(rows.iter().all(|r| r.1 == "ok"));
+    assert!(
+        rows.iter().any(|r| r
+            .2
+            .ends_with("(replace; any existing item went to the trash)")),
+        "{rows:?}"
+    );
     env.stop().await;
 }
 

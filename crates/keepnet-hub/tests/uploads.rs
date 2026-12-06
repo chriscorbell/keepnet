@@ -934,6 +934,128 @@ async fn stale_sessions_are_cleaned_up() {
     env.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleanup_keeps_sessions_of_offline_nodes_until_the_partial_is_gone() {
+    let mut env = env().await;
+    let s = env.open_ok(&env.files, "away.bin", 10, None, None).await;
+    env.chunk_ok(&s.id, 0, b"12345").await;
+    assert_eq!(partials(&env.files).len(), 1);
+
+    env.agent.as_mut().unwrap().stop_keeping_config().await;
+    let hub = &env.hub;
+    eventually(10, "the node to go offline", || {
+        hub.hub.state().agents.online_ids().is_empty()
+    })
+    .await;
+
+    // A cutoff in the future makes every session stale. The node is away, so
+    // the partial can't be removed and the row must stay for the next pass.
+    let future = keepnet_hub::util::now_ms() + 60_000;
+    let removed = within(
+        30,
+        "the cleanup",
+        keepnet_hub::http::upload::cleanup_stale(env.hub.hub.state(), future),
+    )
+    .await;
+    assert_eq!(removed, 0);
+    assert_eq!(upload_rows(&env).await, 1, "the row stays");
+    assert_eq!(partials(&env.files).len(), 1, "the partial stays");
+
+    // Back online: the next pass aborts the partial and drops the row.
+    env.agent
+        .as_mut()
+        .unwrap()
+        .restart(&env.hub, &env.cookie)
+        .await;
+    let removed = within(
+        30,
+        "the cleanup",
+        keepnet_hub::http::upload::cleanup_stale(env.hub.hub.state(), future),
+    )
+    .await;
+    assert_eq!(removed, 1);
+    assert_eq!(upload_rows(&env).await, 0);
+    assert!(partials(&env.files).is_empty(), "the partial is gone");
+    env.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abandoned_sessions_are_cleaned_when_the_node_reconnects() {
+    let mut env = env().await;
+    let s = env.open_ok(&env.files, "gone.bin", 10, None, None).await;
+    env.chunk_ok(&s.id, 0, b"12345").await;
+    env.agent.as_mut().unwrap().stop_keeping_config().await;
+    let hub = &env.hub;
+    eventually(10, "the node to go offline", || {
+        hub.hub.state().agents.online_ids().is_empty()
+    })
+    .await;
+    // Abandoned for eight days while the node was away.
+    let (id, eight_days) = (s.id.clone(), 8 * 24 * 60 * 60 * 1000i64);
+    env.hub
+        .hub
+        .state()
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE uploads SET updated_at = updated_at - ?2 WHERE id = ?1",
+                rusqlite::params![id, eight_days],
+            )
+        })
+        .await
+        .unwrap();
+    env.agent
+        .as_mut()
+        .unwrap()
+        .restart(&env.hub, &env.cookie)
+        .await;
+    for _ in 0..100 {
+        if upload_rows(&env).await == 0 && partials(&env.files).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(upload_rows(&env).await, 0);
+    assert!(partials(&env.files).is_empty(), "the partial is gone");
+    env.stop().await;
+}
+
+async fn upload_rows(env: &Env) -> i64 {
+    env.hub
+        .hub
+        .state()
+        .db
+        .call(|c| c.query_row("SELECT COUNT(*) FROM uploads", [], |r| r.get(0)))
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finish_with_replace_says_the_old_file_went_to_the_trash() {
+    let env = env().await;
+    // The old file appears while the upload is in flight, so the conflict shows at finish.
+    let s = env.open_ok(&env.files, "r.txt", 3, None, None).await;
+    std::fs::write(env.files.join("r.txt"), b"old").unwrap();
+    env.chunk_ok(&s.id, 0, b"new").await;
+    let item = env.finish_ok(&s.id, Some("replace")).await;
+    assert_eq!(item.status, ItemStatus::Done);
+    assert_eq!(std::fs::read(env.files.join("r.txt")).unwrap(), b"new");
+    assert_eq!(
+        env.trashed_files().len(),
+        2,
+        "the old file and its manifest"
+    );
+    let rows = env.audit_rows("file.upload").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0]
+            .2
+            .contains("replace; any existing item went to the trash"),
+        "{rows:?}"
+    );
+    env.stop().await;
+}
+
 // --- Index consistency -------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1046,8 +1168,25 @@ async fn text_save_stale_force_and_limits() {
     assert_eq!(resp.status(), 200);
     assert_eq!(std::fs::read(&file).unwrap(), b"forced\n");
 
-    // Without force a baseline is required.
+    // Without force a baseline is required, size and mtime both.
     let resp = env.save_text(&file, &[], b"x".to_vec()).await;
+    assert_eq!(error_code(resp).await, (400, "invalid_request".into()));
+    let now = stat(&env, &file).await;
+    let resp = env
+        .save_text(
+            &file,
+            &[("base_size", now.entry.size.to_string())],
+            b"x".to_vec(),
+        )
+        .await;
+    assert_eq!(error_code(resp).await, (400, "invalid_request".into()));
+    let resp = env
+        .save_text(
+            &file,
+            &[("base_mtime_ms", now.entry.mtime_ms.unwrap().to_string())],
+            b"x".to_vec(),
+        )
+        .await;
     assert_eq!(error_code(resp).await, (400, "invalid_request".into()));
     assert_eq!(std::fs::read(&file).unwrap(), b"forced\n");
 

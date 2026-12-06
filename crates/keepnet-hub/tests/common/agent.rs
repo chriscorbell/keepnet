@@ -84,12 +84,7 @@ impl RealAgent {
             files = files.to_str().unwrap(),
         );
         std::fs::write(&config, text).unwrap();
-        let shutdown = CancellationToken::new();
-        let task = tokio::spawn({
-            let shutdown = shutdown.clone();
-            let config = config.clone();
-            async move { keepnet_agent::run(&config, shutdown).await }
-        });
+        let (shutdown, task) = spawn_agent(&config);
         let agent = RealAgent {
             name: name.into(),
             config,
@@ -98,6 +93,24 @@ impl RealAgent {
         };
         wait_online(hub, cookie, name).await;
         agent
+    }
+
+    /// Stops the agent but keeps its config, so [`RealAgent::restart`] can
+    /// bring it back: the node goes offline.
+    pub async fn stop_keeping_config(&mut self) {
+        self.shutdown.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = within(20, "the agent to stop", task).await;
+        }
+    }
+
+    /// Runs the agent again from the same config and waits until it is online.
+    pub async fn restart(&mut self, hub: &Hub, cookie: &str) {
+        self.stop_keeping_config().await;
+        let (shutdown, task) = spawn_agent(&self.config);
+        self.shutdown = shutdown;
+        self.task = Some(task);
+        wait_online(hub, cookie, &self.name).await;
     }
 
     pub async fn stop(mut self) {
@@ -112,6 +125,21 @@ impl Drop for RealAgent {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
+}
+
+fn spawn_agent(
+    config: &Path,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn({
+        let shutdown = shutdown.clone();
+        let config = config.to_path_buf();
+        async move { keepnet_agent::run(&config, shutdown).await }
+    });
+    (shutdown, task)
 }
 
 /// Waits until `name` is online (up to 15 s).

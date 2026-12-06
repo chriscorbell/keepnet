@@ -7,9 +7,10 @@ use keepnet_proto::agent::index::{
     AgentIndexStatus, CAP_INDEX, DirStamp, IndexBatch, IndexChange, IndexCursor, IndexEntry,
     IndexRequest, IndexResponse, IndexSettings, IndexSyncMode,
 };
+use keepnet_proto::agent::write::WriteRequest;
 use keepnet_proto::agent::{
-    AgentEvent, AgentMessage, AgentRequest, AgentResponse, CAP_FS_READ, Hello, HubMessage,
-    ResponseFrame, ResponseResult, Welcome,
+    AgentEvent, AgentMessage, AgentRequest, AgentResponse, CAP_FS_READ, CAP_FS_WRITE, Hello,
+    HubMessage, ResponseFrame, ResponseResult, Welcome,
 };
 use keepnet_proto::{EntryKind, ErrorBody, ErrorCode, FileEntry, Volume, path, routes};
 use std::collections::HashMap;
@@ -36,9 +37,21 @@ pub struct FakeOpts {
     pub read_as_empty: bool,
     /// The initial answers to index requests (see [`FakeAgent::script`]).
     pub index: IndexScript,
+    /// Pause before answering a write request (with `with_writes`).
+    pub write_delay_ms: u64,
 }
 
 impl FakeOpts {
+    /// Advertises `fs.write`. The fake only understands `Delete` (it answers
+    /// `Ack` after `write_delay_ms`, changing nothing on disk) and records
+    /// every request it finished in [`Shared::writes_done`]; a request the
+    /// hub cancels mid-delay is never recorded.
+    pub fn with_writes(mut self, delay_ms: u64) -> Self {
+        self.capabilities.push(CAP_FS_WRITE.to_string());
+        self.write_delay_ms = delay_ms;
+        self
+    }
+
     /// Advertises the `index` capability.
     pub fn with_index(mut self) -> Self {
         self.capabilities.push(CAP_INDEX.to_string());
@@ -57,6 +70,7 @@ impl Default for FakeOpts {
             hostname: "fake-host".into(),
             read_as_empty: false,
             index: IndexScript::default(),
+            write_delay_ms: 0,
         }
     }
 }
@@ -94,6 +108,8 @@ pub struct Shared {
     pub acks: Mutex<Vec<u64>>,
     pub requests: Mutex<Vec<AgentRequest>>,
     pub cancels: Mutex<Vec<u64>>,
+    /// Write requests the fake finished (see [`FakeOpts::with_writes`]).
+    pub writes_done: Mutex<Vec<WriteRequest>>,
     pub goodbyes: Mutex<Vec<ErrorBody>>,
     pub transfer_statuses: Mutex<Vec<u16>>,
 }
@@ -378,6 +394,11 @@ impl FakeAgent {
         self.shared.requests.lock().unwrap().clone()
     }
 
+    /// Write requests the fake finished answering.
+    pub fn writes_done(&self) -> Vec<WriteRequest> {
+        self.shared.writes_done.lock().unwrap().clone()
+    }
+
     pub fn read_requests(&self) -> usize {
         self.requests()
             .iter()
@@ -549,16 +570,23 @@ impl Ctx {
                 }
             }
             AgentRequest::Index(req) => self.handle_index(id, req),
-            // The fake agent never advertises `fs.write`; write tests use the
-            // real agent (see `common::agent`).
-            AgentRequest::Write(_) => self.reply(
-                id,
-                false,
-                Err(keepnet_proto::ErrorBody::new(
-                    keepnet_proto::ErrorCode::Unsupported,
-                    "the fake agent can't write",
-                )),
-            ),
+            // Only `with_writes` agents advertise `fs.write` (the hub never
+            // sends writes to others); real writes use the real agent (see
+            // `common::agent`).
+            AgentRequest::Write(w) => {
+                tokio::time::sleep(Duration::from_millis(self.opts.write_delay_ms)).await;
+                let result = match &w {
+                    WriteRequest::Delete { .. } => Ok(AgentResponse::Write(
+                        keepnet_proto::agent::write::WriteResponse::Ack,
+                    )),
+                    _ => Err(keepnet_proto::ErrorBody::new(
+                        keepnet_proto::ErrorCode::Unsupported,
+                        "the fake agent can't do that write",
+                    )),
+                };
+                self.shared.writes_done.lock().unwrap().push(w);
+                self.reply(id, false, result);
+            }
             AgentRequest::ReadRange {
                 transfer_id,
                 path,

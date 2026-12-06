@@ -217,6 +217,15 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
     // Periodic volume refresh and last-seen updates.
     let maint = tokio::spawn(maintenance(state.clone(), handle.clone()));
 
+    // Abandoned uploads whose partial files couldn't be removed while the
+    // node was away are retried now that it is back.
+    if crate::fileops::node_writable(&state, &node.id) {
+        let (state, node_id) = (state.clone(), node.id.clone());
+        tokio::spawn(async move {
+            crate::http::upload::cleanup_node(&state, &node_id).await;
+        });
+    }
+
     let idle = Duration::from_secs(IDLE_TIMEOUT_SECS);
     loop {
         tokio::select! {

@@ -4,7 +4,7 @@
 use super::extract::ApiJson;
 use super::fileops::{check_batch, done, failed, require_writable, writable_node};
 use crate::error::{ApiErr, ApiResult};
-use crate::fileops::{audit_file, location, node_writable, write_request};
+use crate::fileops::{audit_file, detached, location, node_writable, write_request};
 use crate::nodes::{self, NodeRow};
 use crate::state::{AppState, Shared};
 use axum::extract::{Path, State};
@@ -116,13 +116,18 @@ async fn restore(
 ) -> ApiResult<Json<BatchResponse>> {
     let row = writable_node(&state, &node).await?;
     check_batch(req.ids.len(), "ids")?;
+    detached(async move { Ok(Json(run_restore(&state, row, req).await)) }).await
+}
+
+/// Restores each trash entry in turn. Runs detached.
+async fn run_restore(state: &AppState, row: NodeRow, req: TrashIdsRequest) -> BatchResponse {
     let mut results = Vec::with_capacity(req.ids.len());
     for id in &req.ids {
         let result =
-            match write_request(&state, &row.id, WriteRequest::Restore { id: id.clone() }).await {
+            match write_request(state, &row.id, WriteRequest::Restore { id: id.clone() }).await {
                 Ok(WriteResponse::Done { entry }) => {
                     audit_file(
-                        &state,
+                        state,
                         "file.restore",
                         &location(&row.name, &entry.path),
                         Ok(()),
@@ -140,7 +145,7 @@ async fn restore(
                         format!("unexpected answer from the agent: {other:?}"),
                     );
                     audit_file(
-                        &state,
+                        state,
                         "file.restore",
                         &location(&row.name, id),
                         Err(&err),
@@ -150,23 +155,16 @@ async fn restore(
                     failed(id, err)
                 }
                 Err(e) => {
-                    audit_file(
-                        &state,
-                        "file.restore",
-                        &location(&row.name, id),
-                        Err(&e),
-                        "",
-                    )
-                    .await;
+                    audit_file(state, "file.restore", &location(&row.name, id), Err(&e), "").await;
                     failed(id, e)
                 }
             };
         results.push(result);
     }
-    Ok(Json(BatchResponse {
+    BatchResponse {
         node: row.name,
         results,
-    }))
+    }
 }
 
 async fn purge(
@@ -176,13 +174,18 @@ async fn purge(
 ) -> ApiResult<Json<BatchResponse>> {
     let row = writable_node(&state, &node).await?;
     check_batch(req.ids.len(), "ids")?;
+    detached(async move { Ok(Json(run_purge(&state, row, req).await)) }).await
+}
+
+/// Purges each trash entry in turn. Runs detached.
+async fn run_purge(state: &AppState, row: NodeRow, req: TrashIdsRequest) -> BatchResponse {
     let mut results = Vec::with_capacity(req.ids.len());
     for id in &req.ids {
         let target = location(&row.name, id);
         let result =
-            match write_request(&state, &row.id, WriteRequest::Purge { id: id.clone() }).await {
+            match write_request(state, &row.id, WriteRequest::Purge { id: id.clone() }).await {
                 Ok(WriteResponse::Ack) => {
-                    audit_file(&state, "file.purge", &target, Ok(()), "").await;
+                    audit_file(state, "file.purge", &target, Ok(()), "").await;
                     done(id)
                 }
                 Ok(other) => {
@@ -190,20 +193,20 @@ async fn purge(
                         ErrorCode::Internal,
                         format!("unexpected answer from the agent: {other:?}"),
                     );
-                    audit_file(&state, "file.purge", &target, Err(&err), "").await;
+                    audit_file(state, "file.purge", &target, Err(&err), "").await;
                     failed(id, err)
                 }
                 Err(e) => {
-                    audit_file(&state, "file.purge", &target, Err(&e), "").await;
+                    audit_file(state, "file.purge", &target, Err(&e), "").await;
                     failed(id, e)
                 }
             };
         results.push(result);
     }
-    Ok(Json(BatchResponse {
+    BatchResponse {
         node: row.name,
         results,
-    }))
+    }
 }
 
 async fn empty(
@@ -211,27 +214,30 @@ async fn empty(
     Path(node): Path<String>,
 ) -> ApiResult<Json<PurgeResponse>> {
     let row = writable_node(&state, &node).await?;
-    match write_request(&state, &row.id, WriteRequest::EmptyTrash).await {
-        Ok(WriteResponse::Purged { count }) => {
-            audit_file(
-                &state,
-                "trash.empty",
-                &row.name,
-                Ok(()),
-                &format!("{count} {}", plural(count)),
-            )
-            .await;
-            Ok(Json(PurgeResponse { purged: count }))
+    detached(async move {
+        match write_request(&state, &row.id, WriteRequest::EmptyTrash).await {
+            Ok(WriteResponse::Purged { count }) => {
+                audit_file(
+                    &state,
+                    "trash.empty",
+                    &row.name,
+                    Ok(()),
+                    &format!("{count} {}", plural(count)),
+                )
+                .await;
+                Ok(Json(PurgeResponse { purged: count }))
+            }
+            Ok(other) => Err(ApiErr::from(ErrorBody::new(
+                ErrorCode::Internal,
+                format!("unexpected answer from the agent: {other:?}"),
+            ))),
+            Err(e) => {
+                audit_file(&state, "trash.empty", &row.name, Err(&e), "").await;
+                Err(e.into())
+            }
         }
-        Ok(other) => Err(ApiErr::from(ErrorBody::new(
-            ErrorCode::Internal,
-            format!("unexpected answer from the agent: {other:?}"),
-        ))),
-        Err(e) => {
-            audit_file(&state, "trash.empty", &row.name, Err(&e), "").await;
-            Err(e.into())
-        }
-    }
+    })
+    .await
 }
 
 fn plural(count: u64) -> &'static str {

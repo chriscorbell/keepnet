@@ -4,7 +4,7 @@ use super::extract::ApiJson;
 use super::library::{drop_paths, rewrite_paths};
 use super::nodes::resolve_node;
 use crate::error::{ApiErr, ApiResult};
-use crate::fileops::{audit_file, location, node_writable, write_request};
+use crate::fileops::{audit_file, detached, location, node_writable, write_request};
 use crate::nodes::NodeRow;
 use crate::state::{AppState, Shared};
 use axum::extract::{Path, State};
@@ -55,6 +55,15 @@ pub fn require_writable(state: &AppState, row: &NodeRow) -> ApiResult<()> {
 
 pub fn is_windows(row: &NodeRow) -> bool {
     row.os == "windows"
+}
+
+/// The conflict mode as the audit detail shows it: `replace` says what
+/// happens to an item that was in the way, so the Activity page does too.
+pub fn conflict_detail(mode: ConflictMode) -> &'static str {
+    match mode {
+        ConflictMode::Replace => "replace; any existing item went to the trash",
+        other => conflict_name(other),
+    }
 }
 
 pub fn conflict_name(mode: ConflictMode) -> &'static str {
@@ -134,20 +143,23 @@ async fn mkdir(
     };
     names::validate_name(path::file_name(&wire), is_windows(&row)).map_err(ApiErr::invalid)?;
     let target = location(&row.name, &wire);
-    match write_request(&state, &row.id, WriteRequest::Mkdir { path: wire }).await {
-        Ok(WriteResponse::Done { entry }) => {
-            audit_file(&state, "file.mkdir", &target, Ok(()), "").await;
-            Ok(Json(StatResponse {
-                node: row.name,
-                entry,
-            }))
+    detached(async move {
+        match write_request(&state, &row.id, WriteRequest::Mkdir { path: wire }).await {
+            Ok(WriteResponse::Done { entry }) => {
+                audit_file(&state, "file.mkdir", &target, Ok(()), "").await;
+                Ok(Json(StatResponse {
+                    node: row.name,
+                    entry,
+                }))
+            }
+            Ok(other) => Err(unexpected(other).into()),
+            Err(e) => {
+                audit_file(&state, "file.mkdir", &target, Err(&e), "").await;
+                Err(e.into())
+            }
         }
-        Ok(other) => Err(unexpected(other).into()),
-        Err(e) => {
-            audit_file(&state, "file.mkdir", &target, Err(&e), "").await;
-            Err(e.into())
-        }
-    }
+    })
+    .await
 }
 
 async fn rename(
@@ -167,25 +179,28 @@ async fn rename(
         path: wire.clone(),
         new_name: req.new_name,
     };
-    match write_request(&state, &row.id, request).await {
-        Ok(WriteResponse::Done { entry }) => {
-            audit_file(&state, "file.rename", &target, Ok(()), &detail).await;
-            let new = entry.path.clone();
-            adjust_library(&state, &row.id, move |c, id| {
-                rewrite_paths(c, id, &wire, &new)
-            })
-            .await;
-            Ok(Json(StatResponse {
-                node: row.name,
-                entry,
-            }))
+    detached(async move {
+        match write_request(&state, &row.id, request).await {
+            Ok(WriteResponse::Done { entry }) => {
+                audit_file(&state, "file.rename", &target, Ok(()), &detail).await;
+                let new = entry.path.clone();
+                adjust_library(&state, &row.id, move |c, id| {
+                    rewrite_paths(c, id, &wire, &new)
+                })
+                .await;
+                Ok(Json(StatResponse {
+                    node: row.name,
+                    entry,
+                }))
+            }
+            Ok(other) => Err(unexpected(other).into()),
+            Err(e) => {
+                audit_file(&state, "file.rename", &target, Err(&e), &detail).await;
+                Err(e.into())
+            }
         }
-        Ok(other) => Err(unexpected(other).into()),
-        Err(e) => {
-            audit_file(&state, "file.rename", &target, Err(&e), &detail).await;
-            Err(e.into())
-        }
-    }
+    })
+    .await
 }
 
 async fn copy(
@@ -213,6 +228,17 @@ async fn transfer(
     let row = writable_node(&state, &node).await?;
     check_batch(req.sources.len(), "sources")?;
     let dest = path::normalize(&req.dest_dir).map_err(|e| ApiErr::invalid(e.to_string()))?;
+    detached(async move { Ok(Json(run_transfer(&state, row, req, dest, op).await)) }).await
+}
+
+/// The items of a copy or move, one agent request each. Runs detached.
+async fn run_transfer(
+    state: &AppState,
+    row: NodeRow,
+    req: CopyMoveRequest,
+    dest: String,
+    op: TransferOp,
+) -> BatchResponse {
     let mode = req.conflict.unwrap_or_default();
     let (action, verb) = match op {
         TransferOp::Copy => ("file.copy", "copy"),
@@ -225,7 +251,7 @@ async fn transfer(
             Ok(p) => p,
             Err(e) => {
                 let err = ErrorBody::new(ErrorCode::InvalidRequest, e.to_string());
-                audit_file(&state, action, &target, Err(&err), "").await;
+                audit_file(state, action, &target, Err(&err), "").await;
                 results.push(failed(raw, err));
                 continue;
             }
@@ -244,7 +270,7 @@ async fn transfer(
                 format!("can't {verb} the root")
             };
             let err = ErrorBody::new(ErrorCode::InvalidRequest, message);
-            audit_file(&state, action, &target, Err(&err), &detail).await;
+            audit_file(state, action, &target, Err(&err), &detail).await;
             results.push(failed(raw, err));
             continue;
         }
@@ -254,17 +280,17 @@ async fn transfer(
             dest_dir: dest.clone(),
             conflict: mode,
         };
-        let result = match write_request(&state, &row.id, request).await {
+        let result = match write_request(state, &row.id, request).await {
             Ok(WriteResponse::Done { entry }) => {
                 let detail = format!(
                     "to {} ({})",
                     location(&row.name, &entry.path),
-                    conflict_name(mode)
+                    conflict_detail(mode)
                 );
-                audit_file(&state, action, &target, Ok(()), &detail).await;
+                audit_file(state, action, &target, Ok(()), &detail).await;
                 if op == TransferOp::Move {
                     let new = entry.path.clone();
-                    adjust_library(&state, &row.id, move |c, id| {
+                    adjust_library(state, &row.id, move |c, id| {
                         rewrite_paths(c, id, &source, &new)
                     })
                     .await;
@@ -286,20 +312,20 @@ async fn transfer(
             },
             Ok(other) => {
                 let err = unexpected(other);
-                audit_file(&state, action, &target, Err(&err), &detail).await;
+                audit_file(state, action, &target, Err(&err), &detail).await;
                 failed(raw, err)
             }
             Err(e) => {
-                audit_file(&state, action, &target, Err(&e), &detail).await;
+                audit_file(state, action, &target, Err(&e), &detail).await;
                 failed(raw, e)
             }
         };
         results.push(result);
     }
-    Ok(Json(BatchResponse {
+    BatchResponse {
         node: row.name,
         results,
-    }))
+    }
 }
 
 async fn trash(
@@ -327,6 +353,16 @@ async fn remove_batch(
 ) -> ApiResult<Json<BatchResponse>> {
     let row = writable_node(&state, &node).await?;
     check_batch(req.paths.len(), "paths")?;
+    detached(async move { Ok(Json(run_remove(&state, row, req, permanent).await)) }).await
+}
+
+/// The items of a trash or permanent delete. Runs detached.
+async fn run_remove(
+    state: &AppState,
+    row: NodeRow,
+    req: PathsRequest,
+    permanent: bool,
+) -> BatchResponse {
     let action = if permanent {
         "file.delete"
     } else {
@@ -338,13 +374,13 @@ async fn remove_batch(
             Ok(p) if path::parent(&p).is_some() => p,
             Ok(_) => {
                 let err = ErrorBody::new(ErrorCode::InvalidRequest, "the root can't be removed");
-                audit_file(&state, action, &location(&row.name, raw), Err(&err), "").await;
+                audit_file(state, action, &location(&row.name, raw), Err(&err), "").await;
                 results.push(failed(raw, err));
                 continue;
             }
             Err(e) => {
                 let err = ErrorBody::new(ErrorCode::InvalidRequest, e.to_string());
-                audit_file(&state, action, &location(&row.name, raw), Err(&err), "").await;
+                audit_file(state, action, &location(&row.name, raw), Err(&err), "").await;
                 results.push(failed(raw, err));
                 continue;
             }
@@ -355,43 +391,43 @@ async fn remove_batch(
         } else {
             WriteRequest::Trash { path: wire.clone() }
         };
-        let result = match write_request(&state, &row.id, request).await {
+        let result = match write_request(state, &row.id, request).await {
             Ok(WriteResponse::Trashed { item }) if !permanent => {
                 audit_file(
-                    &state,
+                    state,
                     action,
                     &target,
                     Ok(()),
                     &format!("trash entry {}", item.id),
                 )
                 .await;
-                forget(&state, &row.id, &wire).await;
+                forget(state, &row.id, &wire).await;
                 ItemResult {
                     trash_item: Some(item),
                     ..done(raw)
                 }
             }
             Ok(WriteResponse::Ack) if permanent => {
-                audit_file(&state, action, &target, Ok(()), "").await;
-                forget(&state, &row.id, &wire).await;
+                audit_file(state, action, &target, Ok(()), "").await;
+                forget(state, &row.id, &wire).await;
                 done(raw)
             }
             Ok(other) => {
                 let err = unexpected(other);
-                audit_file(&state, action, &target, Err(&err), "").await;
+                audit_file(state, action, &target, Err(&err), "").await;
                 failed(raw, err)
             }
             Err(e) => {
-                audit_file(&state, action, &target, Err(&e), "").await;
+                audit_file(state, action, &target, Err(&e), "").await;
                 failed(raw, e)
             }
         };
         results.push(result);
     }
-    Ok(Json(BatchResponse {
+    BatchResponse {
         node: row.name,
         results,
-    }))
+    }
 }
 
 async fn forget(state: &AppState, node_id: &str, wire: &str) {
