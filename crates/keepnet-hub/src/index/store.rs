@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
 /// Bump when `schema.sql` or [`super::search::SEARCH_SCHEMA`] changes.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: &str = include_str!("schema.sql");
 const READERS: usize = 4;
 
@@ -254,15 +254,18 @@ pub fn join_path(parent: &str, name: &str) -> String {
     }
 }
 
-/// The SQL condition (with `?N` placeholders for `parent_param`) selecting
-/// every row strictly below folder `dir`: `parent = dir` or `parent` under
-/// `dir/`. Use with [`below_bounds`]. Uses the `entries_loc` index.
+/// The SQL condition (with `?N` placeholders starting at `first_param`)
+/// selecting every row strictly below folder `dir`: `parent = dir` or
+/// `parent` under `dir/`. Use with [`below_bounds`]. Written as one range
+/// `[dir, dir0)` (which the `entries_loc` index can seek) plus a filter that
+/// drops siblings such as `dir-x` or `dir.b` inside that range; an `OR` of
+/// the two cases would make SQLite scan the whole node.
 ///
 /// Example: `format!("nkey = ?1 AND {}", below_sql(2))` with params
 /// `(nkey, dir, lo, hi)`.
 pub fn below_sql(first_param: usize) -> String {
     let (a, b, c) = (first_param, first_param + 1, first_param + 2);
-    format!("(parent = ?{a} OR (parent >= ?{b} AND parent < ?{c}))")
+    format!("(parent >= ?{a} AND parent < ?{c} AND (parent = ?{a} OR parent >= ?{b}))")
 }
 
 /// The `(dir, lo, hi)` parameters for [`below_sql`]. For `/` every non-root
@@ -389,6 +392,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 1);
+        // Siblings sharing the prefix stay out, and the index is used.
+        let n: i64 = s
+            .write(|c| {
+                for (p, nm) in [("/srv-x", "a"), ("/srv.b", "a"), ("/srv/sub", "b"), ("/srvz", "c")] {
+                    c.execute(
+                        "INSERT INTO entries(nkey, parent, name, kind, category) VALUES (1, ?1, ?2, 0, 7)",
+                        [p, nm],
+                    )?;
+                }
+                let (d, lo, hi) = below_bounds("/srv");
+                let plan: String = c.query_row(
+                    &format!("EXPLAIN QUERY PLAN SELECT id FROM entries WHERE nkey = ?1 AND {}", below_sql(2)),
+                    rusqlite::params![1, d, lo, hi],
+                    |r| r.get(3),
+                )?;
+                assert!(plan.contains("parent>") || plan.contains("parent>?"), "{plan}");
+                c.query_row(
+                    &format!("SELECT COUNT(*) FROM entries WHERE nkey = ?1 AND {}", below_sql(2)),
+                    rusqlite::params![1, d, lo, hi],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(n, 2, "report.pdf and sub/b");
         drop(s);
         // A different schema version is rebuilt empty.
         {

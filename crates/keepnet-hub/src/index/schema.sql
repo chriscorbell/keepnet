@@ -10,7 +10,7 @@
 -- hold its listing mtime; it is never returned by listings or search.
 
 CREATE TABLE index_nodes (
-    nkey        INTEGER PRIMARY KEY,         -- compact key used by entries
+    nkey        INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused after a node is removed
     node_id     TEXT NOT NULL UNIQUE,        -- nodes.id in the main database
     epoch       TEXT,                        -- change cursor: agent epoch ...
     seq         INTEGER NOT NULL DEFAULT 0,  -- ... and last applied batch
