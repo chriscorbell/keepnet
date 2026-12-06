@@ -34,7 +34,9 @@ pub const LOGOUT_ALL: &str = "/api/v1/logout-all";
 
 /// GET -> `api::NodeList`.
 pub const NODES: &str = "/api/v1/nodes";
-/// GET `?path=<wire path>` -> `api::ListResponse`.
+/// GET `?path=<wire path>` -> `api::ListResponse`. While the node is
+/// offline the listing comes from the index (`cached: true`); a folder the
+/// index doesn't hold answers 503 `node_offline`.
 pub const NODE_LIST: &str = "/api/v1/nodes/{node}/list";
 /// GET `?path=<wire path>` -> `api::StatResponse`.
 pub const NODE_STAT: &str = "/api/v1/nodes/{node}/stat";
@@ -70,6 +72,23 @@ pub const NODE_PREVIEW_PDF: &str = "/api/v1/nodes/{node}/preview/pdf/{*path}";
 /// 429 `rate_limited` when the hub is already running its maximum number of
 /// transcodes.
 pub const NODE_PREVIEW_STREAM: &str = "/api/v1/nodes/{node}/preview/stream/{*path}";
+
+// --- Index and search ------------------------------------------------------
+
+/// GET `api::SearchQuery` as the query string -> `api::SearchResponse`.
+pub const SEARCH: &str = "/api/v1/search";
+/// GET -> `api::IndexStatusList`.
+pub const INDEX_STATUS: &str = "/api/v1/index/status";
+/// GET -> `api::IndexSettingsView`.
+pub const INDEX_SETTINGS: &str = "/api/v1/index/settings";
+/// PUT `api::UpdateIgnoreRequest` -> `api::IndexSettingsView`.
+pub const INDEX_IGNORE: &str = "/api/v1/index/settings/ignore";
+/// PUT `api::UpdateNetworkMountsRequest` -> `api::IndexSettingsView`.
+/// `{id}` is the node id.
+pub const INDEX_NODE_NETWORK_MOUNTS: &str = "/api/v1/index/nodes/{id}/network-mounts";
+/// POST -> 204. Asks the node's agent for a full rescan (503 `node_offline`
+/// when it isn't connected, 501 `unsupported` for agents without `index`).
+pub const INDEX_NODE_RESCAN: &str = "/api/v1/index/nodes/{id}/rescan";
 
 /// POST `api::CreateJoinTokenRequest` -> `api::JoinTokenResponse`.
 pub const ADMIN_JOIN_TOKENS: &str = "/api/v1/admin/join-tokens";

@@ -12,6 +12,7 @@ use tokio::sync::Semaphore;
 /// Migrations in order. Index + 1 is the `user_version` after applying.
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_index.sql"),
     include_str!("../migrations/0003_previews.sql"),
 ];
 

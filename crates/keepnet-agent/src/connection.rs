@@ -485,6 +485,7 @@ fn handle_text(
             *goodbye = Some(body);
         }
         Ok(HubMessage::Welcome(_)) => tracing::debug!("ignoring a repeated welcome"),
+        Ok(HubMessage::IndexAck { .. }) => {}
         Err(_) => {
             // A message from a newer hub. A request with an id still gets an
             // answer so the hub doesn't wait for it.

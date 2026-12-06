@@ -20,8 +20,12 @@
 #
 # Sign in as "dev" with password "keepnet-dev-password". Fixture files are in
 # .dev/files (node-a: a small tree and test videos; node-b: a 100,000-file
-# folder). Agents expose the whole filesystem their user can read, like the
-# real thing; the fixtures just give you known paths. Ctrl+C stops everything.
+# folder). Agents expose the whole filesystem their user can read for
+# browsing, like the real thing, but index only their fixture folder
+# ([index] roots in the agent config), so a dev run never walks your disk.
+# In --e2e mode a third agent, node-c, indexes .dev/files/node-c and writes
+# its pid to .dev/e2e/node-c.pid so a test can stop it (offline browsing).
+# Ctrl+C stops everything.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,7 +40,7 @@ while [ $# -gt 0 ]; do
     --e2e) mode=e2e ;;
     --reset) reset=1 ;;
     --hub-image) hub_image=${2:?--hub-image needs an image tag}; shift ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -63,9 +67,10 @@ mkdir -p "$state"
 
 hub_container=keepnet-dev-hub-$port
 pids=()
+extra_pids=()
 cleanup() {
   trap - EXIT INT TERM
-  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  for pid in "${pids[@]}" "${extra_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   [ -z "$hub_image" ] || docker rm -f "$hub_container" >/dev/null 2>&1 || true
   wait 2>/dev/null || true
 }
@@ -137,7 +142,9 @@ jar="$state/cookies.txt"
 curl -fsS -c "$jar" -H 'content-type: application/json' -H 'x-keepnet-csrf: 1' \
   -d "{\"username\":\"$user\",\"password\":\"$password\"}" "$hub_url/api/v1/login" >/dev/null
 
-for node in node-a node-b; do
+nodes=(node-a node-b)
+[ "$mode" = e2e ] && nodes+=(node-c)
+for node in "${nodes[@]}"; do
   cfg="$state/$node.toml"
   if [ ! -f "$cfg" ]; then
     token=$(curl -fsS -b "$jar" -H 'content-type: application/json' -H 'x-keepnet-csrf: 1' \
@@ -145,8 +152,17 @@ for node in node-a node-b; do
       python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
     "$agent_bin" join "$hub_url" --token "$token" --config "$cfg" --allow-insecure-http >/dev/null
   fi
+  # Index only this node's fixture folder.
+  grep -q '^\[index\]' "$cfg" || printf '\n[index]\nroots = ["%s"]\n' "$files/$node" >> "$cfg"
   "$agent_bin" run --config "$cfg" > "$state/$node.log" 2>&1 &
-  pids+=($!)
+  if [ "$node" = node-c ]; then
+    # Tests stop node-c on purpose; it isn't one of the processes whose exit
+    # ends the run (cleanup still stops it).
+    echo $! > "$state/node-c.pid"
+    extra_pids+=($!)
+  else
+    pids+=($!)
+  fi
 done
 
 echo "dev: hub $hub_url (logs in $state), user '$user' / '$password'" >&2

@@ -10,8 +10,8 @@ pub struct ListResponse {
     pub path: String,
     /// Unsorted; the UI sorts.
     pub entries: Vec<FileEntry>,
-    /// The listing came from the hub's index because the node is offline
-    /// (M2+). Always false in M1.
+    /// The listing came from the hub's index because the node is offline.
+    /// Symlink targets and the `unreadable` flag aren't kept in the index.
     #[serde(default)]
     pub cached: bool,
 }

@@ -186,7 +186,7 @@ impl FakeAgent {
                                 }
                             }
                             Ok(HubMessage::Goodbye(g)) => sh.goodbyes.lock().unwrap().push(g),
-                            Ok(HubMessage::Welcome(_)) | Err(_) => {}
+                            Ok(HubMessage::Welcome(_) | HubMessage::IndexAck { .. }) | Err(_) => {}
                         },
                         Some(Ok(Message::Close(frame))) => {
                             let _ = close_tx.send(Some(frame.map(|f| u16::from(f.code)).unwrap_or(1005)));
@@ -389,6 +389,11 @@ impl Ctx {
                     );
                 }
             }
+            AgentRequest::Index(_) => self.reply(
+                id,
+                false,
+                Err(ErrorBody::new(ErrorCode::Unsupported, "fake agent: no index")),
+            ),
             AgentRequest::ReadRange {
                 transfer_id,
                 path,

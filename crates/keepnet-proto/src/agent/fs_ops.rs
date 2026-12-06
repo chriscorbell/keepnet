@@ -3,6 +3,7 @@
 //! Grouped by area. New areas (index, writes, hashing) add variants here,
 //! gated by a capability string in [`super::Hello::capabilities`].
 
+use super::index::{IndexRequest, IndexResponse};
 use crate::fs::{FileEntry, Volume};
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +32,10 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         length: Option<u64>,
     },
+
+    // --- index -----------------------------------------------------------
+    /// An indexer request; see [`super::index`].
+    Index(IndexRequest),
 }
 
 impl AgentRequest {
@@ -41,6 +46,7 @@ impl AgentRequest {
             | AgentRequest::Stat { .. }
             | AgentRequest::Volumes
             | AgentRequest::ReadRange { .. } => super::CAP_FS_READ,
+            AgentRequest::Index(_) => super::index::CAP_INDEX,
         }
     }
 }
@@ -69,6 +75,8 @@ pub enum AgentResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mtime_ms: Option<i64>,
     },
+    /// An answer to [`AgentRequest::Index`].
+    Index(IndexResponse),
 }
 
 /// Max entries per [`AgentResponse::DirChunk`] frame.

@@ -274,6 +274,8 @@ fn on_text(state: &Shared, handle: &Arc<AgentHandle>, text: &str) {
                     .await;
             });
         }
+        // Handled by crate::index once the agent advertises `index`.
+        Ok(AgentMessage::Event(AgentEvent::IndexBatch(_) | AgentEvent::IndexStatus { .. })) => {}
         Ok(AgentMessage::Hello(_)) => tracing::debug!("ignoring a repeated hello"),
         Err(_) => {
             let (ty, id) = peek_type_and_id(text);

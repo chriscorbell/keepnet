@@ -104,6 +104,8 @@ pub async fn handle(ctx: Arc<Ctx>, out: Out, id: u64, request: AgentRequest) {
             offset,
             length,
         } => read_range(&ctx, &out, id, transfer_id, path, offset, length).await,
+        // Not advertised yet; the indexer (crate::index) replaces this.
+        AgentRequest::Index(_) => respond_unsupported(out, id).await,
     }
 }
 

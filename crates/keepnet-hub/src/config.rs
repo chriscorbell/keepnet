@@ -138,6 +138,11 @@ impl Config {
         self.data_dir.join("keepnet.db")
     }
 
+    /// The file index: derived data, safe to delete (agents re-send it).
+    pub fn index_db_path(&self) -> PathBuf {
+        self.data_dir.join("index.db")
+    }
+
     /// `public_url` without a trailing slash.
     pub fn public_base(&self) -> &str {
         self.public_url.trim().trim_end_matches('/')

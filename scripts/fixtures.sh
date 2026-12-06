@@ -16,6 +16,7 @@
 #                          section, HTML and SVG with scripts, an extensionless
 #                          text file, a 5 MB log) and a short MKV
 #   <dir>/node-b/big-folder/   100,000 empty files (virtualized-list proof)
+#   <dir>/node-c/          a few files for the offline-browsing proof
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,7 +24,14 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 dir=${1:?usage: scripts/fixtures.sh <dir>}
 a="$dir/node-a"
 b="$dir/node-b"
-mkdir -p "$a/docs/reports/2024" "$a/empty folder" "$a/photos" "$a/media" "$b"
+c="$dir/node-c"
+mkdir -p "$a/docs/reports/2024" "$a/empty folder" "$a/photos" "$a/media" "$b" "$c/archive/2023"
+
+if [ ! -f "$c/archive/2023/ledger-2023.csv" ]; then
+  printf 'month,total\njan,10\n' > "$c/archive/2023/ledger-2023.csv"
+  printf 'cached while offline\n' > "$c/archive/readme-offline.txt"
+  printf 'x' > "$c/node-c-marker.txt"
+fi
 
 if [ ! -f "$a/docs/about.txt" ]; then
   printf 'Keepnet test fixture.\n' > "$a/docs/about.txt"

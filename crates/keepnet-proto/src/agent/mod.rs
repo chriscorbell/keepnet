@@ -16,16 +16,18 @@
 //!    to [`crate::routes::AGENT_TRANSFER`] with the given transfer id.
 //! 4. Either side uses WebSocket ping/pong for liveness. The hub pings every
 //!    [`HEARTBEAT_SECS`]; a connection silent for [`IDLE_TIMEOUT_SECS`] is dead.
-//! 5. Agent pushes unsolicited [`AgentEvent`]s (volume changes now; index
-//!    batches in a later version).
+//! 5. Agent pushes unsolicited [`AgentEvent`]s: volume changes, and (with the
+//!    `index` capability) change batches and indexer status; see [`index`].
 //!
 //! The hub sends only operations listed in the agent's
 //! [`Hello::capabilities`]. An agent answers an unknown operation with
 //! [`ErrorCode::Unsupported`](crate::ErrorCode::Unsupported).
 
 mod fs_ops;
+pub mod index;
 
 pub use fs_ops::*;
+pub use index::CAP_INDEX;
 
 use crate::error::ErrorBody;
 use serde::{Deserialize, Serialize};
@@ -37,9 +39,10 @@ pub const IDLE_TIMEOUT_SECS: u64 = 60;
 
 /// Capability: list, stat, read ranges, volumes (protocol v1 baseline).
 pub const CAP_FS_READ: &str = "fs.read";
+// Capability "index" (walk, watch, change batches, reconcile): see
+// [`index::CAP_INDEX`].
 // Reserved for later milestones:
 // "fs.write"  (M4: write stream, mkdir, rename, move/copy in node, trash)
-// "index"     (M2: walk, watch, change batches, reconcile)
 // "hash"      (M5: BLAKE3)
 
 /// WebSocket close code: the agent credential was revoked or is unknown.
@@ -71,6 +74,11 @@ pub enum HubMessage {
     },
     /// The hub is about to close the connection, and why.
     Goodbye(ErrorBody),
+    /// The hub applied every [`index::IndexBatch`] up to and including `seq`
+    /// (`index` capability).
+    IndexAck {
+        seq: u64,
+    },
 }
 
 /// First message from the agent after connecting.
@@ -143,6 +151,10 @@ impl From<ResponseResult> for Result<AgentResponse, ErrorBody> {
 pub enum AgentEvent {
     /// Volumes changed (mount/unmount) or free space moved noticeably.
     Volumes { volumes: Vec<crate::fs::Volume> },
+    /// Changes to the node's index (`index` capability).
+    IndexBatch(index::IndexBatch),
+    /// The indexer's state changed (`index` capability).
+    IndexStatus { status: index::AgentIndexStatus },
 }
 
 /// Peeks at a raw frame's `type` and `id` so a peer can answer or skip a

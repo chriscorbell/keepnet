@@ -4,7 +4,7 @@
 //! Regenerate with:
 //! `KEEPNET_UPDATE_TS=1 cargo test -p keepnet-proto --test ts_bindings`
 
-use keepnet_proto::{api, error, fs, path, routes};
+use keepnet_proto::{agent, api, error, fs, ignore, path, routes};
 use std::path::PathBuf;
 use ts_rs::{Config, TS};
 
@@ -53,6 +53,25 @@ fn generate() -> String {
     decl::<api::ToolStatus>(&cfg, &mut out);
     decl::<api::DisabledFeature>(&cfg, &mut out);
     decl::<api::PreviewCapabilities>(&cfg, &mut out);
+    // Index and search (M2).
+    decl::<agent::index::IndexSettings>(&cfg, &mut out);
+    decl::<agent::index::IndexSyncMode>(&cfg, &mut out);
+    decl::<agent::index::IndexPhase>(&cfg, &mut out);
+    decl::<agent::index::ExclusionReason>(&cfg, &mut out);
+    decl::<agent::index::ExcludedMount>(&cfg, &mut out);
+    decl::<agent::index::NetworkMount>(&cfg, &mut out);
+    decl::<agent::index::WalkProgress>(&cfg, &mut out);
+    decl::<agent::index::AgentIndexStatus>(&cfg, &mut out);
+    decl::<api::SearchQuery>(&cfg, &mut out);
+    decl::<api::MatchKind>(&cfg, &mut out);
+    decl::<api::SearchHit>(&cfg, &mut out);
+    decl::<api::SearchResponse>(&cfg, &mut out);
+    decl::<api::IndexStatusList>(&cfg, &mut out);
+    decl::<api::NodeIndexStatus>(&cfg, &mut out);
+    decl::<api::IndexSettingsView>(&cfg, &mut out);
+    decl::<api::NodeIndexSettings>(&cfg, &mut out);
+    decl::<api::UpdateIgnoreRequest>(&cfg, &mut out);
+    decl::<api::UpdateNetworkMountsRequest>(&cfg, &mut out);
 
     // Constants.
     let consts: &[(&str, &str)] = &[
@@ -64,8 +83,19 @@ fn generate() -> String {
         out.push_str(&format!("export const {k} = {v:?};\n"));
     }
     out.push_str(&format!(
-        "export const MIN_PASSWORD_LEN = {};\n\n",
+        "export const MIN_PASSWORD_LEN = {};\n",
         api::MIN_PASSWORD_LEN
+    ));
+    out.push_str(&format!(
+        "export const SEARCH_MAX_LIMIT = {};\nexport const SEARCH_DEFAULT_LIMIT = {};\nexport const SEARCH_MAX_QUERY_CHARS = {};\n",
+        api::SEARCH_MAX_LIMIT,
+        api::SEARCH_DEFAULT_LIMIT,
+        api::SEARCH_MAX_QUERY_CHARS
+    ));
+    out.push_str(&format!(
+        "export const IGNORE_MAX_PATTERNS = {};\nexport const IGNORE_MAX_PATTERN_LEN = {};\n\n",
+        ignore::MAX_PATTERNS,
+        ignore::MAX_PATTERN_LEN
     ));
     let route_list: &[(&str, &str)] = &[
         ("session", routes::SESSION),
@@ -89,6 +119,12 @@ fn generate() -> String {
         ("nodePreviewImage", routes::NODE_PREVIEW_IMAGE),
         ("nodePreviewPdf", routes::NODE_PREVIEW_PDF),
         ("nodePreviewStream", routes::NODE_PREVIEW_STREAM),
+        ("search", routes::SEARCH),
+        ("indexStatus", routes::INDEX_STATUS),
+        ("indexSettings", routes::INDEX_SETTINGS),
+        ("indexIgnore", routes::INDEX_IGNORE),
+        ("indexNodeNetworkMounts", routes::INDEX_NODE_NETWORK_MOUNTS),
+        ("indexNodeRescan", routes::INDEX_NODE_RESCAN),
     ];
     out.push_str("/** API route templates; fill `{name}` and `{*path}` placeholders. */\n");
     out.push_str("export const ROUTES = {\n");

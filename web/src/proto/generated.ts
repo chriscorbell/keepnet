@@ -146,8 +146,8 @@ path: string,
  */
 entries: Array<FileEntry>, 
 /**
- * The listing came from the hub's index because the node is offline
- * (M2+). Always false in M1.
+ * The listing came from the hub's index because the node is offline.
+ * Symlink targets and the `unreadable` flag aren't kept in the index.
  */
 cached: boolean, };
 
@@ -302,10 +302,158 @@ text_chunk_bytes: number,
  */
 text_edit_max_bytes: number, };
 
+export type IndexSettings = { 
+/**
+ * Ignore patterns (see [`crate::ignore`]). Matching entries are neither
+ * indexed nor searchable; browsing them still works.
+ */
+ignore: Array<string>, 
+/**
+ * Network mounts (wire paths of mount points) the owner opted in to.
+ * Every other network mount is left out of the index.
+ */
+network_mounts: Array<string>, };
+
+export type IndexSyncMode = "journal" | "full" | "reconcile" | "disabled";
+
+export type IndexPhase = "starting" | "walking" | "reconciling" | "watching" | "disabled";
+
+export type ExclusionReason = "pseudo" | "overlay" | "network" | "config";
+
+export type ExcludedMount = { mount_point: string, fs_type: string, reason: ExclusionReason, };
+
+export type NetworkMount = { mount_point: string, fs_type: string, enabled: boolean, };
+
+export type WalkProgress = { dirs: number, entries: number, started_ms: number, };
+
+export type AgentIndexStatus = { phase: IndexPhase, 
+/**
+ * Wire paths the walk starts from.
+ */
+roots: Array<string>, excluded: Array<ExcludedMount>, network_mounts: Array<NetworkMount>, 
+/**
+ * Folders with a live change watch.
+ */
+watched_dirs: number, 
+/**
+ * Folders covered by scheduled rescans instead (watch limit reached,
+ * network mounts, watch errors).
+ */
+unwatched_dirs: number, last_full_scan_ms?: number, next_rescan_ms?: number, walk?: WalkProgress, 
+/**
+ * Problems worth showing, e.g. "inotify watch limit reached
+ * (max_user_watches = 8192): 1,200 folders use scheduled rescans".
+ */
+errors: Array<string>, };
+
+export type SearchQuery = { q: string, 
+/**
+ * Node names.
+ */
+node?: Array<string>, kind?: Array<FileCategory>, 
+/**
+ * Bytes, inclusive. Folders have size 0.
+ */
+min_size?: number, max_size?: number, 
+/**
+ * Unix ms, inclusive.
+ */
+modified_after?: number, modified_before?: number, 
+/**
+ * 1..=[`SEARCH_MAX_LIMIT`], default [`SEARCH_DEFAULT_LIMIT`].
+ */
+limit?: number, };
+
+export type MatchKind = "exact" | "prefix" | "substring" | "path" | "filter";
+
+export type SearchHit = { 
+/**
+ * Node name (for URLs).
+ */
+node: string, 
+/**
+ * Whether the node is online right now. Results from offline nodes come
+ * from the index and can't be downloaded until the node is back.
+ */
+online: boolean, entry: FileEntry, matched: MatchKind, };
+
+export type SearchResponse = { 
+/**
+ * The query as the hub understood it (trimmed).
+ */
+q: string, hits: Array<SearchHit>, 
+/**
+ * More results exist beyond `limit`.
+ */
+truncated: boolean, 
+/**
+ * Server-side time spent, in ms.
+ */
+took_ms: number, 
+/**
+ * A hint for the user, e.g. that short terms only match name starts.
+ */
+note?: string, };
+
+export type IndexStatusList = { 
+/**
+ * Sorted by node name.
+ */
+nodes: Array<NodeIndexStatus>, };
+
+export type NodeIndexStatus = { node_id: string, node: string, online: boolean, 
+/**
+ * The node's agent advertises the `index` capability (false for older
+ * agents, and for nodes that never connected).
+ */
+supported: boolean, 
+/**
+ * Entries the hub holds for the node.
+ */
+entries: number, 
+/**
+ * When the hub last applied a change batch from the node.
+ */
+last_update_ms?: number, 
+/**
+ * The agent's last reported status (kept while offline).
+ */
+agent?: AgentIndexStatus, };
+
+export type IndexSettingsView = { 
+/**
+ * The hub-wide ignore list.
+ */
+ignore: Array<string>, 
+/**
+ * [`crate::ignore::DEFAULT_IGNORE`], for a "restore defaults" button.
+ */
+default_ignore: Array<string>, 
+/**
+ * Sorted by node name.
+ */
+nodes: Array<NodeIndexSettings>, };
+
+export type NodeIndexSettings = { node_id: string, node: string, 
+/**
+ * Network mounts the agent last reported, with whether each is opted in.
+ * Opted-in mounts the agent no longer reports are listed too.
+ */
+network_mounts: Array<NetworkMount>, };
+
+export type UpdateIgnoreRequest = { ignore: Array<string>, };
+
+export type UpdateNetworkMountsRequest = { enabled: Array<string>, };
+
 export const CSRF_HEADER = "x-keepnet-csrf";
 export const CSRF_HEADER_VALUE = "1";
 export const SESSION_COOKIE = "keepnet_session";
 export const MIN_PASSWORD_LEN = 10;
+export const SEARCH_MAX_LIMIT = 200;
+export const SEARCH_DEFAULT_LIMIT = 50;
+export const SEARCH_MAX_QUERY_CHARS = 256;
+export const IGNORE_MAX_PATTERNS = 500;
+export const IGNORE_MAX_PATTERN_LEN = 1024;
 
 /** API route templates; fill `{name}` and `{*path}` placeholders. */
 export const ROUTES = {
@@ -330,4 +478,10 @@ export const ROUTES = {
   nodePreviewImage: "/api/v1/nodes/{node}/preview/image/{*path}",
   nodePreviewPdf: "/api/v1/nodes/{node}/preview/pdf/{*path}",
   nodePreviewStream: "/api/v1/nodes/{node}/preview/stream/{*path}",
+  search: "/api/v1/search",
+  indexStatus: "/api/v1/index/status",
+  indexSettings: "/api/v1/index/settings",
+  indexIgnore: "/api/v1/index/settings/ignore",
+  indexNodeNetworkMounts: "/api/v1/index/nodes/{id}/network-mounts",
+  indexNodeRescan: "/api/v1/index/nodes/{id}/rescan",
 } as const;

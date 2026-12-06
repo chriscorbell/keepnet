@@ -7,6 +7,8 @@
 //! - [`api`]: the hub's JSON HTTP API used by the web UI (and later by a CLI
 //!   or native app).
 //! - [`fs`], [`path`], [`error`]: shared building blocks.
+//! - [`ignore`]: index ignore patterns, shared by the hub (validation) and
+//!   the agent (matching).
 //! - [`routes`]: URL paths, header and cookie names both sides must agree on.
 //!
 //! The TypeScript types the web UI uses are generated from the `api` types
@@ -29,6 +31,7 @@ pub mod agent;
 pub mod api;
 pub mod error;
 pub mod fs;
+pub mod ignore;
 pub mod path;
 pub mod routes;
 

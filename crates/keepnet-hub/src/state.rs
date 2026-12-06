@@ -4,6 +4,7 @@ use crate::agents::{AgentRegistry, Transfers};
 use crate::auth::ratelimit::RateLimiter;
 use crate::config::Config;
 use crate::db::{Db, DbError};
+use crate::index::IndexStore;
 use crate::preview::Previews;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +18,8 @@ pub struct AppState {
     /// Whether session cookies carry `Secure` (decided once at startup).
     pub cookie_secure: bool,
     pub db: Db,
+    /// The file index (`index.db`).
+    pub index: IndexStore,
     pub limiter: RateLimiter,
     /// Bounds concurrent Argon2 password verifications.
     pub verify_slots: tokio::sync::Semaphore,
@@ -33,7 +36,7 @@ pub struct AppState {
 pub type Shared = Arc<AppState>;
 
 impl AppState {
-    pub fn new(config: Config, db: Db) -> Shared {
+    pub fn new(config: Config, db: Db, index: IndexStore) -> Shared {
         let cookie_secure = config.cookie_secure();
         let ui_dir = crate::http::ui::resolve_ui_dir(config.ui_dir.as_deref());
         let previews = Previews::new(
@@ -47,6 +50,7 @@ impl AppState {
             config,
             cookie_secure,
             db,
+            index,
             limiter: RateLimiter::new(),
             verify_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFIES),
             agents: AgentRegistry::new(),

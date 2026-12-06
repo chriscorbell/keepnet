@@ -45,7 +45,7 @@ export async function apiLogin(request: APIRequestContext): Promise<void> {
   expect(res.status(), await res.text()).toBe(200);
 }
 
-/** Waits until both dev agents are connected. */
+/** Waits until both dev agents are connected (node-c, the offline-browsing agent, is ignored). */
 export async function waitForNodes(request: APIRequestContext): Promise<void> {
   await expect
     .poll(
@@ -54,7 +54,7 @@ export async function waitForNodes(request: APIRequestContext): Promise<void> {
         if (!res.ok()) return "";
         const body = (await res.json()) as { nodes: { name: string; online: boolean }[] };
         return body.nodes
-          .filter((n) => n.online)
+          .filter((n) => n.online && (n.name === "node-a" || n.name === "node-b"))
           .map((n) => n.name)
           .sort()
           .join(",");

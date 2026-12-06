@@ -10,6 +10,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod http;
+pub mod index;
 pub mod nodes;
 pub mod preview;
 pub mod state;
@@ -69,6 +70,9 @@ pub async fn start(config: Config) -> Result<RunningHub> {
         .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
     let db = db::Db::open(&config.db_path())
         .with_context(|| format!("opening database {}", config.db_path().display()))?;
+    let index_path = config.index_db_path();
+    let index = index::IndexStore::open(&index_path)
+        .with_context(|| format!("opening index database {}", index_path.display()))?;
 
     if !config.cookie_secure() {
         tracing::warn!(
@@ -85,7 +89,7 @@ pub async fn start(config: Config) -> Result<RunningHub> {
         .await
         .with_context(|| format!("binding {}", config.listen))?;
     let addr = listener.local_addr()?;
-    let state = AppState::new(config, db);
+    let state = AppState::new(config, db, index);
     match &state.ui_dir {
         Some(d) => tracing::info!("serving the web UI from {}", d.display()),
         None => tracing::info!("no web UI directory found; serving a placeholder page"),
