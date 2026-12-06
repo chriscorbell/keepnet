@@ -73,6 +73,9 @@ fn config(hub_url: &str, credential: &str) -> AgentConfig {
         read_only_paths: vec![],
         trash_roots: vec![],
         trash_roots_only: false,
+        start_path: None,
+        places: Vec::new(),
+        default_places: true,
         index: Default::default(),
     }
 }

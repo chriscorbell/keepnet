@@ -311,7 +311,10 @@ container image.
 | `read_only_paths` | Folders (or files) the agent refuses to change: no uploads, edits, renames, moves out, trash or deletes at or below them, and no deleting, moving or trashing a folder that contains one. Enforced by the agent itself, also through symlinks, regardless of letter case on macOS and Windows, and on Linux and macOS by file identity (another spelling on a case-insensitive drive, a bind mount or a hard link is still read-only). |
 | `trash_roots` | Extra folders that can hold a `.keepnet-trash`, used first for items on the same filesystem. Optional. |
 | `trash_roots_only` | `true` uses only `trash_roots` (no trash at volume roots or in the home folder). Meant for tests and development. |
-| `[index]` | Indexing knobs for this machine (below). `join` keeps this table when it rewrites the file. |
+| `start_path` | The folder the UI opens this machine at: an absolute native path (`/srv/data`, `D:\Data`). See [Start folder and places](#start-folder-and-places). Optional. |
+| `places` | Extra sidebar shortcuts, one `[[places]]` table each with a `name` (1 to 64 characters) and an absolute native `path`. At most 64. Optional. |
+| `default_places` | `false` leaves Home and the well-known user folders out of the machine's places. Default `true`. |
+| `[index]` | Indexing knobs for this machine (below). `join` keeps this table, and `start_path`, `places` and `default_places`, when it rewrites the file. |
 
 ### Environment variables
 
@@ -324,11 +327,73 @@ container image.
 | `KEEPNET_ALLOW_INSECURE_HTTP` | `true` to allow a plain-HTTP, loopback hub for that first-start enrollment (development only). |
 | `KEEPNET_READ_ONLY_PATHS` | Extra read-only paths, as a list separated like `PATH` (`:` on Linux and macOS, `;` on Windows). They are added to `read_only_paths` from the file, so the variable can only add protection. Never written to the file. |
 | `KEEPNET_INDEX_ROOTS` | A list in the same syntax. When set and not empty it replaces `[index] roots`. Never written to the file. |
+| `KEEPNET_START_PATH` | One absolute path (not a list). When set and not empty it replaces `start_path`. Never written to the file. |
 | `RUST_LOG` | Log verbosity (`info` by default; `debug` for more). |
 
 An empty variable counts as unset. If only one of `KEEPNET_HUB_URL` and
 `KEEPNET_JOIN_TOKEN` is set and there's no config file, `run` stops and names
 the missing one.
+
+### Start folder and places
+
+Each machine in the web UI has a sidebar entry and opens at one folder. The agent
+tells the hub about the folders it knows when it connects (the hub keeps them
+while the agent is offline), so a change to `start_path`, `places` or
+`default_places` shows up after the agent restarts.
+
+**Which folder a machine opens at**, first match wins:
+
+1. The folder you chose with **Set as start folder** in the folder's menu (kept
+   with your other preferences on the hub, so it follows you between browsers).
+   **Reset start folder** goes back to the rest of this list.
+2. The agent's `start_path`.
+3. The home folder of the user the agent runs as.
+4. `/`.
+
+**Places** are the shortcuts under a machine in the sidebar, in this order:
+
+1. **Home**, then the folders **Desktop**, **Documents**, **Downloads**,
+   **Pictures**, **Music** and **Videos**, each only if it exists. On Linux these
+   come from the user's XDG folders (`user-dirs.dirs`), and a folder set to the
+   home folder itself is skipped; on macOS and Windows they are the system's
+   standard folders. There is no home folder to report for a service account
+   or a container whose `HOME` is `/`.
+2. Your `[[places]]` entries, in file order. These are listed even if the folder
+   is missing right now (an unmounted share, an unplugged drive), because the
+   agent reports them once per connection. A place whose path is already listed
+   is left out.
+
+Mounted volumes and network shares are not places here: the UI lists them
+itself from the volumes the agent reports.
+
+On macOS the agent never reads the contents of Desktop, Documents, Downloads or
+any other protected folder to build places. It only checks that the folder exists
+with a single `stat` on its path, which doesn't make macOS ask for permission, so
+connecting never triggers a privacy prompt.
+
+`start_path` and `path` must be absolute, without `.` or `..` parts; the agent
+refuses to start on a config that breaks this, and names the key. Put these keys
+above the `[index]` table in the file; `[[places]]` goes after it or anywhere
+else after the plain keys.
+
+A container that serves data mounted under `/data` has a home folder (`/config`)
+nobody wants to browse, so it turns the defaults off and lists its own folders:
+
+```toml
+start_path = "/data"
+default_places = false
+
+[[places]]
+name = "Photos"
+path = "/data/photos"
+
+[[places]]
+name = "Backups"
+path = "/data/backups"
+```
+
+Or, without editing the file, `KEEPNET_START_PATH=/data` in the container's
+environment sets just the start folder.
 
 ### Containers
 

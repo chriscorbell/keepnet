@@ -43,6 +43,7 @@ pub mod install;
 pub mod launcher;
 pub mod ops;
 pub mod paths;
+pub mod places;
 pub mod private;
 pub mod readonly;
 pub mod status;

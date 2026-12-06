@@ -235,6 +235,59 @@ async fn hello_and_liveness() {
 }
 
 #[tokio::test]
+async fn hello_carries_start_path_and_places() {
+    let hub = FakeHub::start().await;
+    let sb = Sandbox::new();
+    enroll(&hub, &sb).await;
+    let data = sb.data();
+    std::fs::create_dir_all(data.join("media")).unwrap();
+    let mut cfg = AgentConfig::load(&sb.config_path()).unwrap();
+    cfg.start_path = Some(s(&data).to_string());
+    cfg.default_places = false;
+    cfg.places = vec![keepnet_agent::config::PlaceConfig {
+        name: "Media".into(),
+        path: s(&data.join("media")).to_string(),
+    }];
+    cfg.save(&sb.config_path()).unwrap();
+    let agent = spawn_agent(&sb, None);
+    let conn = hub.accept().await;
+
+    let wire = |p: &Path| {
+        keepnet_agent::paths::native_to_wire(keepnet_agent::paths::Flavor::CURRENT, s(p)).unwrap()
+    };
+    assert_eq!(conn.hello.start_path, Some(wire(&data)));
+    assert_eq!(conn.hello.places.len(), 1, "{:?}", conn.hello.places);
+    assert_eq!(conn.hello.places[0].name, "Media");
+    assert_eq!(conn.hello.places[0].path, wire(&data.join("media")));
+    assert_eq!(
+        conn.hello.places[0].kind,
+        keepnet_proto::fs::PlaceKind::Custom
+    );
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn rejoin_keeps_start_path_and_places() {
+    let hub = FakeHub::start().await;
+    let sb = Sandbox::new();
+    enroll(&hub, &sb).await;
+    let mut cfg = AgentConfig::load(&sb.config_path()).unwrap();
+    cfg.start_path = Some("/srv/data".into());
+    cfg.default_places = false;
+    cfg.places = vec![keepnet_agent::config::PlaceConfig {
+        name: "Media".into(),
+        path: "/srv/data/media".into(),
+    }];
+    cfg.save(&sb.config_path()).unwrap();
+    hub.set_credential("kac_node-1.secret-two");
+    enroll(&hub, &sb).await;
+    let after = AgentConfig::load(&sb.config_path()).unwrap();
+    assert_eq!(after.start_path, cfg.start_path);
+    assert_eq!(after.places, cfg.places);
+    assert!(!after.default_places);
+}
+
+#[tokio::test]
 async fn listing_stat_and_errors() {
     let (_hub, sb, agent, mut conn) = connected(None).await;
     let data = sb.data();

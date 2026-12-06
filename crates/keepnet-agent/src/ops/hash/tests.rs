@@ -197,6 +197,9 @@ async fn rig() -> Rig {
         read_only_paths: Vec::new(),
         trash_roots: vec![base.join("trash").to_str().unwrap().to_string()],
         trash_roots_only: true,
+        start_path: None,
+        places: Vec::new(),
+        default_places: true,
         index: IndexConfig::default(),
     };
     let ctx = Ctx {

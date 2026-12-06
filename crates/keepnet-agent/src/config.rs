@@ -38,10 +38,31 @@ pub struct AgentConfig {
     /// development setups.
     #[serde(default, skip_serializing_if = "is_false")]
     pub trash_roots_only: bool,
+    /// The folder the UI opens this machine at (absolute native path). The
+    /// owner's own "Set as start folder" choice wins over it; without either
+    /// the UI opens the home folder, else `/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_path: Option<String>,
+    /// Extra sidebar shortcuts, listed after the default places (`[[places]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<PlaceConfig>,
+    /// `false`: don't report Home and the well-known user folders as places
+    /// (a container whose data lives under `/data` wants only its own).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub default_places: bool,
     /// Machine-level indexing knobs (the `[index]` table). The ignore list
     /// and network-mount opt-ins live on the hub.
     #[serde(default, skip_serializing_if = "IndexConfig::is_default")]
     pub index: IndexConfig,
+}
+
+/// One `[[places]]` entry: a named shortcut to a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceConfig {
+    /// Shown in the UI's sidebar (1 to 64 characters).
+    pub name: String,
+    /// Absolute native path of the folder.
+    pub path: String,
 }
 
 /// The `[index]` table of the agent config. Every field is optional.
@@ -113,6 +134,14 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl AgentConfig {
     /// Reads and validates the config file only, without the environment
     /// overlay. This is what `join` uses, so environment values are never
@@ -155,6 +184,8 @@ impl AgentConfig {
     ///   environment can only add protection).
     /// - `KEEPNET_INDEX_ROOTS` replaces `[index] roots` when it names at least
     ///   one path.
+    /// - `KEEPNET_START_PATH` (one absolute path, not a list) replaces
+    ///   `start_path` when it is not empty.
     pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         for path in env_path_list(&get, ENV_READ_ONLY_PATHS)? {
             if !self.read_only_paths.contains(&path) {
@@ -164,6 +195,12 @@ impl AgentConfig {
         let roots = env_path_list(&get, ENV_INDEX_ROOTS)?;
         if !roots.is_empty() {
             self.index.roots = roots;
+        }
+        if let Some(start) = get(ENV_START_PATH).filter(|v| !v.trim().is_empty()) {
+            if !Path::new(&start).is_absolute() {
+                bail!("{ENV_START_PATH}: {start} is not an absolute path");
+            }
+            self.start_path = Some(start);
         }
         Ok(())
     }
@@ -181,6 +218,7 @@ impl AgentConfig {
         }
         ReadOnlyPaths::new(&self.read_only_paths).map_err(anyhow::Error::msg)?;
         self.index.validate()?;
+        crate::places::validate(self)?;
         Ok(())
     }
 
@@ -240,6 +278,9 @@ pub const ENV_READ_ONLY_PATHS: &str = "KEEPNET_READ_ONLY_PATHS";
 /// Environment variable: paths that replace `[index] roots`.
 pub const ENV_INDEX_ROOTS: &str = "KEEPNET_INDEX_ROOTS";
 
+/// Environment variable: replaces `start_path`.
+pub const ENV_START_PATH: &str = "KEEPNET_START_PATH";
+
 /// The absolute paths listed in the environment variable `name`, in
 /// `PATH` syntax. Unset or empty gives an empty list.
 fn env_path_list(get: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Vec<String>> {
@@ -289,6 +330,9 @@ mod tests {
             read_only_paths: vec!["/srv/data/backup".into()],
             trash_roots: Vec::new(),
             trash_roots_only: false,
+            start_path: None,
+            places: Vec::new(),
+            default_places: true,
             index: IndexConfig::default(),
         }
     }
@@ -394,6 +438,98 @@ mod tests {
         let mut c = sample();
         c.index.enabled = false;
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn places_keys_parse_validate_and_stay_out_of_a_default_file() {
+        let text = r#"
+            hub_url = "https://hub.example.lan"
+            node_id = "id"
+            node_name = "node-a"
+            credential = "kac_id.s"
+            start_path = "/data"
+            default_places = false
+
+            [[places]]
+            name = "Media"
+            path = "/data/media"
+
+            [[places]]
+            name = "Backups"
+            path = "/data/backups"
+
+            [index]
+            roots = ["/data"]
+        "#;
+        let cfg: AgentConfig = toml::from_str(text).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.start_path.as_deref(), Some("/data"));
+        assert!(!cfg.default_places);
+        assert_eq!(cfg.places.len(), 2);
+        assert_eq!(
+            cfg.places[1],
+            PlaceConfig {
+                name: "Backups".into(),
+                path: "/data/backups".into()
+            }
+        );
+        // They survive a save and load.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        cfg.save(&path).unwrap();
+        assert_eq!(AgentConfig::load_file(&path).unwrap(), cfg);
+
+        // A config that sets none of them writes none of them.
+        let plain: AgentConfig = toml::from_str(
+            r#"
+            hub_url = "https://hub.example.lan"
+            node_id = "id"
+            node_name = "node-a"
+            credential = "kac_id.s"
+        "#,
+        )
+        .unwrap();
+        assert!(plain.default_places && plain.start_path.is_none() && plain.places.is_empty());
+        let out = toml::to_string_pretty(&plain).unwrap();
+        for key in ["start_path", "places", "default_places"] {
+            assert!(!out.contains(key), "{out}");
+        }
+    }
+
+    #[test]
+    fn places_validation_through_the_config() {
+        let mut c = sample();
+        c.start_path = Some("relative".into());
+        let e = format!("{:#}", c.validate().unwrap_err());
+        assert!(e.contains("start_path"), "{e}");
+        let mut c = sample();
+        c.places = vec![PlaceConfig {
+            name: "".into(),
+            path: "/srv/data".into(),
+        }];
+        assert!(c.validate().is_err());
+        let mut c = sample();
+        c.places = vec![
+            PlaceConfig {
+                name: "Media".into(),
+                path: "/srv/data".into()
+            };
+            65
+        ];
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn env_replaces_the_start_path() {
+        let mut c = sample();
+        c.start_path = Some("/old".into());
+        c.apply_env(env(&[(ENV_START_PATH, "/data")])).unwrap();
+        assert_eq!(c.start_path.as_deref(), Some("/data"));
+        // Empty keeps the file's value; a relative path is an error naming it.
+        c.apply_env(env(&[(ENV_START_PATH, " ")])).unwrap();
+        assert_eq!(c.start_path.as_deref(), Some("/data"));
+        let err = c.apply_env(env(&[(ENV_START_PATH, "data")])).unwrap_err();
+        assert!(format!("{err:#}").contains(ENV_START_PATH));
     }
 
     #[test]

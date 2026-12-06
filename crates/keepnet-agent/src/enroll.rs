@@ -76,17 +76,22 @@ pub async fn join(
         .await
         .context("the hub's enrollment answer was not understood")?;
 
-    let (read_only_paths, trash_roots, trash_roots_only, index) =
-        AgentConfig::load_file(config_path)
-            .map(|c| {
-                (
-                    c.read_only_paths,
-                    c.trash_roots,
-                    c.trash_roots_only,
-                    c.index,
-                )
-            })
-            .unwrap_or_default();
+    // A re-join keeps everything the owner set by hand in the old file.
+    let kept = AgentConfig::load_file(config_path).ok();
+    let (read_only_paths, trash_roots, trash_roots_only, index) = kept
+        .as_ref()
+        .map(|c| {
+            (
+                c.read_only_paths.clone(),
+                c.trash_roots.clone(),
+                c.trash_roots_only,
+                c.index.clone(),
+            )
+        })
+        .unwrap_or_default();
+    let (start_path, places, default_places) = kept
+        .map(|c| (c.start_path, c.places, c.default_places))
+        .unwrap_or((None, Vec::new(), true));
     let config = AgentConfig {
         hub_url: base,
         node_id: joined.node_id.clone(),
@@ -97,6 +102,9 @@ pub async fn join(
         read_only_paths,
         trash_roots,
         trash_roots_only,
+        start_path,
+        places,
+        default_places,
         index,
     };
     config

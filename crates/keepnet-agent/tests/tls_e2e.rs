@@ -77,6 +77,9 @@ async fn untrusted_certificates_never_connect() {
         read_only_paths: vec![],
         trash_roots: vec![],
         trash_roots_only: false,
+        start_path: None,
+        places: Vec::new(),
+        default_places: true,
         index: Default::default(),
     };
     cfg.save(&sb.config_path()).unwrap();

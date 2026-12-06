@@ -24,7 +24,9 @@
 #
 # Sign in as "dev" with password "keepnet-dev-password". Fixture files are in
 # .dev/files (node-a: a small tree and test videos; node-b: a 100,000-file
-# folder). Agents expose the whole filesystem their user can read for
+# folder). Each agent opens at its fixture folder (`start_path`) and has one
+# place: node-a "Media" (media), node-b "Big folder" (big-folder), node-c
+# "Archive" (archive). Agents expose the whole filesystem their user can read for
 # browsing, like the real thing, but index only their fixture folder
 # ([index] roots in the agent config), so a dev run never walks your disk.
 # In --e2e mode a third agent, node-c, indexes .dev/files/node-c and writes
@@ -177,6 +179,21 @@ for node in "${nodes[@]}"; do
     chmod 600 "$cfg"
   }
   grep -q '^\[index\]' "$cfg" || printf '\n[index]\nroots = ["%s"]\n' "$files/$node" >> "$cfg"
+  # Open the node at its fixture folder and give it one place, so the UI
+  # (and the e2e tests) have a predictable start folder and sidebar shortcut.
+  # start_path is a top-level key, so it goes before any table; [[places]]
+  # is a table of its own and goes at the end.
+  case "$node" in
+    node-a) place_name=Media place_dir=media ;;
+    node-b) place_name="Big folder" place_dir=big-folder ;;
+    *) place_name=Archive place_dir=archive ;;
+  esac
+  grep -q '^start_path' "$cfg" || {
+    printf 'start_path = "%s"\n' "$files/$node" | cat - "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+    chmod 600 "$cfg"
+  }
+  grep -q '^\[\[places\]\]' "$cfg" ||
+    printf '\n[[places]]\nname = "%s"\npath = "%s"\n' "$place_name" "$files/$node/$place_dir" >> "$cfg"
   "$agent_bin" run --config "$cfg" > "$state/$node.log" 2>&1 &
   if [ "$node" = node-c ]; then
     # Tests stop node-c on purpose; it isn't one of the processes whose exit

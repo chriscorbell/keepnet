@@ -419,6 +419,7 @@ async fn session(
 }
 
 fn hello(config: &AgentConfig) -> Hello {
+    let places = crate::places::report(config);
     Hello {
         protocol_version: PROTOCOL_VERSION,
         agent_version: keepnet_proto::VERSION.to_string(),
@@ -433,9 +434,9 @@ fn hello(config: &AgentConfig) -> Hello {
             CAP_PARTIALS.to_string(),
         ],
         read_only_paths: ops::write::WriteCtx::read_only_wire_paths(config),
-        home_path: None,
-        start_path: None,
-        places: vec![],
+        home_path: places.home_path,
+        start_path: places.start_path,
+        places: places.places,
     }
 }
 
@@ -701,6 +702,37 @@ impl Drop for AbortOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hello_carries_the_places_fields() {
+        let mut config: AgentConfig = toml::from_str(
+            r#"
+            hub_url = "https://hub.example.lan"
+            node_id = "id"
+            node_name = "node-a"
+            credential = "kac_id.s"
+            start_path = "/srv/data"
+            default_places = false
+
+            [[places]]
+            name = "Media"
+            path = "/srv/data/media"
+            "#,
+        )
+        .unwrap();
+        let h = hello(&config);
+        if cfg!(unix) {
+            assert_eq!(h.start_path.as_deref(), Some("/srv/data"));
+            assert_eq!(h.places.len(), 1);
+            assert_eq!(h.places[0].name, "Media");
+            assert_eq!(h.places[0].path, "/srv/data/media");
+            assert_eq!(h.places[0].kind, keepnet_proto::fs::PlaceKind::Custom);
+        }
+        config.start_path = None;
+        config.places.clear();
+        let h = hello(&config);
+        assert!(h.start_path.is_none() && h.places.is_empty());
+    }
 
     #[test]
     fn backoff_schedule() {

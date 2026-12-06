@@ -455,6 +455,9 @@ mod tests {
             read_only_paths: read_only(&root).iter().map(|p| wire(p)).collect(),
             trash_roots: vec![base.join("trash").to_str().unwrap().to_string()],
             trash_roots_only: true,
+            start_path: None,
+            places: Vec::new(),
+            default_places: true,
             index: IndexConfig::default(),
         };
         std::fs::create_dir_all(base.join("trash")).unwrap();
@@ -524,6 +527,9 @@ mod tests {
             read_only_paths: vec!["//srv/data//backup/".into(), "/srv/other".into()],
             trash_roots: vec!["/srv/data/trash".into()],
             trash_roots_only: true,
+            start_path: None,
+            places: Vec::new(),
+            default_places: true,
             index: IndexConfig::default(),
         };
         let w = WriteCtx::from_config(&cfg).unwrap();
