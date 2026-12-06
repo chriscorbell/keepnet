@@ -79,3 +79,16 @@ export async function pinFolder(request: APIRequestContext, node: string, wirePa
 export async function unpin(request: APIRequestContext, id: number): Promise<void> {
   await request.delete(`/api/v1/pins/${id}`, { headers: CSRF });
 }
+
+/**
+ * Puts the owner preferences back to their defaults (hidden files off, dark theme, name sort,
+ * automatic view, no remembered folder views or start folders). Prefs live on the hub and are
+ * shared by every spec in a run: a spec that changes them calls this before and after.
+ */
+export async function resetPrefs(request: APIRequestContext): Promise<void> {
+  const res = await request.patch("/api/v1/prefs", {
+    headers: CSRF,
+    data: { show_hidden: false, theme: null, sort: null, default_view: null, folder_views: [], start_folders: {} },
+  });
+  expect(res.status(), await res.text()).toBe(200);
+}

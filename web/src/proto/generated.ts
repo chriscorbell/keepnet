@@ -856,7 +856,7 @@ folder_views: Array<PrefFolderView>,
  */
 start_folders: { [key in string]: string }, };
 
-export type PrefsPatch = { show_hidden?: boolean, theme?: PrefTheme, sort?: PrefSort, default_view?: PrefView, folder_views?: Array<PrefFolderView>, start_folders?: { [key in string]: string }, };
+export type PrefsPatch = { show_hidden?: boolean, theme?: PrefTheme | null, sort?: PrefSort | null, default_view?: PrefView | null, folder_views?: Array<PrefFolderView>, start_folders?: { [key in string]: string }, };
 
 export type PrefsResponse = { prefs: Prefs, 
 /**

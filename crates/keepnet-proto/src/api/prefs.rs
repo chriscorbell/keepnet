@@ -94,28 +94,50 @@ pub struct Prefs {
 
 /// `PATCH /api/v1/prefs`. Each field present replaces the stored value (a
 /// list or map is replaced whole); absent fields are kept. `theme`, `sort`
-/// and `default_view` can't be reset to `null` through a patch.
+/// and `default_view` go back to their defaults when sent as `null`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PrefsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub show_hidden: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub theme: Option<PrefTheme>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub sort: Option<PrefSort>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub default_view: Option<PrefView>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[cfg_attr(feature = "ts", ts(optional, type = "PrefTheme | null"))]
+    pub theme: Option<Option<PrefTheme>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[cfg_attr(feature = "ts", ts(optional, type = "PrefSort | null"))]
+    pub sort: Option<Option<PrefSort>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[cfg_attr(feature = "ts", ts(optional, type = "PrefView | null"))]
+    pub default_view: Option<Option<PrefView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub folder_views: Option<Vec<PrefFolderView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub start_folders: Option<BTreeMap<String, String>>,
+}
+
+/// A field that is present (even as `null`) is `Some`; absent ones stay
+/// `None` through `#[serde(default)]`.
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
 }
 
 /// Answer to `GET` and `PATCH /api/v1/prefs`.
@@ -161,5 +183,20 @@ mod tests {
         let json = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<Prefs>(&json).unwrap(), p);
         assert!(json.contains(r#""sort":{"key":"mtime","dir":"desc"}"#));
+    }
+
+    #[test]
+    fn patch_null_clears_and_absent_keeps() {
+        let patch: PrefsPatch =
+            serde_json::from_str(r#"{"theme":null,"sort":{"key":"size","dir":"asc"}}"#).unwrap();
+        assert_eq!(patch.theme, Some(None));
+        assert_eq!(patch.default_view, None);
+        assert_eq!(
+            patch.sort,
+            Some(Some(PrefSort {
+                key: PrefSortKey::Size,
+                dir: PrefSortDir::Asc
+            }))
+        );
     }
 }
