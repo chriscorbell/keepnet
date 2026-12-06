@@ -21,6 +21,9 @@ interface Question {
   open: Array<TransferItem & { existing: FileEntry }>
 }
 
+/** How long an item whose answer failed waits before it is asked about again. */
+export const RETRY_ASK_MS = 5000
+
 const keyOf = (job: TransferJob, item: TransferItem) => `${job.id}\n${item.source}`
 
 const conflicted = (job: TransferJob): Array<TransferItem & { existing: FileEntry }> =>
@@ -50,11 +53,15 @@ export function conflictInfoFor(job: TransferJob, item: TransferItem & { existin
  * with the same dialog uploads and local copies use. "Apply to all" answers every conflicted item
  * of that job in one call; Cancel cancels the job. A question is withdrawn when its item stops
  * being a conflict meanwhile (the job was cancelled, someone answered in another tab). An item
- * is never asked about again while its answer is on its way. Returns a function that stops it.
+ * is never asked about again while its answer is on its way; one whose answer failed is asked about
+ * again after a pause. Returns a function that stops it.
  */
 export function startServerConflicts(deps: ServerConflictDeps): () => void {
   /** Items whose answer was sent and not yet seen in a fresh job list, or that couldn't be answered. */
   const answered = new Set<string>()
+  /** Items whose answer failed: asked about again once this time (ms) has passed, if still conflicts. */
+  const retryAt = new Map<string, number>()
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
   let stopped = false
   let asking = false
   /** The question on screen. */
@@ -70,8 +77,10 @@ export function startServerConflicts(deps: ServerConflictDeps): () => void {
     // An answer that took effect (or an item that is gone) no longer needs remembering.
     const live = liveKeys()
     for (const key of answered) if (!live.has(key)) answered.delete(key)
+    const now = Date.now()
+    for (const [key, at] of retryAt) if (!live.has(key) || at <= now) retryAt.delete(key)
     for (const job of deps.getJobs()) {
-      const open = conflicted(job).filter((i) => !answered.has(keyOf(job, i)))
+      const open = conflicted(job).filter((i) => !answered.has(keyOf(job, i)) && !retryAt.has(keyOf(job, i)))
       if (open[0]) return { job, item: open[0], open }
     }
     return null
@@ -104,8 +113,15 @@ export function startServerConflicts(deps: ServerConflictDeps): () => void {
           if (choice.mode === 'cancel') await deps.cancel(q.job.id)
           else after = await deps.resolve(q.job.id, { answers: sent.map((i) => ({ source: i.source, conflict: choice.mode })) })
         } catch (e) {
-          // Stay marked: asking again right away would loop. They're forgotten once they stop being conflicts.
+          // Asking again right away would loop: ask again after a pause, if they're still conflicts then.
           deps.onError(e)
+          const at = Date.now() + RETRY_ASK_MS
+          for (const i of sent) {
+            answered.delete(keyOf(q.job, i))
+            retryAt.set(keyOf(q.job, i), at)
+          }
+          clearTimeout(retryTimer)
+          retryTimer = setTimeout(() => void pump(), RETRY_ASK_MS)
           continue
         }
         await deps.refresh().catch(() => undefined)
@@ -131,6 +147,7 @@ export function startServerConflicts(deps: ServerConflictDeps): () => void {
   void pump()
   return () => {
     stopped = true
+    clearTimeout(retryTimer)
     unsubscribe()
     withdraw()
   }

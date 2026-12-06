@@ -21,13 +21,22 @@ export function startServerJobChanges(deps: {
     const add = (c: Change) => changes.set(c.kind === 'trash' ? `t:${c.node}` : c.kind === 'node' ? `n:${c.node}` : `f:${c.node}:${c.dir}`, c)
     for (const job of deps.getJobs()) {
       const before = seen.get(job.id)
+      const finished = job.state === 'done' || job.state === 'failed' || job.state === 'cancelled'
+      if (before === undefined && finished) {
+        // History (the first list after a reload): nothing changed just now.
+        seen.set(job.id, { done: new Set(job.items.filter((i) => i.status === 'done').map((i) => i.source)), state: job.state })
+        continue
+      }
       const done = new Set(job.items.filter((i) => i.status === 'done').map((i) => i.source))
       const fresh = job.items.filter((i) => i.status === 'done' && !before?.done.has(i.source))
-      const finishedNow = before !== undefined && before.state !== job.state && (job.state === 'done' || job.state === 'failed' || job.state === 'cancelled')
+      const finishedNow = before !== undefined && before.state !== job.state && finished
       if (fresh.length > 0 || finishedNow) add({ kind: 'folder', node: job.dest_node, dir: job.dest_dir })
       for (const item of fresh) {
         const isMove = job.kind === 'move'
         if (isMove) add({ kind: 'folder', node: job.source_node, dir: parentPath(item.source) })
+        // The source went to its node's trash; a replaced entry went to the destination's.
+        if (isMove && !item.source_kept) add({ kind: 'trash', node: job.source_node })
+        if (item.conflict === 'replace') add({ kind: 'trash', node: job.dest_node })
         if (item.kind === 'dir') {
           add({ kind: 'node', node: job.dest_node })
           if (isMove) add({ kind: 'node', node: job.source_node })

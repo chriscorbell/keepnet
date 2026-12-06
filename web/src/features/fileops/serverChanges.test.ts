@@ -62,7 +62,16 @@ describe('startServerJobChanges', () => {
     expect(t.changes).toEqual([
       { kind: 'folder', node: 'node-b', dir: '/srv/dest' },
       { kind: 'folder', node: 'node-a', dir: '/srv/src' },
+      { kind: 'trash', node: 'node-a' },
     ])
+    t.stop()
+  })
+
+  it('says nothing about finished jobs it sees for the first time (the history after a reload)', () => {
+    const t = setup([job('move', 'done', [item('a.txt', 'done', 'dir')])])
+    expect(t.changes).toEqual([])
+    t.set([job('move', 'done', [item('a.txt', 'done', 'dir')])])
+    expect(t.changes).toEqual([])
     t.stop()
   })
 

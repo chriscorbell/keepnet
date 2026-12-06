@@ -14,6 +14,8 @@ const Ctx = createContext<Transfers | null>(null)
 /** How often the hub's jobs are polled while one is unfinished, and while none is. */
 export const POLL_BUSY_MS = 1000
 export const POLL_IDLE_MS = 15_000
+/** While a job only waits for a conflict answer: an answer from another tab shows up soon enough. */
+export const POLL_ANSWER_MS = 5000
 /** Longest wait between polls while the hub doesn't answer. */
 export const POLL_MAX_BACKOFF_MS = 60_000
 
@@ -21,8 +23,7 @@ export const POLL_MAX_BACKOFF_MS = 60_000
 const moving = (state: string) => state === 'queued' || state === 'running' || state === 'waiting_node'
 
 /** The wait before the next poll: quick while a job moves, slow otherwise, longer after failures. */
-export function pollDelay(busy: boolean, failures: number): number {
-  const base = busy ? POLL_BUSY_MS : POLL_IDLE_MS
+export function pollDelay(base: number, failures: number): number {
   if (failures === 0) return base
   return Math.min(POLL_MAX_BACKOFF_MS, Math.max(base, POLL_BUSY_MS * 2 ** failures))
 }
@@ -44,8 +45,13 @@ export function TransferProvider({ children }: { children: ReactNode }) {
     const schedule = () => {
       window.clearTimeout(timer)
       if (stopped || document.visibilityState !== 'visible') return
-      const busy = getServerJobs().some((j) => moving(j.state))
-      timer = window.setTimeout(poll, pollDelay(busy, pollFailures()))
+      const list = getServerJobs()
+      const base = list.some((j) => moving(j.state))
+        ? POLL_BUSY_MS
+        : list.some((j) => j.state === 'needs_answer')
+          ? POLL_ANSWER_MS
+          : POLL_IDLE_MS
+      timer = window.setTimeout(poll, pollDelay(base, pollFailures()))
     }
     const poll = () => {
       window.clearTimeout(timer)

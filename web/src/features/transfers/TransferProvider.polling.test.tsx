@@ -94,13 +94,20 @@ describe('TransferProvider polling', () => {
     expect(polls()).toBe(seen + 1)
   })
 
-  it('polls slowly while the only unfinished job is paused or waits for an answer', async () => {
-    hubJobs = [hubJob({ state: 'paused' }), hubJob({ id: 'j2', state: 'needs_answer' })]
+  it('polls slowly while the only unfinished job is paused, every 5 s while one waits for an answer', async () => {
+    hubJobs = [hubJob({ state: 'paused' })]
     await mount()
     await advance(14_000)
     expect(polls()).toBe(1)
     await advance(1_000)
     expect(polls()).toBe(2)
+    hubJobs = [hubJob({ state: 'paused' }), hubJob({ id: 'j2', state: 'needs_answer' })]
+    await advance(15_000)
+    expect(polls()).toBe(3)
+    await advance(4_999)
+    expect(polls()).toBe(3)
+    await advance(1)
+    expect(polls()).toBe(4)
   })
 
   it('backs off while the hub fails, and goes back to every second once it answers', async () => {

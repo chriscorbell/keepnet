@@ -6,7 +6,7 @@ import type { ResolveTransferRequest, TransferItem, TransferJob } from '../../pr
 import { entry } from '../browser/testData'
 import type { ConflictChoice, ConflictInfo } from './conflictTypes'
 import { FileOpsProvider } from './FileOpsProvider'
-import { startServerConflicts } from './serverConflicts'
+import { RETRY_ASK_MS, startServerConflicts } from './serverConflicts'
 
 const item = (name: string, extra: Partial<TransferItem> = {}): TransferItem => ({
   source: `/srv/src/${name}`,
@@ -205,17 +205,27 @@ describe('startServerConflicts', () => {
     t.stop()
   })
 
-  it('reports a failed answer and does not ask again in a loop', async () => {
-    const t = setup([job('j1', [item('a.txt')])])
-    t.deps.resolve.mockRejectedValue(new ApiError('not_found', 404, 'gone'))
-    await settle()
-    t.asked[0]!.answer({ mode: 'skip', applyToAll: false })
-    await settle()
-    expect(t.errors).toHaveLength(1)
-    t.publish([job('j1', [item('a.txt')], { updated_at_ms: 9 })])
-    await settle()
-    expect(t.asked).toHaveLength(1)
-    t.stop()
+  it('reports a failed answer, does not ask again in a loop, and asks again after a pause', async () => {
+    let now = 1_000_000
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      const t = setup([job('j1', [item('a.txt')])])
+      t.deps.resolve.mockRejectedValue(new ApiError('internal', 502, 'bad gateway'))
+      await settle()
+      t.asked[0]!.answer({ mode: 'skip', applyToAll: false })
+      await settle()
+      expect(t.errors).toHaveLength(1)
+      t.publish([job('j1', [item('a.txt')], { updated_at_ms: 9 })])
+      await settle()
+      expect(t.asked).toHaveLength(1)
+      now += RETRY_ASK_MS
+      t.publish([job('j1', [item('a.txt')], { updated_at_ms: 10 })])
+      await settle()
+      expect(t.asked).toHaveLength(2)
+      t.stop()
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   it('stops asking, and takes the question away, when stopped', async () => {
