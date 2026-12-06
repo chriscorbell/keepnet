@@ -39,6 +39,7 @@ fn info(setup_required: bool, username: Option<String>, dev_mode: bool) -> Sessi
         user: username.map(|username| UserInfo { username }),
         version: env!("CARGO_PKG_VERSION").to_string(),
         dev_mode,
+        source_url: None,
     }
 }
 

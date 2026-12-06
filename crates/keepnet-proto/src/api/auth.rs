@@ -15,6 +15,12 @@ pub struct SessionInfo {
     /// The hub runs with `dev_mode = true` (dev-only tools are available).
     #[serde(default)]
     pub dev_mode: bool,
+    /// Where to get this hub's source code (AGPL-3.0 section 13): the
+    /// `source_url` config key, else the URL baked in at build time. Absent
+    /// when neither is set; the UI then shows no source link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub source_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

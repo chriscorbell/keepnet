@@ -91,7 +91,13 @@ version: string,
 /**
  * The hub runs with `dev_mode = true` (dev-only tools are available).
  */
-dev_mode: boolean, };
+dev_mode: boolean, 
+/**
+ * Where to get this hub's source code (AGPL-3.0 section 13): the
+ * `source_url` config key, else the URL baked in at build time. Absent
+ * when neither is set; the UI then shows no source link.
+ */
+source_url?: string, };
 
 export type UserInfo = { username: string, };
 
