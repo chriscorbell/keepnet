@@ -1,4 +1,5 @@
 import type { FileEntry, NodeSummary } from '../../proto/generated'
+import { DetailsPanel } from './DetailsPanel'
 
 export interface DetailsPaneProps {
   /** The machine the items are on. */
@@ -13,14 +14,11 @@ export interface DetailsPaneProps {
   variant?: 'pane' | 'viewer'
 }
 
-/** STUB (the details builder replaces it; keep the exported names and props). */
-export function DetailsPane({ selection, onClose }: DetailsPaneProps) {
+/** The right-hand pane that is only about facts: what the selected item (or the folder) is, where, and what happened to it. */
+export function DetailsPane({ node, folder, selection, onClose, variant = 'pane' }: DetailsPaneProps) {
   return (
-    <aside className="details-pane" aria-label="Details" data-testid="details-pane">
-      <p>{selection.length === 0 ? 'This folder' : selection.length === 1 ? selection[0]!.name : `${selection.length} items selected`}</p>
-      <button type="button" onClick={onClose}>
-        Close details
-      </button>
+    <aside className={`details-pane is-${variant}`} aria-label="Details" data-testid="details-pane">
+      <DetailsPanel node={node} folder={folder} selection={selection} onClose={onClose} layout={variant} />
     </aside>
   )
 }

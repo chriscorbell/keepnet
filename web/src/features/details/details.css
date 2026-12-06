@@ -1,0 +1,343 @@
+/* The Details pane (beside the folder view and inside the viewer) and the phone sheet. */
+/* The mounting slot (the folder view's or the viewer's) sets the width and draws the edge. */
+.details-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-elev);
+}
+
+.details {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  color: var(--text);
+}
+.details-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  min-height: 52px;
+  padding: 8px 8px 8px 16px;
+}
+.details-head-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--text-dim);
+}
+.details-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.details-close {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.details-close:hover,
+.details-close:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.details-close:focus-visible,
+.details-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.details-tabs {
+  display: flex;
+  flex: none;
+  border-bottom: 1px solid var(--border);
+}
+.details-tab {
+  flex: 1;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.details-tab:hover {
+  color: var(--text);
+}
+.details-tab[aria-selected='true'] {
+  border-bottom-color: var(--accent);
+  color: var(--accent);
+}
+
+.details-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 16px 20px;
+}
+.details-body:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.details-hero {
+  display: grid;
+  place-items: center;
+  height: 150px;
+  margin-bottom: 12px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  overflow: hidden;
+}
+.details-hero .details-thumb {
+  width: 100%;
+  height: 100%;
+  padding: 6px;
+}
+
+.details-rows {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+}
+.details-row {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.details-row dt {
+  color: var(--text-faint);
+  font-size: 12px;
+  font-weight: 500;
+}
+.details-row dd {
+  margin: 0;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.details-dim {
+  color: var(--text-dim);
+}
+.details-mono {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.details-location {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  color: var(--accent);
+  text-decoration: none;
+}
+.details-location:hover {
+  text-decoration: underline;
+}
+.details-location-node {
+  font-weight: 600;
+}
+.details-location-path {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.details-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 16px 0 0;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.details-note svg {
+  flex: none;
+  margin-top: 1px;
+}
+.details-note.is-plain {
+  display: block;
+}
+.details-center {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 24px 0;
+}
+.details-center.is-inline {
+  padding: 12px 0 0;
+}
+.details-empty {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 32px 8px;
+  color: var(--text-dim);
+  text-align: center;
+}
+.details-empty p {
+  margin: 0;
+}
+.details-empty .muted {
+  color: var(--text-faint);
+  font-size: 13px;
+}
+
+/* Activity */
+.details-act {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.details-act-row {
+  display: grid;
+  gap: 2px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+.details-act-row:last-child {
+  border-bottom: 0;
+}
+.details-act-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.details-act-action {
+  font-size: 14px;
+  font-weight: 500;
+}
+.details-act-failed {
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 11px;
+  font-weight: 600;
+}
+.details-act-meta {
+  display: flex;
+  gap: 6px;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+.details-act-target,
+.details-act-detail {
+  color: var(--text-dim);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.details-act-target {
+  font-family: var(--mono);
+}
+.details-more {
+  width: 100%;
+  margin-top: 12px;
+}
+
+/* The phone sheet */
+.details-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: flex-end;
+  background: var(--overlay);
+}
+.details-sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: min(85dvh, calc(100dvh - var(--safe-top) - 24px));
+  padding-bottom: var(--safe-bottom);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+  border: 1px solid var(--border-strong);
+  border-width: 1px 0 0;
+  border-radius: 16px 16px 0 0;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.details-sheet:focus {
+  outline: none;
+}
+.details-sheet .details {
+  min-height: 0;
+}
+.details-sheet .details-head {
+  min-height: 56px;
+}
+.details.is-sheet .details-close {
+  width: var(--touch-target);
+  height: var(--touch-target);
+}
+.details.is-sheet .details-tab {
+  min-height: var(--touch-target);
+  font-size: 15px;
+}
+.details.is-sheet .details-hero {
+  height: 120px;
+}
+.details.is-sheet .details-location {
+  min-height: var(--touch-target);
+  align-items: center;
+}
+.details.is-sheet .details-more,
+.details.is-sheet .btn {
+  min-height: var(--touch-target);
+}
+@media (pointer: coarse) {
+  .details-close {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  .details-tab {
+    min-height: var(--touch-target);
+  }
+}
+
+@keyframes details-sheet-up {
+  from {
+    transform: translateY(24px);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .details-sheet {
+    animation: details-sheet-up 200ms var(--ease);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .details-close,
+  .details-tab {
+    transition: none;
+  }
+}
