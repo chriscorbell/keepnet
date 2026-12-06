@@ -1,23 +1,23 @@
-import { Compass, Menu as MenuIcon, Plus, SearchX } from 'lucide-react'
-import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
-import { browseHref } from './api/urls'
-import { navigate, useLocationKey, useRoute } from './app/location'
+import { Menu as MenuIcon, SearchX } from 'lucide-react'
+import { lazy, Suspense, useState, type ReactNode } from 'react'
+import { useLocationKey, useRoute } from './app/location'
 import { usePrefsSync } from './app/prefs'
 import { AuthGate } from './features/auth/session'
 import { BrowserPage } from './features/browser/BrowserPage'
+import { HomePage } from './features/home/HomePage'
 import { FileOpsProvider } from './features/fileops/FileOpsProvider'
 import { writeBlockReason } from './features/fileops/permissions'
 import { NodesProvider, useNodes } from './features/nodes/nodes'
 import { Sidebar } from './features/nodes/Sidebar'
+import { HeaderSearch } from './features/search/HeaderSearch'
 import { SearchIconButton, SearchProvider } from './features/search/SearchProvider'
 import { TransferPanel } from './features/transfers/TransferPanel'
 import { TransferProvider } from './features/transfers/TransferProvider'
 import { UploadDropZone, type UploadTarget } from './features/upload/UploadDropZone'
-import { VolumeBars } from './features/nodes/VolumeBars'
 import { EmptyState } from './ui/EmptyState'
 import { Link } from './ui/Link'
 import { Spinner } from './ui/Spinner'
-import { useDocumentTitle } from './ui/hooks'
+import { useDocumentTitle, usePhone } from './ui/hooks'
 import './styles/app.css'
 
 const AdminPage = lazy(() => import('./features/admin/AdminPage'))
@@ -36,59 +36,12 @@ function NotFound() {
   )
 }
 
-/** `/`: jump to the first online node, or list all nodes. */
-function Home() {
-  const { nodes, status } = useNodes()
-  useDocumentTitle('Keepnet')
-  const firstOnline = nodes.find((n) => n.online)
-
-  useEffect(() => {
-    if (firstOnline) navigate(browseHref(firstOnline.name, '/'), { replace: true })
-  }, [firstOnline])
-
-  if (status === 'loading' || firstOnline) {
-    return (
-      <div className="pane-center">
-        <Spinner />
-      </div>
-    )
-  }
-  if (nodes.length === 0) {
-    return (
-      <EmptyState icon={Compass} title="No nodes yet" testId="home-empty">
-        <p>Install the agent on a machine and join it to this hub to see its files here.</p>
-        <Link href="/admin" className="btn btn-primary btn-md">
-          <Plus size={16} aria-hidden="true" />
-          Add a node
-        </Link>
-      </EmptyState>
-    )
-  }
-  return (
-    <div className="page">
-      <h1>Nodes</h1>
-      <p className="muted">Every node is offline right now. You can still browse and search what's in the index.</p>
-      <ul className="node-cards">
-        {nodes.map((n) => (
-          <li key={n.id} className="node-card">
-            <Link href={browseHref(n.name, '/')}>
-              <strong>{n.name}</strong>
-              <span className="muted">{n.revoked ? 'revoked' : 'offline'}</span>
-            </Link>
-            <VolumeBars node={n.name} volumes={n.volumes} />
-          </li>
-        ))}
-      </ul>
-    </div>
-  )
-}
-
 function Routes() {
   const route = useRoute()
   let page: ReactNode
   switch (route.name) {
     case 'home':
-      page = <Home />
+      page = <HomePage />
       break
     case 'browse':
       page = <BrowserPage node={route.node} path={route.path} />
@@ -142,6 +95,8 @@ function Shell() {
   // The drawer closes by itself when the location changes.
   const [openAt, setOpenAt] = useState<string | null>(null)
   const drawerOpen = openAt === locationKey
+  // Phones keep the bar with the menu and search buttons; the header with the search field is for bigger screens.
+  const phone = usePhone()
 
   return (
     <div className={`app${drawerOpen ? ' drawer-open' : ''}`}>
@@ -154,9 +109,16 @@ function Shell() {
       </header>
       <Sidebar route={route} onClose={() => setOpenAt(null)} />
       <div className="drawer-backdrop" onClick={() => setOpenAt(null)} />
-      <main className="main" id="main">
-        <Routes />
-      </main>
+      <div className="content">
+        {!phone && (
+          <header className="topbar" data-testid="topbar">
+            <HeaderSearch />
+          </header>
+        )}
+        <main className="main" id="main">
+          <Routes />
+        </main>
+      </div>
       <TransferPanel />
       <UploadDropZone target={uploadTarget} />
     </div>

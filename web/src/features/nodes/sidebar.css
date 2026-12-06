@@ -221,7 +221,7 @@
 .volume-list {
   list-style: none;
   margin: 0 0 4px;
-  padding: 0 8px 0 26px;
+  padding: 0 8px 0 50px;
 }
 .volume {
   display: flex;
@@ -283,8 +283,104 @@
   white-space: nowrap;
 }
 
+/* A machine: a chevron that opens its places, then the machine's own link. */
+.side-new {
+  padding: 0 8px 6px;
+}
+.side-new:empty {
+  display: none;
+}
+.node-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.node-row .node-item {
+  flex: 1;
+  min-width: 0;
+}
+.node-chevron,
+.node-chevron-spacer {
+  flex: none;
+  width: 24px;
+  height: 28px;
+}
+.node-chevron {
+  display: inline-grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.node-chevron:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.node-chevron svg {
+  transition: transform var(--dur) var(--ease);
+}
+.node-chevron.is-open svg {
+  transform: rotate(90deg);
+}
+.is-offline .node-chevron {
+  opacity: 0.6;
+}
+.place-list {
+  list-style: none;
+  margin: 0 0 4px;
+  padding: 0 0 0 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.place-link {
+  min-height: 30px;
+}
+.place-link svg {
+  flex: none;
+  color: var(--text-faint);
+}
+.place-link[aria-current='page'] {
+  color: var(--text);
+}
+.place-link[aria-current='page'] svg {
+  color: var(--accent);
+}
+.place-link.is-drop-valid {
+  background: var(--accent-bg-strong);
+  outline: 1px solid var(--accent);
+}
+.is-offline .place-list {
+  opacity: 0.6;
+}
+@media (prefers-reduced-motion: reduce) {
+  .node-chevron svg {
+    transition: none;
+  }
+}
+
 /* Touch: phones and any coarse pointer. */
 @media (max-width: 767px), (pointer: coarse) {
+  .node-chevron,
+  .node-chevron-spacer {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  .node-row {
+    gap: 0;
+  }
+  .volume-list {
+    padding-left: 54px;
+  }
+  .place-list {
+    padding-left: 22px;
+  }
+  .place-link {
+    min-height: var(--touch-target);
+  }
   .search-btn {
     height: var(--touch-target);
   }

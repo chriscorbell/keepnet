@@ -1,0 +1,465 @@
+/* Home: machines, pinned folders and recent files, with quick look beside them. */
+.home {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.home-scroll {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.home-inner {
+  width: 100%;
+  max-width: 1100px;
+  padding: 24px 32px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+.home-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.home-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.home-section h2 {
+  font-size: 15px;
+}
+.home-more {
+  color: var(--text-dim);
+  font-size: 13px;
+}
+.home-more:hover {
+  color: var(--text);
+}
+.home-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  color: var(--text-dim);
+}
+.home-note.is-error {
+  color: var(--danger);
+}
+
+/* Machines */
+.home-machines {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+}
+.mcard {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 14px 14px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.mcard:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+.mcard.is-off .mcard-link,
+.mcard.is-off .mcard-os {
+  opacity: 0.65;
+}
+.mcard-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text);
+}
+.mcard-link:hover {
+  text-decoration: none;
+}
+/* The whole card is the link; the volume bars sit above it and go to their own folders. */
+.mcard-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.mcard-link:focus-visible {
+  outline: none;
+}
+.mcard-link:focus-visible::after {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mcard-icon {
+  flex: none;
+  color: var(--text-faint);
+}
+.mcard-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+}
+.mcard-status,
+.mcard-os {
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.mcard-os {
+  color: var(--text-faint);
+}
+.mcard .volume-list {
+  position: relative;
+  z-index: 1;
+  margin: 8px 0 0;
+  padding: 0;
+}
+.mcard .volume {
+  height: 22px;
+  font-size: 12px;
+}
+.mcard .volume-label {
+  width: 84px;
+}
+
+/* Pinned folders */
+.home-pins {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  height: 36px;
+  padding: 0 14px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev);
+  color: var(--text);
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  text-decoration: none;
+}
+.chip.is-off {
+  opacity: 0.65;
+}
+.chip svg {
+  flex: none;
+}
+.chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip-node {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+/* Recent files */
+.home-recent {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+}
+.rc {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background 100ms var(--ease), border-color 100ms var(--ease);
+}
+.rc:hover {
+  background: var(--bg-hover);
+}
+.rc.is-selected {
+  background: var(--accent-bg);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.rc-open {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: default;
+}
+.rc-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.rc-thumb {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  border-bottom: 1px solid var(--border);
+}
+.rc-thumb .thumb-img {
+  object-fit: cover;
+  border-radius: 0;
+}
+.rc-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px 2px;
+}
+.rc-name > svg {
+  flex: none;
+}
+.rc-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.rc-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 0;
+  padding: 0 12px 10px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.rc-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  color: var(--text-dim);
+}
+.rc-folder svg {
+  flex: none;
+}
+.rc-folder span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rc-folder:hover {
+  color: var(--accent);
+}
+.rc-when {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rc.is-dim .rc-thumb,
+.rc.is-dim .rc-name {
+  opacity: 0.55;
+}
+.rc-menu {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+}
+.rc-menu .menu-trigger {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
+  opacity: 0;
+  transition: opacity 100ms var(--ease), background var(--dur) var(--ease);
+}
+.rc:hover .menu-trigger,
+.rc:focus-within .menu-trigger,
+.rc.is-selected .menu-trigger,
+.rc-menu .menu-trigger[aria-expanded='true'] {
+  opacity: 1;
+}
+
+/* Touch: phones and any coarse pointer. */
+@media (max-width: 767px), (pointer: coarse) {
+  .chip {
+    height: var(--touch-target);
+  }
+  .mcard-link {
+    min-height: var(--touch-target);
+  }
+  .home-more {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--touch-target);
+    padding: 0 4px;
+    margin: -12px -4px;
+  }
+  .mcard .volume {
+    height: auto;
+    min-height: 32px;
+  }
+  .rc-menu .menu-trigger {
+    width: var(--touch-target);
+    height: var(--touch-target);
+    opacity: 1;
+    background: transparent;
+  }
+  .rc-folder {
+    min-height: 28px;
+  }
+}
+
+@media (max-width: 767px) {
+  .home-inner {
+    padding: 20px max(16px, var(--safe-right)) calc(72px + var(--safe-bottom)) max(16px, var(--safe-left));
+    gap: 24px;
+  }
+  /* A machine takes two lines on a phone, so the recent files aren't pushed off the screen:
+     name and status, then the first disk. */
+  .home-machines {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .mcard {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 12px;
+    padding: 4px 14px 10px;
+  }
+  .mcard-os {
+    display: none;
+  }
+  .mcard-status {
+    grid-column: 2;
+    grid-row: 1;
+    text-align: right;
+    max-width: 190px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mcard .volume-list {
+    grid-column: 1 / -1;
+    margin-top: 0;
+  }
+  .mcard .volume-list > li:nth-child(n + 2) {
+    display: none;
+  }
+  /* Recent files become rows: a small thumbnail, the name, where it is and when. */
+  .home-recent {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elev);
+    overflow: hidden;
+  }
+  .rc {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  .rc + .rc {
+    border-top: 1px solid var(--border);
+  }
+  .rc.is-selected {
+    background: var(--accent-bg);
+  }
+  .rc-open {
+    grid-column: 1;
+    grid-row: 1;
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 0 0 12px;
+    border-radius: 0;
+  }
+  .rc-thumb {
+    flex: none;
+    width: 44px;
+    height: 44px;
+    aspect-ratio: auto;
+    border: 0;
+    border-radius: var(--radius-sm);
+  }
+  .rc-thumb > svg {
+    width: 26px;
+    height: 26px;
+  }
+  .rc-name {
+    flex: 1;
+    padding: 0;
+  }
+  .rc-name > svg {
+    display: none;
+  }
+  .rc-title {
+    font-size: 14.5px;
+  }
+  .rc-foot {
+    grid-column: 1;
+    grid-row: 2;
+    padding: 0 0 10px 68px;
+  }
+  .rc-menu {
+    position: static;
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    align-self: center;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rc,
+  .mcard,
+  .chip,
+  .rc-menu .menu-trigger {
+    transition: none;
+  }
+}

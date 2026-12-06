@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_PREFS, resetPrefsForTest } from '../../app/prefs'
 import { resetPins } from '../library/pins'
 import { resetRecent } from '../library/recent'
 import { Sidebar } from './Sidebar'
@@ -17,16 +18,38 @@ let sessionInfo: { version: string; sourceUrl: string | undefined } = { version:
 vi.mock('../auth/session', () => ({ useSession: () => sessionInfo }))
 vi.mock('../auth/AccountMenu', () => ({ AccountMenu: () => <div /> }))
 vi.mock('../search/SearchProvider', () => ({ SearchButton: () => <button type="button">Search</button> }))
-vi.mock('./nodes', () => ({
-  useNodes: () => ({
-    nodes: [
-      { id: 'a', name: 'node-a', online: true, last_seen_ms: 0, revoked: false, volumes: [] },
-      { id: 'b', name: 'node-b', online: false, last_seen_ms: 0, revoked: false, volumes: [] },
+vi.mock('../browser/NewMenu', () => ({ NewButton: ({ variant }: { variant: string }) => <button type="button" data-variant={variant}>New</button> }))
+const volume = (mount_point: string, over: Record<string, unknown> = {}) => ({
+  mount_point,
+  label: mount_point,
+  fs_type: 'ext4',
+  total_bytes: 100,
+  free_bytes: 50,
+  used_bytes: 50,
+  removable: false,
+  read_only: false,
+  ...over,
+})
+const nodeList = [
+  {
+    id: 'a',
+    name: 'node-a',
+    online: true,
+    last_seen_ms: 0,
+    revoked: false,
+    volumes: [volume('/'), volume('/mnt/storage', { label: 'storage', fs_type: 'nfs4' })],
+    home_path: '/home/alice',
+    start_path: '/home/alice/files',
+    places: [
+      { name: 'Home', path: '/home/alice', kind: 'home' },
+      { name: 'Downloads', path: '/home/alice/Downloads', kind: 'downloads' },
+      { name: 'Media', path: '/home/alice/media', kind: 'custom' },
     ],
-    status: 'ready',
-    error: null,
-    refresh: () => undefined,
-  }),
+  },
+  { id: 'b', name: 'node-b', online: false, last_seen_ms: 0, revoked: false, volumes: [], home_path: null, start_path: null, places: [] },
+]
+vi.mock('./nodes', () => ({
+  useNodes: () => ({ nodes: nodeList, status: 'ready', error: null, refresh: () => undefined }),
 }))
 
 const json = (status: number, body: unknown) =>
@@ -37,6 +60,8 @@ let recent: unknown[]
 let deleted: string[]
 
 beforeEach(() => {
+  window.localStorage.clear()
+  resetPrefsForTest()
   sessionInfo = { version: '0.1.0', sourceUrl: undefined }
   dropTargets.length = 0
   dropState = 'idle'
@@ -111,9 +136,16 @@ describe('Sidebar library', () => {
   it('makes every node and every pin a drop target', async () => {
     mountSidebar()
     await screen.findByTestId('sidebar-pins')
-    expect(dropTargets).toContainEqual({ node: 'node-a', dir: '/' })
+    expect(dropTargets).toContainEqual({ node: 'node-a', dir: '/home/alice/files' })
     expect(dropTargets).toContainEqual({ node: 'node-b', dir: '/' })
     expect(dropTargets).toContainEqual({ node: 'node-a', dir: '/docs/taxes' })
+  })
+
+  it('makes every place a drop target too', async () => {
+    mountSidebar({ name: 'browse', node: 'node-a', path: '/home/alice' })
+    await screen.findByTestId('sidebar-pins')
+    expect(dropTargets).toContainEqual({ node: 'node-a', dir: '/home/alice/Downloads' })
+    expect(dropTargets).toContainEqual({ node: 'node-a', dir: '/mnt/storage' })
   })
 
   it('shows why a drop is refused as the title while it is invalid', async () => {
@@ -140,5 +172,73 @@ describe('Sidebar source link', () => {
     mountSidebar()
     expect(screen.getByTestId('source-line').textContent).toBe('Keepnet v0.1.0')
     expect(screen.queryByRole('link', { name: 'Source code' })).toBeNull()
+  })
+})
+
+describe('Sidebar machines and places', () => {
+  const placeLinks = () => within(screen.getByTestId('place-list')).getAllByRole('link')
+
+  it('puts the New button at the top and calls the section Machines', () => {
+    mountSidebar()
+    expect(screen.getByRole('button', { name: 'New' }).getAttribute('data-variant')).toBe('sidebar')
+    expect(screen.getByRole('heading', { name: 'Machines' })).toBeTruthy()
+  })
+
+  it('opens a machine at its start folder, or at its root when it has none', () => {
+    mountSidebar()
+    const [a, b] = screen.getAllByTestId('node-item')
+    expect(a!.getAttribute('href')).toBe('/n/node-a/home/alice/files')
+    expect(b!.getAttribute('href')).toBe('/n/node-b/')
+  })
+
+  it("lets the owner's own start folder win", () => {
+    resetPrefsForTest({ ...DEFAULT_PREFS, start_folders: { a: '/srv/data' } })
+    mountSidebar()
+    expect(screen.getAllByTestId('node-item')[0]!.getAttribute('href')).toBe('/n/node-a/srv/data')
+  })
+
+  it('lists the places of the open machine: its places, then volumes other than /, shares by their own icon', () => {
+    mountSidebar({ name: 'browse', node: 'node-a', path: '/home/alice/files' })
+    const links = placeLinks()
+    expect(links.map((l) => l.textContent)).toEqual(['Home', 'Downloads', 'Media', 'storage'])
+    expect(links.map((l) => l.getAttribute('href'))).toEqual(['/n/node-a/home/alice', '/n/node-a/home/alice/Downloads', '/n/node-a/home/alice/media', '/n/node-a/mnt/storage'])
+    expect(links.map((l) => l.getAttribute('data-place-kind'))).toEqual(['home', 'downloads', 'custom', 'share'])
+  })
+
+  it('marks the place that is open as current, and then not the machine', () => {
+    mountSidebar({ name: 'browse', node: 'node-a', path: '/home/alice/media' })
+    expect(placeLinks().filter((l) => l.getAttribute('aria-current') === 'page').map((l) => l.textContent)).toEqual(['Media'])
+    expect(screen.getAllByTestId('node-item')[0]!.getAttribute('aria-current')).toBeNull()
+  })
+
+  it('marks the machine as current in a folder that is not one of its places', () => {
+    mountSidebar({ name: 'browse', node: 'node-a', path: '/home/alice/files' })
+    expect(screen.getAllByTestId('node-item')[0]!.getAttribute('aria-current')).toBe('page')
+    expect(placeLinks().some((l) => l.getAttribute('aria-current') === 'page')).toBe(false)
+  })
+
+  it('keeps other machines collapsed until they are opened, and remembers what the owner chose', () => {
+    const first = mountSidebar({ name: 'browse', node: 'node-a', path: '/' })
+    // node-b has nothing to expand.
+    expect(screen.getAllByTestId('node-chevron')).toHaveLength(1)
+    const chevron = screen.getByRole('button', { name: 'Collapse places on node-a' })
+    expect(chevron.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.click(chevron)
+    expect(screen.queryByTestId('place-list')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Expand places on node-a' }).getAttribute('aria-expanded')).toBe('false')
+    first.unmount()
+
+    // A later visit starts the way the owner left it, even on the machine's own page.
+    mountSidebar({ name: 'browse', node: 'node-a', path: '/' })
+    expect(screen.queryByTestId('place-list')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Expand places on node-a' }))
+    expect(placeLinks()).toHaveLength(4)
+  })
+
+  it('shows no places for a machine that is not open', () => {
+    mountSidebar({ name: 'home' })
+    expect(screen.queryByTestId('place-list')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Expand places on node-a' }))
+    expect(placeLinks()).toHaveLength(4)
   })
 })

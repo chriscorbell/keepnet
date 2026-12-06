@@ -4,7 +4,29 @@
   height: 100dvh;
 }
 
+.content {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* The header above the pages on screens big enough for the sidebar: the search field. */
+.topbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 56px;
+  padding: 0 24px;
+  background: var(--bg);
+}
+.topbar:empty {
+  height: 12px;
+}
+
 .main {
+  flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -37,37 +59,6 @@
   display: grid;
   place-items: center;
   min-height: 160px;
-}
-
-.node-cards {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 12px;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-}
-.node-card {
-  border: 1px solid var(--border);
-  background: var(--bg-elev);
-  border-radius: var(--radius);
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.node-card a {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  min-height: 28px;
-  color: var(--text);
-}
-@media (max-width: 767px), (pointer: coarse) {
-  .node-card a {
-    min-height: var(--touch-target);
-  }
 }
 
 @media (max-width: 767px) {

@@ -1,5 +1,7 @@
-import { Activity, Folder, Settings2, Sun, Moon, Trash2, Layers, X } from 'lucide-react'
+import { Activity, ChevronRight, Folder, Settings2, Sun, Moon, Trash2, Layers, X } from 'lucide-react'
+import { useCallback, useId, useState } from 'react'
 import { browseHref } from '../../api/urls'
+import { usePrefs } from '../../app/prefs'
 import { useTheme } from '../../app/theme'
 import { formatRelative } from '../../app/format'
 import { parentPath } from '../../app/paths'
@@ -11,40 +13,106 @@ import { AccountMenu } from '../auth/AccountMenu'
 import { useSession } from '../auth/session'
 import { SourceLink } from '../auth/SourceLink'
 import { CategoryIcon } from '../browser/icons'
+import { NewButton } from '../browser/NewMenu'
 import { useDropTarget } from '../fileops/dnd'
 import { usePins } from '../library/pins'
 import { useRecent } from '../library/recent'
 import { SearchButton } from '../search/SearchProvider'
+import { readExpanded, writeExpanded } from './expanded'
 import { useNodes } from './nodes'
+import { PLACE_ICONS, placeAt, placesOf, type PlaceLink } from './places'
+import { startPathOf } from './startFolder'
 import { VolumeBars } from './VolumeBars'
 import './sidebar.css'
 
 const RECENT_IN_SIDEBAR = 6
 
-/** A node in the list; also a drop target for items dragged from a folder on the same node. */
-function NodeItem({ n, active, now }: { n: NodeSummary; active: boolean; now: number }) {
-  const drop = useDropTarget({ node: n.name, dir: '/' })
+/** A place under a machine: a link to its folder, and a drop target like the machine itself. */
+function PlaceItem({ node, place, current }: { node: string; place: PlaceLink; current: boolean }) {
+  const drop = useDropTarget({ node, dir: place.path })
+  const Icon = PLACE_ICONS[place.kind]
   return (
-    <li className={n.online ? '' : 'is-offline'}>
+    <li>
       <Link
-        href={browseHref(n.name, '/')}
-        className={`node-item${drop.state === 'idle' ? '' : ` is-drop-${drop.state}`}`}
-        data-testid="node-item"
-        data-node={n.name}
-        data-online={n.online ? 'true' : 'false'}
-        aria-current={active ? 'page' : undefined}
-        title={drop.state === 'invalid' ? (drop.reason ?? undefined) : undefined}
+        href={browseHref(node, place.path)}
+        className={`side-link place-link${drop.state === 'idle' ? '' : ` is-drop-${drop.state}`}`}
+        data-testid="place-item"
+        data-place-kind={place.kind}
+        aria-current={current ? 'page' : undefined}
+        title={drop.state === 'invalid' ? (drop.reason ?? undefined) : place.path}
         {...drop.handlers}
       >
-        <span className={`dot ${n.online ? 'is-online' : ''}`} role="img" aria-label={n.online ? 'Online' : 'Offline'} />
-        <span className="node-name">{n.name}</span>
-        {!n.online && (
-          <span className="node-seen" title={n.revoked ? 'Credential revoked' : undefined}>
-            {n.revoked ? 'revoked' : formatRelative(n.last_seen_ms, now)}
-          </span>
-        )}
+        <Icon size={16} aria-hidden="true" />
+        <span className="side-link-name">{place.name}</span>
       </Link>
+    </li>
+  )
+}
+
+interface NodeItemProps {
+  n: NodeSummary
+  /** The folder on screen when it is on this node, else null. */
+  openPath: string | null
+  now: number
+  expanded: boolean
+  onToggle: (name: string, expanded: boolean) => void
+}
+
+/** A machine in the list (it opens at its start folder; also a drop target for items dragged from a folder on the same node) with its places beneath. */
+function NodeItem({ n, openPath, now, expanded, onToggle }: NodeItemProps) {
+  const prefs = usePrefs()
+  const start = startPathOf(n, prefs)
+  const drop = useDropTarget({ node: n.name, dir: start })
+  const listId = useId()
+  const places = placesOf(n)
+  const active = openPath !== null
+  // The machine is the current item unless the folder on screen is one of its places.
+  const current = active && (places.length === 0 || !placeAt(places, openPath))
+  return (
+    <li className={n.online ? '' : 'is-offline'}>
+      <div className="node-row">
+        {places.length > 0 ? (
+          <button
+            type="button"
+            className={`node-chevron${expanded ? ' is-open' : ''}`}
+            aria-expanded={expanded}
+            aria-controls={expanded ? listId : undefined}
+            aria-label={`${expanded ? 'Collapse' : 'Expand'} places on ${n.name}`}
+            data-testid="node-chevron"
+            onClick={() => onToggle(n.name, !expanded)}
+          >
+            <ChevronRight size={16} aria-hidden="true" />
+          </button>
+        ) : (
+          <span className="node-chevron-spacer" aria-hidden="true" />
+        )}
+        <Link
+          href={browseHref(n.name, start)}
+          className={`node-item${drop.state === 'idle' ? '' : ` is-drop-${drop.state}`}`}
+          data-testid="node-item"
+          data-node={n.name}
+          data-online={n.online ? 'true' : 'false'}
+          aria-current={current ? 'page' : undefined}
+          title={drop.state === 'invalid' ? (drop.reason ?? undefined) : undefined}
+          {...drop.handlers}
+        >
+          <span className={`dot ${n.online ? 'is-online' : ''}`} role="img" aria-label={n.online ? 'Online' : 'Offline'} />
+          <span className="node-name">{n.name}</span>
+          {!n.online && (
+            <span className="node-seen" title={n.revoked ? 'Credential revoked' : undefined}>
+              {n.revoked ? 'revoked' : formatRelative(n.last_seen_ms, now)}
+            </span>
+          )}
+        </Link>
+      </div>
       <VolumeBars node={n.name} volumes={n.volumes} />
+      {expanded && places.length > 0 && (
+        <ul id={listId} className="place-list" aria-label={`Places on ${n.name}`} data-testid="place-list" data-node={n.name}>
+          {places.map((p) => (
+            <PlaceItem key={p.path} node={n.name} place={p} current={openPath !== null && placeAt(places, openPath) === p} />
+          ))}
+        </ul>
+      )}
     </li>
   )
 }
@@ -77,7 +145,14 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
   const { nodes, status, error } = useNodes()
   const [theme, setTheme] = useTheme()
   const now = useNow()
-  const activeNode = route.name === 'browse' ? route.node : null
+  const [opened, setOpened] = useState(readExpanded)
+  const toggle = useCallback((name: string, open: boolean) => {
+    setOpened((prev) => {
+      const next = { ...prev, [name]: open }
+      writeExpanded(next)
+      return next
+    })
+  }, [])
   const { pins, unpin } = usePins()
   const recent = useRecent(RECENT_IN_SIDEBAR)
   const { version, sourceUrl } = useSession()
@@ -94,20 +169,31 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
         </button>
       </div>
 
+      <div className="side-new">
+        <NewButton variant="sidebar" />
+      </div>
+
       <SearchButton className="search-btn" />
 
       <div className="side-scroll">
-        <h2 className="side-heading">Nodes</h2>
-        {status === 'loading' && <p className="side-note">Loading nodes…</p>}
+        <h2 className="side-heading">Machines</h2>
+        {status === 'loading' && <p className="side-note">Loading machines…</p>}
         {status === 'error' && <p className="side-note is-error">{error}</p>}
         {status === 'ready' && nodes.length === 0 && (
           <p className="side-note">
-            No nodes yet. <Link href="/admin">Add one</Link> to get started.
+            No machines yet. <Link href="/admin">Add one</Link> to get started.
           </p>
         )}
         <ul className="node-list">
           {nodes.map((n) => (
-            <NodeItem key={n.id} n={n} active={activeNode === n.name} now={now} />
+            <NodeItem
+              key={n.id}
+              n={n}
+              openPath={route.name === 'browse' && route.node === n.name ? route.path : null}
+              now={now}
+              expanded={opened[n.name] ?? (route.name === 'browse' && route.node === n.name)}
+              onToggle={toggle}
+            />
           ))}
         </ul>
 
