@@ -904,6 +904,11 @@
     top: 0;
     right: 0;
   }
+  /* Room under the last row so the floating transfers pill never sits on its actions button. */
+  .list-space,
+  .grid-space {
+    margin-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+  }
   .row,
   .list-head {
     grid-template-columns: minmax(0, 1fr) 96px 176px 104px var(--touch-target, 44px);
