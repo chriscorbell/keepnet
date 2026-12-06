@@ -351,7 +351,7 @@ progress, about once a second while anything is unfinished.
 | `GET /api/v1/transfers` | Every unfinished job, every failed job (it still holds its partial copy until it is retried, cancelled or removed) and the newest 100 done or cancelled ones, newest first. The hub keeps at most 200 finished jobs; beyond that the oldest are forgotten, and a failed one first has its partial copy removed from the destination. |
 | `POST /api/v1/transfers` | Start one: `{kind: "copy" \| "move", source_node, sources, dest_node, dest_dir, conflict}` (201 with the job). Both nodes must be online (503 `node_offline`) and support transfers (501 `unsupported`); within one node use `/nodes/<node>/copy` and `/move`. Every path must be listed once and none may be inside another listed path (400 `invalid_request`). |
 | `GET` / `DELETE /api/v1/transfers/<id>` | One job; forget a finished one (409 while unfinished). |
-| `POST /api/v1/transfers/<id>/cancel`, `/pause`, `/resume`, `/retry` | Cancel (removes partial data), pause and resume (from the last confirmed byte), retry what failed. |
+| `POST /api/v1/transfers/<id>/cancel`, `/pause`, `/resume`, `/retry` | Cancel (removes partial data), pause and resume (from the last confirmed byte), retry what failed. Each answers 409 when the job's state doesn't allow it, including a job that finished while it was being stopped. |
 | `POST /api/v1/transfers/<id>/resolve` | Answer conflicts: `{answers: [{source, conflict}]}` with `replace`, `keep_both` or `skip`. |
 | `POST /api/v1/transfers/clear` | Forget every finished job. |
 
