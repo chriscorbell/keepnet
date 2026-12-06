@@ -663,10 +663,26 @@ fn walk_tree(root: &str, emit: &mut dyn FnMut(Vec<TreeEntry>) -> bool) -> Result
             }
             continue;
         };
+        let rel = join_rel(&level.rel, text);
         if names::is_internal_name(text) {
+            // Keepnet's own folders and stages can't be copied (the agent
+            // refuses those names). Report them as something that is never
+            // copied, so the hub counts them as left out and a move keeps
+            // its source instead of trashing what was never copied.
+            let entry = TreeEntry {
+                rel,
+                kind: EntryKind::Other,
+                size: 0,
+                mtime_ms: None,
+                mode: None,
+                is_symlink: false,
+                error: None,
+            };
+            if !push(entry, &mut buffer) {
+                return Ok(false);
+            }
             continue;
         }
-        let rel = join_rel(&level.rel, text);
         let child = level.native.join(&name);
         let entry = match std::fs::symlink_metadata(&child) {
             Ok(meta) => enter(child, rel.clone(), tree_entry(&rel, &meta), &mut stack),

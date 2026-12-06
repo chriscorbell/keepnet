@@ -678,7 +678,7 @@ fn a_tree_walk_is_pre_order_and_never_follows_links() {
     symlink(&outside, root.join("link-dir")).unwrap();
     symlink(root.join("top.txt"), root.join("link-file")).unwrap();
     symlink(root.join("nowhere"), root.join("dangling")).unwrap();
-    // Keepnet's own names never show up.
+    // Keepnet's own names show up as things that are never copied.
     std::fs::write(root.join(".keepnet-partial-abc"), b"p").unwrap();
     std::fs::create_dir(root.join(".keepnet-trash")).unwrap();
     std::fs::write(root.join("a/.KEEPNET-PARTIAL-x"), b"p").unwrap();
@@ -693,7 +693,10 @@ fn a_tree_walk_is_pre_order_and_never_follows_links() {
     use EntryKind::{Dir, File, Other};
     let expected: Vec<(&str, EntryKind)> = vec![
         ("", Dir),
+        (".keepnet-partial-abc", Other),
+        (".keepnet-trash", Other),
         ("a", Dir),
+        ("a/.KEEPNET-PARTIAL-x", Other),
         ("a/one.txt", File),
         ("a/two.txt", File),
         ("b", Dir),
@@ -715,6 +718,17 @@ fn a_tree_walk_is_pre_order_and_never_follows_links() {
     for link in ["dangling", "link-dir", "link-file"] {
         let e = by(link);
         assert!(e.is_symlink && e.size == 0 && e.error.is_none(), "{link}");
+    }
+    for internal in [
+        ".keepnet-partial-abc",
+        ".keepnet-trash",
+        "a/.KEEPNET-PARTIAL-x",
+    ] {
+        let e = by(internal);
+        assert!(
+            !e.is_symlink && e.size == 0 && e.error.is_none(),
+            "{internal}"
+        );
     }
     assert!(!by("top.txt").is_symlink);
     assert_eq!(by("top.txt").size, 4);

@@ -32,6 +32,14 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 /// catches a stalled connection.
 pub const PULL_IDLE: Duration = Duration::from_secs(60);
 
+/// How long a copy between nodes may wait for the *first* byte of a pull.
+/// The hub only starts feeding the destination once the source has rehashed
+/// what the destination already holds, and that rehash of a huge file can
+/// take far longer than [`PULL_IDLE`]. The wait is still bounded by the
+/// connection to the hub (a hub that goes away cancels the request), and by
+/// the hub itself, which ends the pull as soon as the source fails.
+pub const PULL_FIRST_BYTE: Duration = Duration::from_secs(6 * 60 * 60);
+
 /// Serializes requests that touch the same upload id.
 #[derive(Default)]
 pub struct UploadLocks {
@@ -85,12 +93,16 @@ impl Drop for UploadGuard {
 }
 
 /// How the agent fetches bytes from the hub.
+#[derive(Clone, Copy)]
 pub struct Puller<'a> {
     pub http: &'a reqwest::Client,
     pub endpoints: &'a HubEndpoints,
     pub credential: &'a str,
-    /// See [`PULL_IDLE`].
+    /// See [`PULL_IDLE`]: the longest silence between two pieces of a pull.
     pub idle: Duration,
+    /// How long the first piece may take (`None`: the same as `idle`). See
+    /// [`PULL_FIRST_BYTE`].
+    pub first_byte: Option<Duration>,
 }
 
 impl<'a> Puller<'a> {
@@ -104,6 +116,16 @@ impl<'a> Puller<'a> {
             endpoints,
             credential,
             idle: PULL_IDLE,
+            first_byte: None,
+        }
+    }
+
+    /// The same puller, with the long first-byte wait copies between nodes
+    /// need (unless one was set already).
+    pub fn for_copy(&self) -> Puller<'a> {
+        Puller {
+            first_byte: Some(self.first_byte.unwrap_or(PULL_FIRST_BYTE)),
+            ..*self
         }
     }
 }
@@ -388,15 +410,19 @@ async fn stream_into(
         return Err(ErrorBody::new(ErrorCode::Io, what));
     }
     let mut body = response.bytes_stream();
+    let mut first = true;
     while *received < length {
-        let next = tokio::time::timeout(pull.idle, body.next())
-            .await
-            .map_err(|_| {
-                ErrorBody::new(
-                    ErrorCode::Timeout,
-                    "the hub stopped sending bytes for too long",
-                )
-            })?;
+        let wait = if std::mem::take(&mut first) {
+            pull.first_byte.unwrap_or(pull.idle)
+        } else {
+            pull.idle
+        };
+        let next = tokio::time::timeout(wait, body.next()).await.map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::Timeout,
+                "the hub stopped sending bytes for too long",
+            )
+        })?;
         let Some(bytes) = next else { break };
         let bytes = bytes.map_err(io)?;
         let take = usize::try_from(length - *received).map_or(bytes.len(), |n| n.min(bytes.len()));

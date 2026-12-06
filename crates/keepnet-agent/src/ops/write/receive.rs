@@ -211,6 +211,79 @@ fn is_link(native: &Path) -> bool {
     std::fs::symlink_metadata(native).is_ok_and(|m| m.file_type().is_symlink())
 }
 
+/// Opens a file of the stage for reading and writing. `ReceiveMeta` and
+/// `ReceiveFinish` may already have copied the source's permissions onto it
+/// (a read-only file, a folder without write access), so a refusal is met by
+/// giving the owner write access back, once: the next `ReceiveMeta` or
+/// `ReceiveFinish` sets the real mode again.
+fn open_stage_file(native: &Path, create: bool) -> io::Result<std::fs::File> {
+    match open_partial(native, create) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && make_owner_writable(native) => {
+            open_partial(native, create)
+        }
+        other => other,
+    }
+}
+
+/// Gives the owner write access to `native` (or, if it doesn't exist yet,
+/// to the folder it would be created in). Whether anything changed.
+#[cfg(unix)]
+fn make_owner_writable(native: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let target = if std::fs::symlink_metadata(native).is_ok() {
+        native
+    } else if let Some(parent) = native.parent() {
+        parent
+    } else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    let owner = if meta.is_dir() { 0o700 } else { 0o200 };
+    let mode = meta.permissions().mode();
+    mode & owner != owner
+        && std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode | owner)).is_ok()
+}
+
+#[cfg(not(unix))]
+fn make_owner_writable(_native: &Path) -> bool {
+    false
+}
+
+/// Opens an existing file of the stage without needing write access (a
+/// read-only file can be hashed and fsynced all the same). Links and
+/// non-files are refused like in [`open_partial`].
+fn open_stage_readonly(native: &Path) -> io::Result<std::fs::File> {
+    if is_link(native) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the partial file is a symlink",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Windows can only flush a file that is open for writing.
+    #[cfg(windows)]
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(native)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the partial file isn't a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// `ReceiveOpen`. Also returns the topmost folder it had to create.
 async fn open(
     ctx: &Arc<WriteCtx>,
@@ -227,6 +300,9 @@ async fn open(
         return Err(invalid("only files and folders can be received"));
     }
     let _lock = ctx.uploads.acquire(receive_id).await;
+    // Whatever queued behind another request on this stage may be a request
+    // the hub gave up on meanwhile.
+    work.check()?;
     let (ctx, id, wire) = (ctx.clone(), receive_id.to_string(), wire.to_string());
     blocking(move || {
         let stage = Stage::of(&ctx, &id, &wire)?;
@@ -257,7 +333,7 @@ async fn open(
                 0
             }
             _ => {
-                let file = open_partial(&stage.native, true)
+                let file = open_stage_file(&stage.native, true)
                     .map_err(|e| partial_error(&e, &target.wire))?;
                 let len = file
                     .metadata()
@@ -303,6 +379,7 @@ async fn mkdir(
     check_id(receive_id)?;
     work.check()?;
     let _lock = ctx.uploads.acquire(receive_id).await;
+    work.check()?;
     let (ctx, id, wire, rel) = (
         ctx.clone(),
         receive_id.to_string(),
@@ -353,6 +430,9 @@ async fn chunk(
 ) -> Result<WriteResponse, ErrorBody> {
     check_id(receive_id)?;
     work.check()?;
+    // The hub starts feeding this pull only once the source has rehashed
+    // its part of the file too: don't give up on the first byte early.
+    let pull = &pull.for_copy();
     // `length: 0` pulls nothing, so it needs no transfer.
     let url = if length > 0 {
         Some(pull_url(pull.endpoints, transfer_id)?)
@@ -360,6 +440,9 @@ async fn chunk(
         None
     };
     let _lock = ctx.uploads.acquire(receive_id).await;
+    // A request the hub cancelled while it waited for the lock (say, behind
+    // a `ReceiveAbort`) must not run: it would build a stage again.
+    work.check()?;
     let (ctx, id, wire, rel, w) = (
         ctx.clone(),
         receive_id.to_string(),
@@ -374,7 +457,20 @@ async fn chunk(
         if !rel.is_empty() {
             stage.require_dir()?;
         }
-        let mut file = open_partial(&native, true).map_err(|e| partial_error(&e, &shown))?;
+        // Only a file inside a folder is created here; a file item's stage
+        // exists since `ReceiveOpen` (one that is gone stays gone).
+        let mut file = if length == 0 {
+            match open_stage_readonly(&native) {
+                // An empty file of a folder item is made right here.
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !rel.is_empty() => {
+                    open_stage_file(&native, true)
+                }
+                other => other,
+            }
+        } else {
+            open_stage_file(&native, !rel.is_empty())
+        }
+        .map_err(|e| partial_error(&e, &shown))?;
         let len = file.metadata().map_err(|e| io_error(&e, &shown))?.len();
         if len != offset {
             return Err(ErrorBody::new(
@@ -385,6 +481,11 @@ async fn chunk(
         w.set_total(offset.saturating_add(length));
         let mut hasher = blake3::Hasher::new();
         hash_prefix(&mut file, offset, &mut hasher, &w, &shown, ErrorCode::Io)?;
+        if length == 0 {
+            // Nothing is appended, but the digest tells the hub the bytes
+            // are there: make sure they are on disk.
+            file.sync_all().map_err(|e| io_error(&e, &shown))?;
+        }
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| io_error(&e, &shown))?;
         Ok((file, hasher, shown))
@@ -529,7 +630,7 @@ async fn discard(
         if rel.is_empty() {
             // A file item's stage goes back to nothing; a folder has no
             // single file to discard.
-            return match open_partial(&native, false) {
+            return match open_stage_file(&native, false) {
                 Ok(file) => file
                     .set_len(0)
                     .map(|()| WriteResponse::Ack)
@@ -570,6 +671,7 @@ async fn finish(
     check_id(receive_id)?;
     work.check()?;
     let _lock = ctx.uploads.acquire(receive_id).await;
+    work.check()?;
     let (ctx, id, wire, work) = (
         ctx.clone(),
         receive_id.to_string(),
@@ -587,8 +689,25 @@ async fn finish(
         if is_link(&stage.native) {
             return Err(invalid("the receive stage is a link"));
         }
-        let held =
-            std::fs::symlink_metadata(&stage.native).map_err(|e| io_error(&e, &target.wire))?;
+        let held = match std::fs::symlink_metadata(&stage.native) {
+            Ok(held) => held,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A finish the agent already carried out (the reply was
+                // lost, or the hub crashed before it wrote the result down)
+                // finds the stage gone: answer with the copy it made.
+                return match finished_copy(&ctx, target, size, mtime_ms, conflict_mode, &work)? {
+                    Some(entry) => Ok(WriteResponse::Done { entry }),
+                    None => Err(ErrorBody::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "the receive stage for {} is gone and no finished copy was found",
+                            target.wire
+                        ),
+                    )),
+                };
+            }
+            Err(e) => return Err(io_error(&e, &target.wire)),
+        };
         let is_dir = held.is_dir();
         if is_dir {
             // The files were synced as they arrived; make the folders'
@@ -603,10 +722,13 @@ async fn finish(
                     held.len()
                 )));
             }
-            apply_meta(&stage.native, mtime_ms, mode, &target.wire)?;
-            open_partial(&stage.native, false)
+            // Sync first: the permissions that follow may take away the
+            // write access a reopened file would need (and the sync needs
+            // none). Setting the mtime doesn't change the data.
+            open_stage_readonly(&stage.native)
                 .and_then(|f| f.sync_all())
                 .map_err(|e| partial_error(&e, &target.wire))?;
+            apply_meta(&stage.native, mtime_ms, mode, &target.wire)?;
         } else {
             return Err(invalid(format!("{} isn't a file or a folder", target.wire)));
         }
@@ -639,6 +761,70 @@ async fn finish(
         ))
     })
     .await
+}
+
+/// How many numbered names `keep_both` could have used that
+/// [`finished_copy`] looks at.
+const REPLAY_NUMBERED: u32 = 1_000;
+
+/// The item a `ReceiveFinish` already put in place, found again after its
+/// stage is gone: the target name, and for `keep_both` the numbered names
+/// the agent would have picked. It must look like what the request
+/// describes: a file of `size` bytes, or (size 0) a folder or empty file,
+/// with the request's mtime. Without an mtime only a file with bytes can be
+/// told apart from an unrelated item, so nothing else matches.
+fn finished_copy(
+    ctx: &WriteCtx,
+    target: &Checked,
+    size: u64,
+    mtime_ms: Option<i64>,
+    conflict_mode: ConflictMode,
+    work: &Work,
+) -> Result<Option<keepnet_proto::FileEntry>, ErrorBody> {
+    if mtime_ms.is_none() && size == 0 {
+        return Ok(None);
+    }
+    let matches = |entry: &keepnet_proto::FileEntry| {
+        let shape = match entry.kind {
+            EntryKind::File => entry.size == size,
+            EntryKind::Dir => size == 0,
+            _ => false,
+        };
+        shape && mtime_ms.is_none_or(|ms| entry.mtime_ms == Some(ms))
+    };
+    let look = |checked: &Checked| -> Result<Option<keepnet_proto::FileEntry>, ErrorBody> {
+        match std::fs::symlink_metadata(&checked.native) {
+            Ok(_) => {
+                let entry = entry_for(&checked.native, &checked.wire)?;
+                Ok(matches(&entry).then_some(entry))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_error(&e, &checked.wire)),
+        }
+    };
+    if let Some(entry) = look(target)? {
+        return Ok(Some(entry));
+    }
+    if conflict_mode != ConflictMode::KeepBoth {
+        return Ok(None);
+    }
+    let name = path::file_name(&target.wire);
+    let parent = path::parent(&target.wire).unwrap_or("/");
+    // A folder keeps its whole name when numbered; a file doesn't.
+    let kinds: &[bool] = if size == 0 { &[false, true] } else { &[false] };
+    for n in 1..=REPLAY_NUMBERED {
+        work.check()?;
+        for &is_dir in kinds {
+            let wire = path::join(parent, &names::numbered_name(name, n, is_dir));
+            let Ok(checked) = ctx.guard.check(&wire) else {
+                continue;
+            };
+            if let Some(entry) = look(&checked)? {
+                return Ok(Some(entry));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// fsyncs every folder of the stage (not the files: they were synced when

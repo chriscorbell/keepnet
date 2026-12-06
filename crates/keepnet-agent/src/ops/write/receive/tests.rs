@@ -24,6 +24,9 @@ struct Env {
     hub: FakeHub,
     http: reqwest::Client,
     endpoints: HubEndpoints,
+    /// Overrides the first-byte limit of a copy's pulls (milliseconds, 0:
+    /// the default).
+    first_byte_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Env {
@@ -61,6 +64,7 @@ impl Env {
             hub,
             http: crate::tls::http_client(crate::tls::client_config(None).unwrap()).unwrap(),
             endpoints,
+            first_byte_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -95,6 +99,9 @@ impl Env {
     ) -> (Result<WriteResponse, ErrorBody>, Vec<String>) {
         let mut pull = Puller::new(&self.http, &self.endpoints, CRED);
         pull.idle = Duration::from_millis(300);
+        pull.first_byte = Some(self.first_byte_ms.load(std::sync::atomic::Ordering::SeqCst))
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis);
         run(&self.ctx, &pull, req, work).await
     }
 
@@ -1072,4 +1079,403 @@ async fn a_chunk_counts_rehashed_and_received_bytes_as_progress() {
         (work.bytes_done(), work.bytes_total()),
         (200_000, Some(200_000))
     );
+}
+
+// --- Read-only modes ----------------------------------------------------------
+
+#[tokio::test]
+async fn a_file_with_a_read_only_mode_finishes() {
+    let env = Env::new().await;
+    for (name, mode) in [("ro.txt", 0o444), ("owner-ro.txt", 0o400)] {
+        env.open(name, EntryKind::File, 5, ConflictMode::Ask)
+            .await
+            .unwrap();
+        env.hub.offer("t", Offer::Bytes(b"hello".to_vec()));
+        hashed(env.chunk(name, "", "t", 0, 5).await);
+        let entry = done(
+            env.finish_with(
+                name,
+                5,
+                Some(1_000_000_000_000),
+                Some(mode),
+                ConflictMode::Ask,
+            )
+            .await,
+        );
+        assert_eq!(entry.mtime_ms, Some(1_000_000_000_000));
+        let meta = std::fs::metadata(env.root.join(name)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, mode, "{name}");
+        assert_eq!(std::fs::read(env.root.join(name)).unwrap(), b"hello");
+        assert!(env.stages_in(&env.root).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_stage_survives_a_conflict_and_resumes() {
+    let env = Env::new().await;
+    env.open("a.txt", EntryKind::File, 3, ConflictMode::Ask)
+        .await
+        .unwrap();
+    env.hub.offer("t", Offer::Bytes(b"new".to_vec()));
+    hashed(env.chunk("a.txt", "", "t", 0, 3).await);
+    std::fs::write(env.root.join("a.txt"), b"someone else").unwrap();
+    // The finish stamps the mode, then finds the name taken.
+    match env
+        .finish_with("a.txt", 3, None, Some(0o444), ConflictMode::Ask)
+        .await
+        .unwrap()
+    {
+        WriteResponse::Conflict { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        std::fs::metadata(env.stage("a.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o444
+    );
+    // The hub opens the stage again with the answer: it holds all 3 bytes.
+    assert_eq!(
+        state(
+            env.open("a.txt", EntryKind::File, 3, ConflictMode::Replace)
+                .await
+        ),
+        3
+    );
+    let entry = done(
+        env.finish_with("a.txt", 3, None, Some(0o444), ConflictMode::Replace)
+            .await,
+    );
+    assert_eq!(entry.size, 3);
+    assert_eq!(std::fs::read(env.root.join("a.txt")).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn read_only_files_in_a_folder_item_can_be_hashed_and_resumed_after_meta() {
+    let env = Env::new().await;
+    let data = bytes(10_000);
+    env.open("dir", EntryKind::Dir, 0, ConflictMode::Ask)
+        .await
+        .unwrap();
+    env.hub.offer("a", Offer::Bytes(data[..4_000].to_vec()));
+    hashed(env.chunk("dir", "ro.bin", "a", 0, 4_000).await);
+    // Meta lands (a verified file), then the hub asks again after a restart.
+    ack(env.meta("dir", "ro.bin", None, Some(0o444)).await);
+    // A zero-length chunk only hashes (and syncs) what is there.
+    let (off, digest) = hashed(env.chunk("dir", "ro.bin", "", 4_000, 0).await);
+    assert_eq!((off, digest), (4_000, digest_of(&data[..4_000])));
+    // More bytes append to it even though its mode says read-only.
+    env.hub.offer("b", Offer::Bytes(data[4_000..].to_vec()));
+    let (off, digest) = hashed(env.chunk("dir", "ro.bin", "b", 4_000, 6_000).await);
+    assert_eq!((off, digest), (10_000, digest_of(&data)));
+    ack(env.meta("dir", "ro.bin", None, Some(0o400)).await);
+    // A complete read-only file in a read-only folder hashes too.
+    ack(env.meta("dir", "", None, Some(0o555)).await);
+    let (off, digest) = hashed(env.chunk("dir", "ro.bin", "", 10_000, 0).await);
+    assert_eq!((off, digest), (10_000, digest_of(&data)));
+    done(
+        env.finish_with("dir", 0, None, Some(0o555), ConflictMode::Ask)
+            .await,
+    );
+    let meta = std::fs::metadata(env.root.join("dir/ro.bin")).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o400);
+    assert_eq!(std::fs::read(env.root.join("dir/ro.bin")).unwrap(), data);
+    // Leave something the temp dir cleanup can remove.
+    std::fs::set_permissions(env.root.join("dir"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn a_new_file_can_be_created_in_a_folder_stamped_read_only() {
+    let env = Env::new().await;
+    env.open("dir", EntryKind::Dir, 0, ConflictMode::Ask)
+        .await
+        .unwrap();
+    ack(env.mkdir("dir", "sub").await);
+    ack(env.meta("dir", "sub", None, Some(0o555)).await);
+    env.hub.offer("t", Offer::Bytes(b"late".to_vec()));
+    hashed(env.chunk("dir", "sub/late.txt", "t", 0, 4).await);
+    ack(env.meta("dir", "sub", None, Some(0o555)).await);
+    done(env.finish("dir", 0, ConflictMode::Ask).await);
+    assert_eq!(
+        std::fs::read(env.root.join("dir/sub/late.txt")).unwrap(),
+        b"late"
+    );
+    std::fs::set_permissions(
+        env.root.join("dir/sub"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+}
+
+// --- Finishing twice ----------------------------------------------------------
+
+#[tokio::test]
+async fn finishing_twice_answers_with_the_copy_that_is_in_place() {
+    let env = Env::new().await;
+    for mode in [
+        ConflictMode::Ask,
+        ConflictMode::Replace,
+        ConflictMode::Skip,
+        ConflictMode::KeepBoth,
+    ] {
+        let name = format!("{mode:?}.txt");
+        env.open(&name, EntryKind::File, 4, mode).await.unwrap();
+        env.hub.offer("t", Offer::Bytes(b"data".to_vec()));
+        hashed(env.chunk(&name, "", "t", 0, 4).await);
+        let first = done(
+            env.finish_with(&name, 4, Some(1_500_000_000_000), Some(0o644), mode)
+                .await,
+        );
+        // The stage is gone; the reply was lost and the hub asks again.
+        let second = done(
+            env.finish_with(&name, 4, Some(1_500_000_000_000), Some(0o644), mode)
+                .await,
+        );
+        assert_eq!(first.path, second.path, "{mode:?}");
+        assert_eq!(second.size, 4);
+        assert!(env.stages_in(&env.root).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_keep_both_finish_finds_the_numbered_copy() {
+    let env = Env::new().await;
+    std::fs::write(env.root.join("a.txt"), b"old!").unwrap();
+    std::fs::write(env.root.join("a (1).txt"), b"older").unwrap();
+    env.open("a.txt", EntryKind::File, 4, ConflictMode::KeepBoth)
+        .await
+        .unwrap();
+    env.hub.offer("t", Offer::Bytes(b"data".to_vec()));
+    hashed(env.chunk("a.txt", "", "t", 0, 4).await);
+    let first = done(
+        env.finish_with(
+            "a.txt",
+            4,
+            Some(1_500_000_000_000),
+            None,
+            ConflictMode::KeepBoth,
+        )
+        .await,
+    );
+    assert_eq!(first.name, "a (2).txt");
+    let second = done(
+        env.finish_with(
+            "a.txt",
+            4,
+            Some(1_500_000_000_000),
+            None,
+            ConflictMode::KeepBoth,
+        )
+        .await,
+    );
+    assert_eq!(second.name, "a (2).txt");
+    // Nothing new was made.
+    assert!(!env.root.join("a (3).txt").exists());
+}
+
+#[tokio::test]
+async fn a_replayed_folder_finish_finds_the_folder() {
+    let env = Env::new().await;
+    env.open("photos", EntryKind::Dir, 0, ConflictMode::Ask)
+        .await
+        .unwrap();
+    env.hub.offer("t", Offer::Bytes(b"x".to_vec()));
+    hashed(env.chunk("photos", "x", "t", 0, 1).await);
+    let first = done(
+        env.finish_with(
+            "photos",
+            0,
+            Some(1_400_000_000_000),
+            None,
+            ConflictMode::Replace,
+        )
+        .await,
+    );
+    let second = done(
+        env.finish_with(
+            "photos",
+            0,
+            Some(1_400_000_000_000),
+            None,
+            ConflictMode::Replace,
+        )
+        .await,
+    );
+    assert_eq!(first.path, second.path);
+    assert_eq!(second.kind, EntryKind::Dir);
+}
+
+#[tokio::test]
+async fn a_finish_without_a_stage_or_a_matching_copy_is_not_found() {
+    let env = Env::new().await;
+    // Something else with the name: other size, other mtime.
+    std::fs::write(env.root.join("f.txt"), b"other").unwrap();
+    let err = env
+        .finish_with(
+            "f.txt",
+            4,
+            Some(1_500_000_000_000),
+            None,
+            ConflictMode::Replace,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+    assert!(err.message.contains("stage"), "{}", err.message);
+    // Same size but another mtime.
+    std::fs::write(env.root.join("g.txt"), b"data").unwrap();
+    assert_eq!(
+        code(
+            env.finish_with("g.txt", 4, Some(1), None, ConflictMode::Ask)
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+    // With nothing to tell it apart, an existing empty name doesn't count.
+    std::fs::write(env.root.join("e.txt"), b"").unwrap();
+    assert_eq!(
+        code(env.finish("e.txt", 0, ConflictMode::Ask).await),
+        ErrorCode::NotFound
+    );
+    // And a keep_both finish never claims an unrelated numbered name.
+    assert_eq!(
+        code(
+            env.finish_with("zzz", 4, Some(5), None, ConflictMode::KeepBoth)
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+}
+
+// --- Cancelled requests ---------------------------------------------------------
+
+#[tokio::test]
+async fn a_cancelled_chunk_that_waited_for_the_lock_creates_nothing() {
+    let env = Env::new().await;
+    // A file item that was aborted: the late chunk neither runs (cancelled
+    // while it waited) nor brings the stage back (not cancelled at all).
+    env.open("f", EntryKind::File, 5, ConflictMode::Ask)
+        .await
+        .unwrap();
+    env.hub.offer("t", Offer::Bytes(b"hello".to_vec()));
+    let held = env.ctx.uploads.acquire(RID).await;
+    let work = Work::new();
+    let late = env.run_with(
+        WriteRequest::ReceiveChunk {
+            receive_id: RID.into(),
+            path: env.wire("f"),
+            rel: String::new(),
+            transfer_id: "t".into(),
+            offset: 0,
+            length: 5,
+        },
+        &work,
+    );
+    let release = async {
+        work.cancel();
+        drop(held);
+    };
+    let (r, ()) = tokio::join!(late, release);
+    assert_eq!(code(r.0), ErrorCode::Cancelled);
+    assert_eq!(
+        env.hub.hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing was pulled"
+    );
+    env.abort("f").await.unwrap();
+    assert!(env.stages_in(&env.root).is_empty());
+    // The same chunk, not cancelled, after the abort: still no stage.
+    assert_eq!(
+        code(env.chunk("f", "", "t", 0, 5).await),
+        ErrorCode::NotFound
+    );
+    assert!(env.stages_in(&env.root).is_empty());
+    // A zero-length one neither.
+    assert_eq!(
+        code(env.chunk("f", "", "", 0, 0).await),
+        ErrorCode::NotFound
+    );
+    assert!(env.stages_in(&env.root).is_empty());
+}
+
+// --- A slow first byte --------------------------------------------------------
+
+#[tokio::test]
+async fn the_first_byte_may_take_far_longer_than_the_idle_limit() {
+    let env = Env::new().await;
+    let data = bytes(50_000);
+    env.open("f", EntryKind::File, 50_000, ConflictMode::Ask)
+        .await
+        .unwrap();
+    // The hub keeps the request open for 3 idle limits before the source's
+    // bytes start to flow (a long rehash on the other side).
+    env.hub.offer(
+        "a",
+        Offer::Late(Duration::from_millis(900), data[..20_000].to_vec()),
+    );
+    assert_eq!(
+        hashed(env.chunk("f", "", "a", 0, 20_000).await),
+        (20_000, digest_of(&data[..20_000]))
+    );
+    // Resuming rehashes the part that is there, then waits for the rest.
+    env.hub.offer(
+        "b",
+        Offer::Late(Duration::from_millis(900), data[20_000..].to_vec()),
+    );
+    assert_eq!(
+        hashed(env.chunk("f", "", "b", 20_000, 30_000).await),
+        (50_000, digest_of(&data))
+    );
+}
+
+#[tokio::test]
+async fn a_pull_that_stalls_between_bytes_still_times_out() {
+    let env = Env::new().await;
+    env.open("f", EntryKind::File, 10, ConflictMode::Ask)
+        .await
+        .unwrap();
+    env.hub.offer("s", Offer::Stall(b"abc".to_vec()));
+    assert_eq!(
+        code(env.chunk("f", "", "s", 0, 10).await),
+        ErrorCode::Timeout
+    );
+    // The bytes that arrived stay.
+    assert_eq!(state(env.status("f", "").await), 3);
+}
+
+#[tokio::test]
+async fn a_hub_that_never_sends_the_first_byte_times_out_in_the_end() {
+    let env = Env::new().await;
+    env.first_byte_ms
+        .store(400, std::sync::atomic::Ordering::SeqCst);
+    env.open("f", EntryKind::File, 10, ConflictMode::Ask)
+        .await
+        .unwrap();
+    env.hub
+        .offer("late", Offer::Late(Duration::from_secs(5), b"abc".to_vec()));
+    assert_eq!(
+        code(env.chunk("f", "", "late", 0, 10).await),
+        ErrorCode::Timeout
+    );
+}
+
+#[tokio::test]
+async fn an_empty_file_of_a_folder_item_is_created_by_its_zero_length_chunk() {
+    let env = Env::new().await;
+    env.open("dir", EntryKind::Dir, 0, ConflictMode::Ask)
+        .await
+        .unwrap();
+    let (off, digest) = hashed(env.chunk("dir", "zero.bin", "", 0, 0).await);
+    assert_eq!((off, digest), (0, digest_of(b"")));
+    assert_eq!(state(env.status("dir", "zero.bin").await), 0);
+    // Still no file out of thin air for a file item that was aborted, and
+    // none below a folder that doesn't exist.
+    assert_eq!(
+        code(env.chunk("dir", "missing/zero.bin", "", 0, 0).await),
+        ErrorCode::NotFound
+    );
+    done(env.finish("dir", 0, ConflictMode::Ask).await);
+    assert!(env.root.join("dir/zero.bin").is_file());
 }

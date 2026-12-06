@@ -26,6 +26,9 @@ pub(crate) enum Offer {
     Break(Vec<u8>),
     /// The bytes, then silence.
     Stall(Vec<u8>),
+    /// Silence for a while (the hub's source is still rehashing), then the
+    /// bytes and the end of the body.
+    Late(Duration, Vec<u8>),
     /// 410: the hub no longer has it.
     Gone,
 }
@@ -78,6 +81,13 @@ async fn pull_handler(
                 Err(std::io::Error::other("connection broke"))
             });
             Response::new(Body::from_stream(first.chain(breakage)))
+        }
+        Some(Offer::Late(wait, b)) => {
+            let late = stream::once(async move {
+                tokio::time::sleep(wait).await;
+                Ok::<_, std::io::Error>(Bytes::from(b))
+            });
+            Response::new(Body::from_stream(late))
         }
         Some(Offer::Stall(b)) => {
             let first = stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(b))]);
