@@ -1,6 +1,6 @@
 // Sums the gzip size of the JavaScript that dist/index.html loads up front
 // (the entry module script plus modulepreload links) and fails above the limit.
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
@@ -33,13 +33,20 @@ if (files.size === 0) {
 }
 
 let total = 0
+const unpacked = []
 for (const file of [...files].sort()) {
   const rel = file.replace(/^\//, '')
   const gz = gzipSync(readFileSync(join(dist, rel)), { level: 9 }).length
   total += gz
+  // The build writes <file>.gz next to each script (see vite.config.ts) and the hub sends it as is.
+  if (!existsSync(join(dist, `${rel}.gz`))) unpacked.push(rel)
   console.log(`${(gz / 1024).toFixed(1).padStart(7)} KiB  ${rel}`)
 }
 console.log(`${(total / 1024).toFixed(1).padStart(7)} KiB  initial JS total (gzip), limit ${LIMIT_BYTES / 1024} KiB`)
+if (unpacked.length > 0) {
+  console.error(`No precompressed .gz next to: ${unpacked.join(', ')} (the precompress plugin in vite.config.ts).`)
+  process.exit(1)
+}
 if (total > LIMIT_BYTES) {
   console.error('Initial JS is over the size limit.')
   process.exit(1)

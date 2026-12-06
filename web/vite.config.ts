@@ -1,7 +1,8 @@
 import react from '@vitejs/plugin-react'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import type { Plugin } from 'vite'
 import { defineConfig } from 'vitest/config'
 
@@ -38,11 +39,39 @@ function pdfjsFallbacks(): Plugin {
   }
 }
 
+/**
+ * Writes a gzip copy (`file.js.gz`) next to every text file in the build, so the hub can send it as
+ * is instead of compressing the 400 kB entry script on every cold load.
+ */
+function precompress(): Plugin {
+  let outDir = ''
+  const walk = (dir: string): string[] =>
+    readdirSync(dir).flatMap((name) => {
+      const full = join(dir, name)
+      return statSync(full).isDirectory() ? walk(full) : [full]
+    })
+  return {
+    name: 'keepnet-precompress',
+    apply: 'build',
+    configResolved(config) {
+      outDir = join(config.root, config.build.outDir)
+    },
+    closeBundle() {
+      for (const file of walk(outDir)) {
+        if (!/\.(js|mjs|css|html|svg|json|txt|webmanifest)$/.test(file)) continue
+        const data = readFileSync(file)
+        if (data.length < 1024) continue
+        writeFileSync(`${file}.gz`, gzipSync(data, { level: 9 }))
+      }
+    },
+  }
+}
+
 const webPort = Number(process.env.KEEPNET_WEB_PORT ?? 47173)
 const hubUrl = process.env.KEEPNET_HUB_URL ?? 'http://127.0.0.1:47340'
 
 export default defineConfig({
-  plugins: [react(), pdfjsFallbacks()],
+  plugins: [react(), pdfjsFallbacks(), precompress()],
   server: {
     host: '127.0.0.1',
     port: webPort,

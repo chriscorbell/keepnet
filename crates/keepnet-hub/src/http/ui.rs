@@ -8,7 +8,8 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use keepnet_proto::ErrorCode;
 use std::path::{Path, PathBuf};
-use tower::ServiceExt;
+use tower::{Layer, ServiceExt};
+use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 const UI_CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -78,16 +79,23 @@ pub async fn fallback(State(state): State<Shared>, req: Request) -> Response {
     resp
 }
 
+/// Serves a file from the UI folder, gzip-compressed when the browser accepts
+/// it: a `<file>.gz` next to the file (the web build writes them) is sent as
+/// is, anything else is compressed on the fly. Without this the 420 KB entry
+/// script would go over the wire at its full size.
 async fn serve(dir: &Path, req: Request, is_asset: bool) -> Response {
+    let files = ServeDir::new(dir).precompressed_gzip();
     let result = if is_asset {
         // A missing hashed asset is a real 404, not the app shell.
-        ServeDir::new(dir)
+        CompressionLayer::new()
+            .layer(files)
             .oneshot(req)
             .await
             .map(|r| r.map(Body::new))
     } else {
-        ServeDir::new(dir)
-            .fallback(ServeFile::new(dir.join("index.html")))
+        let shell = ServeFile::new(dir.join("index.html")).precompressed_gzip();
+        CompressionLayer::new()
+            .layer(files.fallback(shell))
             .oneshot(req)
             .await
             .map(|r| r.map(Body::new))
@@ -140,5 +148,58 @@ mod tests {
         add_security_headers(&mut r, false);
         assert_eq!(r.headers()[header::CACHE_CONTROL], "no-cache");
         assert_eq!(r.headers()[header::REFERRER_POLICY], "same-origin");
+    }
+
+    fn get(path: &str, gzip: bool) -> Request {
+        let mut b = Request::builder().uri(path);
+        if gzip {
+            b = b.header(header::ACCEPT_ENCODING, "gzip");
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    async fn body(r: Response) -> Vec<u8> {
+        axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn the_ui_is_gzipped_for_browsers_that_accept_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        let script = "console.log('keepnet');\n".repeat(400);
+        std::fs::write(dir.path().join("assets/app-abc123.js"), &script).unwrap();
+        std::fs::write(dir.path().join("index.html"), script.replace("log", "info")).unwrap();
+
+        // Compressed on the fly.
+        let r = serve(dir.path(), get("/assets/app-abc123.js", true), true).await;
+        assert_eq!(r.headers()[header::CONTENT_ENCODING], "gzip");
+        let packed = body(r).await;
+        assert_eq!(&packed[..2], &[0x1f, 0x8b]);
+        assert!(packed.len() < script.len() / 5);
+        // The app shell too.
+        let r = serve(dir.path(), get("/n/node-a/x", true), false).await;
+        assert_eq!(r.headers()[header::CONTENT_ENCODING], "gzip");
+
+        // Not asked for: the file as it is.
+        let r = serve(dir.path(), get("/assets/app-abc123.js", false), true).await;
+        assert!(r.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(body(r).await, script.as_bytes());
+
+        // A precompressed sibling is sent untouched.
+        std::fs::write(
+            dir.path().join("assets/app-abc123.js.gz"),
+            b"\x1f\x8bprepacked",
+        )
+        .unwrap();
+        let r = serve(dir.path(), get("/assets/app-abc123.js", true), true).await;
+        assert_eq!(r.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(body(r).await, b"\x1f\x8bprepacked");
+
+        // A missing asset stays a 404.
+        let r = serve(dir.path(), get("/assets/nope.js", true), true).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 }
