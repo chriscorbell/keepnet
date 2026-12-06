@@ -2,8 +2,10 @@ import { useMemo } from 'react'
 import { ApiError, describeError } from '../../api/client'
 import { baseName, joinPath, parentPath } from '../../app/paths'
 import { confirmDiscardEdits, editWithin } from '../../app/unsaved'
-import type { ErrorBody, FileEntry, ItemResult } from '../../proto/generated'
+import type { ErrorBody, FileEntry, ItemResult, NodeSummary } from '../../proto/generated'
+import { getKnownNodes } from '../nodes/nodes'
 import type { TransferStore } from '../transfers/types'
+import { createTransfer } from '../transfers/server'
 import { useTransfers } from '../transfers/TransferProvider'
 import * as api from './api'
 import { clearClipboard, getClipboard, pasteDecision } from './clipboard'
@@ -19,9 +21,17 @@ import { useConfirm, useConflictResolver, useNotices } from './FileOpsProvider'
  * also reject (with an ApiError) so inline editors can stay open.
  */
 export interface FileOps {
-  /** Pastes the clipboard into `target` (cut = move, then clears the clipboard). */
+  /**
+   * Pastes the clipboard into `target` (cut = move, then clears the clipboard). Into another node
+   * the hub does it: a verified copy, or a verified move for a cut.
+   */
   paste(target: { node: string; dir: string }): Promise<void>
-  transfer(op: 'copy' | 'move', node: string, entries: readonly FileEntry[], destDir: string): Promise<void>
+  /**
+   * Copies or moves `entries` (on `node`) into `destDir`, on `destNode` (default: the same node).
+   * Within a node this runs here, with a job in the panel; between nodes it starts a hub job
+   * (the panel shows it through the hub's job list).
+   */
+  transfer(op: 'copy' | 'move', node: string, entries: readonly FileEntry[], destDir: string, destNode?: string): Promise<void>
   /** Sends to the trash; offers permanent deletion for items that can't be trashed. */
   trash(node: string, entries: readonly FileEntry[]): Promise<void>
   mkdir(node: string, dir: string, name: string): Promise<FileEntry>
@@ -33,6 +43,8 @@ export interface FileOpsDeps {
   resolver: ConflictResolver
   notices: { error(message: string): void; info(message: string): void }
   confirm: (q: { title: string; body: string; confirmLabel: string; danger?: boolean }) => Promise<boolean>
+  /** The nodes as last listed (offline, capabilities), for checks before a paste goes to the hub. */
+  nodes?: () => readonly NodeSummary[]
 }
 
 const quote = (name: string) => `“${name}”`
@@ -89,6 +101,7 @@ async function inBatches(
 
 export function createFileOps(deps: FileOpsDeps): FileOps {
   const { store, resolver, notices, confirm } = deps
+  const nodesNow = deps.nodes ?? (() => [])
 
   /** Copies or moves with a job in the transfer panel. `ok` is false when anything failed or the user cancelled. */
   async function runTransfer(
@@ -210,19 +223,59 @@ export function createFileOps(deps: FileOpsDeps): FileOps {
     return { ok: failures.length === 0 && !outcome.cancelled && !userCancelled }
   }
 
-  async function transfer(op: 'copy' | 'move', node: string, entries: readonly FileEntry[], destDir: string): Promise<void> {
-    await runTransfer(op, node, entries, destDir)
+  /**
+   * Starts a copy or move between two nodes on the hub. The job lives there (it keeps going when
+   * this tab closes) and shows up in the panel with the hub's job list; conflicts are asked about
+   * by `ServerConflicts`. `ok` is true once the hub took the job.
+   */
+  async function runHubTransfer(
+    op: 'copy' | 'move',
+    node: string,
+    entries: readonly FileEntry[],
+    destNode: string,
+    destDir: string,
+  ): Promise<{ ok: boolean }> {
+    if (entries.length === 0) return { ok: true }
+    if (op === 'move' && editWithin(node, entries) && !(await confirmDiscardEdits())) return { ok: false }
+    try {
+      await createTransfer({
+        kind: op,
+        source_node: node,
+        sources: entries.map((e) => e.path),
+        dest_node: destNode,
+        dest_dir: destDir,
+        conflict: 'ask',
+      })
+      return { ok: true }
+    } catch (e) {
+      notices.error(`Couldn't start ${op === 'copy' ? 'copying' : 'moving'} ${itemsLabel(entries)} to ${destNode}. ${describeError(e)}`)
+      return { ok: false }
+    }
+  }
+
+  async function transfer(
+    op: 'copy' | 'move',
+    node: string,
+    entries: readonly FileEntry[],
+    destDir: string,
+    destNode: string = node,
+  ): Promise<void> {
+    if (destNode !== node) await runHubTransfer(op, node, entries, destNode, destDir)
+    else await runTransfer(op, node, entries, destDir)
   }
 
   async function paste(target: { node: string; dir: string }): Promise<void> {
     const clip = getClipboard()
-    const decision = pasteDecision(clip, target)
+    const decision = pasteDecision(clip, target, nodesNow())
     if (!decision.ok || !clip) {
       notices.info(decision.ok ? 'Nothing to paste.' : decision.reason)
       return
     }
-    const { ok } = await runTransfer(decision.op, clip.node, clip.items, target.dir)
-    // A cut that went through is spent; one that didn't stays so the user can try again.
+    const { ok } =
+      clip.node === target.node
+        ? await runTransfer(decision.op, clip.node, clip.items, target.dir)
+        : await runHubTransfer(decision.op, clip.node, clip.items, target.node, target.dir)
+    // A cut that went through (or that the hub took) is spent; one that didn't stays so the user can try again.
     if (ok && clip.mode === 'cut' && getClipboard() === clip) clearClipboard()
   }
 
@@ -300,5 +353,5 @@ export function useFileOps(): FileOps {
   const resolver = useConflictResolver()
   const notices = useNotices()
   const confirm = useConfirm()
-  return useMemo(() => createFileOps({ store, resolver, notices, confirm }), [store, resolver, notices, confirm])
+  return useMemo(() => createFileOps({ store, resolver, notices, confirm, nodes: getKnownNodes }), [store, resolver, notices, confirm])
 }

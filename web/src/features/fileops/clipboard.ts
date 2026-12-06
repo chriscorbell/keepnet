@@ -1,5 +1,6 @@
 import { useMemo, useSyncExternalStore } from 'react'
-import type { FileEntry } from '../../proto/generated'
+import type { FileEntry, NodeSummary } from '../../proto/generated'
+import { crossNodeBlockReason } from './permissions'
 
 export interface ClipboardState {
   mode: 'copy' | 'cut'
@@ -16,15 +17,33 @@ export function isInsideOrSame(dir: string, folder: string): boolean {
   return dir === folder || dir === base || dir.startsWith(`${base}/`)
 }
 
-/** Whether the clipboard can be pasted into `target`, and as what. Cross-node pastes arrive in a later version. */
-export function pasteDecision(clip: ClipboardState | null, target: { node: string; dir: string }): PasteDecision {
+/**
+ * Whether the clipboard can be pasted into `target`, and as what. Within a node a copy copies
+ * and a cut moves; across nodes (`nodes` says what each can do) a copy is a verified copy and a
+ * cut a verified move, both run by the hub.
+ */
+export function pasteDecision(
+  clip: ClipboardState | null,
+  target: { node: string; dir: string },
+  nodes: readonly NodeSummary[],
+): PasteDecision {
   if (!clip || clip.items.length === 0) return { ok: false, reason: 'Nothing to paste.' }
-  if (clip.node !== target.node) return { ok: false, reason: 'Copying between nodes arrives in a later version.' }
+  const op = clip.mode === 'cut' ? 'move' : 'copy'
+  if (clip.node !== target.node) {
+    const reason = crossNodeBlockReason(
+      nodes.find((n) => n.name === clip.node),
+      nodes.find((n) => n.name === target.node),
+      target.dir,
+      clip.items,
+      op,
+    )
+    return reason ? { ok: false, reason } : { ok: true, op }
+  }
   if (clip.items.some((e) => e.kind === 'dir' && isInsideOrSame(target.dir, e.path))) {
     return { ok: false, reason: "A folder can't be pasted into itself." }
   }
   if (clip.mode === 'cut' && target.dir === clip.sourceDir) return { ok: false, reason: "They're already in this folder." }
-  return { ok: true, op: clip.mode === 'cut' ? 'move' : 'copy' }
+  return { ok: true, op }
 }
 
 export interface Clipboard {

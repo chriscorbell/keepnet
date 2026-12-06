@@ -126,3 +126,45 @@
     animation: none;
   }
 }
+
+/* The hint that follows the pointer during a drag */
+.drop-chip {
+  position: fixed;
+  z-index: 130;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  line-height: 1.35;
+  pointer-events: none;
+  animation: drop-chip-in 120ms var(--ease);
+}
+.drop-chip-text {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.drop-chip-hint {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.drop-chip.is-invalid {
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+}
+.drop-chip.is-invalid .drop-chip-text {
+  color: var(--danger);
+}
+@keyframes drop-chip-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .drop-chip {
+    animation: none;
+  }
+}

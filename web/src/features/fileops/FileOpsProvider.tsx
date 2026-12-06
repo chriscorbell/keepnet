@@ -2,8 +2,10 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { setDiscardAsker } from '../../app/unsaved'
 import { ConfirmDialog, type ConfirmQuestion } from './ConfirmDialog'
 import { ConflictDialog } from './ConflictDialog'
+import { DropChip } from './DropChip'
 import type { ConflictChoice, ConflictInfo, ConflictResolver } from './conflictTypes'
 import { NoticeStack, type Notice } from './Notices'
+import { ServerConflicts } from './ServerConflicts'
 
 type Confirm = (q: ConfirmQuestion) => Promise<boolean>
 type Notices = { error(message: string): void; info(message: string): void }
@@ -30,7 +32,7 @@ const Ctx = createContext<Value>(fallback)
 const MAX_NOTICES = 4
 let nextId = 1
 
-/** Mounts the conflict dialog, the confirm dialog and the notices; inside TransferProvider. */
+/** Mounts the conflict dialog, the confirm dialog, the notices, the drag hint and the hub-job conflict questions; inside TransferProvider. */
 export function FileOpsProvider({ children }: { children: ReactNode }) {
   // One dialog at a time: later questions wait in line.
   const [queue, setQueue] = useState<Pending[]>([])
@@ -87,6 +89,8 @@ export function FileOpsProvider({ children }: { children: ReactNode }) {
   return (
     <Ctx.Provider value={value}>
       {children}
+      <ServerConflicts />
+      <DropChip />
       {current?.kind === 'conflict' && (
         <ConflictDialog
           key={current.id}

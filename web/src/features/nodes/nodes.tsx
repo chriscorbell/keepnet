@@ -21,12 +21,30 @@ export function useNodes(): NodesValue {
   return value
 }
 
+const NO_NODES: readonly NodeSummary[] = []
+
+/** The known nodes, or none outside a NodesProvider (for code that only needs them for cross-node checks). */
+export function useNodeList(): readonly NodeSummary[] {
+  return use(NodesContext)?.nodes ?? NO_NODES
+}
+
+let known: readonly NodeSummary[] = NO_NODES
+
+/** The node list as last polled, for code that isn't a component (file operations checking a paste). */
+export function getKnownNodes(): readonly NodeSummary[] {
+  return known
+}
+
 /** Polls the node list every 5 s, pausing while the tab is hidden. */
 export function NodesProvider({ children }: { children: ReactNode }) {
   const [nodes, setNodes] = useState<NodeSummary[]>([])
   const [status, setStatus] = useState<NodesValue['status']>('loading')
   const [error, setError] = useState<string | null>(null)
   const [tick, setTick] = useState(0)
+
+  useEffect(() => {
+    known = nodes
+  }, [nodes])
 
   useEffect(() => {
     let timer: number | undefined

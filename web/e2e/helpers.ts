@@ -68,3 +68,14 @@ export async function signedIn(page: Page): Promise<void> {
   await apiLogin(page.request);
   await waitForNodes(page.request);
 }
+
+/** Pins a folder through the API (the sidebar then lists it, and it takes drops). Returns the pin's id. */
+export async function pinFolder(request: APIRequestContext, node: string, wirePath: string): Promise<number> {
+  const res = await request.post("/api/v1/pins", { headers: CSRF, data: { node, path: wirePath } });
+  expect(res.status(), await res.text()).toBeLessThan(300);
+  return ((await res.json()) as { id: number }).id;
+}
+
+export async function unpin(request: APIRequestContext, id: number): Promise<void> {
+  await request.delete(`/api/v1/pins/${id}`, { headers: CSRF });
+}

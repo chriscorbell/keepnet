@@ -79,6 +79,7 @@ export function mockHub(over: (path: string) => Partial<PreviewInfo> | null = ()
       if (u === '/api/v1/previews/capabilities') return json(200, caps)
       if (u === '/api/v1/recent') return new Response(null, { status: 204 })
       if (u === '/api/v1/pins') return json(200, { pins: [] })
+      if (u === '/api/v1/transfers') return json(200, { jobs: [] })
       if (u.includes('/preview/info?')) {
         const path = decodeURIComponent(u.split('path=')[1]!)
         hub.infoRequests.push({ path, signal: init?.signal ?? undefined })

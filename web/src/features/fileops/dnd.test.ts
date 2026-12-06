@@ -6,6 +6,7 @@ import {
   getInternalDrag,
   INTERNAL_DRAG_MIME,
   isCopyModifier,
+  isMoveModifier,
   isInternalDrag,
   startInternalDrag,
   type DropFacts,
@@ -17,9 +18,12 @@ const docs = folder('docs', {}, '/srv/src')
 const facts = (extra: Partial<DropFacts> = {}): DropFacts => ({
   drag: { node: 'node-a', sourceDir: '/srv/src', entries: [a] },
   target: { node: 'node-a', dir: '/srv/dest' },
+  transferBlock: null,
   targetBlock: null,
   sourceBlock: null,
   copy: false,
+  move: false,
+  mac: false,
   ...extra,
 })
 
@@ -30,14 +34,13 @@ describe('decideDrop', () => {
   })
 
   it('accepts a move into another folder on the same node', () => {
-    expect(decideDrop(facts())).toEqual({ state: 'valid' })
+    expect(decideDrop(facts())).toEqual({ state: 'valid', op: 'move', label: 'Move to dest', hint: 'Hold Ctrl to copy' })
   })
 
-  it('refuses another node with the reason', () => {
-    expect(decideDrop(facts({ target: { node: 'node-b', dir: '/x' } }))).toEqual({
-      state: 'invalid',
-      reason: 'Moving between nodes arrives in a later version.',
-    })
+  it('copies within a node with the copy modifier, and names the key per OS', () => {
+    expect(decideDrop(facts({ copy: true }))).toEqual({ state: 'valid', op: 'copy', label: 'Copy to dest', hint: null })
+    expect(decideDrop(facts({ mac: true }))).toMatchObject({ op: 'move', hint: 'Hold ⌥ to copy' })
+    expect(decideDrop(facts({ target: { node: 'node-a', dir: '/' } }))).toMatchObject({ label: 'Move to node-a' })
   })
 
   it("shows nothing when dropping into the folder the items are already in", () => {
@@ -54,7 +57,43 @@ describe('decideDrop', () => {
   it('shows why a read-only target refuses, and blocks moves (not copies) out of a read-only source', () => {
     expect(decideDrop(facts({ targetBlock: 'node-a is offline.' }))).toEqual({ state: 'invalid', reason: 'node-a is offline.' })
     expect(decideDrop(facts({ sourceBlock: '/srv/src is read-only.' })).state).toBe('invalid')
-    expect(decideDrop(facts({ sourceBlock: '/srv/src is read-only.', copy: true }))).toEqual({ state: 'valid' })
+    expect(decideDrop(facts({ sourceBlock: '/srv/src is read-only.', copy: true })).state).toBe('valid')
+  })
+})
+
+describe('decideDrop between nodes', () => {
+  const across = (extra: Partial<DropFacts> = {}) => facts({ target: { node: 'node-b', dir: '/srv/dest' }, ...extra })
+
+  it('copies by default, with the hint for the move key (⌘ on macOS, Shift elsewhere)', () => {
+    expect(decideDrop(across())).toEqual({ state: 'valid', op: 'copy', label: 'Copy to node-b', hint: 'Hold Shift to move' })
+    expect(decideDrop(across({ mac: true }))).toEqual({ state: 'valid', op: 'copy', label: 'Copy to node-b', hint: 'Hold ⌘ to move' })
+  })
+
+  it('moves while the move modifier is held, and then needs no hint', () => {
+    expect(decideDrop(across({ move: true }))).toEqual({ state: 'valid', op: 'move', label: 'Move to node-b', hint: null })
+    expect(decideDrop(across({ move: true, mac: true }))).toMatchObject({ op: 'move' })
+  })
+
+  it("ignores the within-node copy modifier and doesn't treat the same path as a no-op", () => {
+    expect(decideDrop(across({ copy: true, target: { node: 'node-b', dir: '/srv/src' } }))).toMatchObject({ op: 'copy' })
+  })
+
+  it('refuses with the plain reason when a node is offline or too old', () => {
+    expect(decideDrop(across({ transferBlock: 'node-b is offline.' }))).toEqual({ state: 'invalid', reason: 'node-b is offline.' })
+    expect(decideDrop(across({ transferBlock: "The agent on node-b can't copy between nodes. Update it." }))).toEqual({
+      state: 'invalid',
+      reason: "The agent on node-b can't copy between nodes. Update it.",
+    })
+  })
+
+  it('refuses a target that is read-only or not writable', () => {
+    expect(decideDrop(across({ targetBlock: '/srv/dest is read-only in node-b\'s agent config.' })).state).toBe('invalid')
+  })
+
+  it("blocks a move (not a copy) out of a source that can't be changed", () => {
+    const sourceBlock = '/srv/src is read-only in node-a\'s agent config.'
+    expect(decideDrop(across({ sourceBlock, move: true }))).toEqual({ state: 'invalid', reason: sourceBlock })
+    expect(decideDrop(across({ sourceBlock })).state).toBe('valid')
   })
 })
 
@@ -64,6 +103,15 @@ describe('isCopyModifier', () => {
     expect(isCopyModifier({ altKey: false, ctrlKey: true }, true)).toBe(false)
     expect(isCopyModifier({ altKey: false, ctrlKey: true }, false)).toBe(true)
     expect(isCopyModifier({ altKey: true, ctrlKey: false }, false)).toBe(false)
+  })
+})
+
+describe('isMoveModifier', () => {
+  it('uses Cmd on macOS and Shift elsewhere', () => {
+    expect(isMoveModifier({ metaKey: true, shiftKey: false }, true)).toBe(true)
+    expect(isMoveModifier({ metaKey: false, shiftKey: true }, true)).toBe(false)
+    expect(isMoveModifier({ metaKey: false, shiftKey: true }, false)).toBe(true)
+    expect(isMoveModifier({ metaKey: true, shiftKey: false }, false)).toBe(false)
   })
 })
 

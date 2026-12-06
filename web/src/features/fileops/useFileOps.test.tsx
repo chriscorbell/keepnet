@@ -3,17 +3,29 @@ import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../../api/client'
-import type { BatchResponse, ConflictMode, ItemResult } from '../../proto/generated'
+import type { BatchResponse, ConflictMode, ItemResult, NodeSummary, TransferJob } from '../../proto/generated'
 import { entry, folder } from '../browser/testData'
 import type { JobControls, JobInit, JobUpdate, TransferStore } from '../transfers/types'
 import * as api from './api'
 import { subscribeChanges, type Change } from './changes'
 import { clearClipboard, copyToClipboard, cutToClipboard, getClipboard } from './clipboard'
 import { registerUnsavedEdit } from '../../app/unsaved'
+import { createTransfer } from '../transfers/server'
 import { FileOpsProvider } from './FileOpsProvider'
+import { testNode } from './testNodes'
 import { useFileOps } from './useFileOps'
 
 vi.mock('./api')
+vi.mock('../transfers/server', () => ({
+  createTransfer: vi.fn(),
+  resolveTransfer: vi.fn(),
+  cancelTransfer: vi.fn(),
+  getServerJobs: () => [],
+  subscribeServerJobs: () => () => undefined,
+  refreshServerJobs: () => Promise.resolve(),
+}))
+let nodeList: NodeSummary[] = []
+vi.mock('../nodes/nodes', () => ({ getKnownNodes: () => nodeList }))
 
 interface FakeJob {
   init: JobInit
@@ -45,6 +57,7 @@ const changes: Change[] = []
 let unsubscribe: () => void
 
 beforeEach(() => {
+  nodeList = [testNode(), testNode({ id: 'id-b', name: 'node-b', hostname: 'node-b' })]
   jobs.length = 0
   changes.length = 0
   unsubscribe = subscribeChanges((c) => changes.push(c))
@@ -441,6 +454,103 @@ describe('notices', () => {
       expect(screen.queryByRole('alert')).toBeNull()
     } finally {
       vi.useRealTimers()
+    }
+  })
+})
+
+describe('between nodes', () => {
+  const hubJob = { id: 'job-1' } as TransferJob
+
+  it('hands a drop on another node to the hub, with no local job', async () => {
+    vi.mocked(createTransfer).mockResolvedValue(hubJob)
+    const ops = setup()
+    await act(() => ops.current.transfer('copy', 'node-a', [a, docs], '/srv/dest', 'node-b'))
+    expect(createTransfer).toHaveBeenCalledWith({
+      kind: 'copy',
+      source_node: 'node-a',
+      sources: [a.path, docs.path],
+      dest_node: 'node-b',
+      dest_dir: '/srv/dest',
+      conflict: 'ask',
+    })
+    expect(jobs).toHaveLength(0)
+    expect(api.copy).not.toHaveBeenCalled()
+    expect(api.move).not.toHaveBeenCalled()
+  })
+
+  it('starts a hub move for a move', async () => {
+    vi.mocked(createTransfer).mockResolvedValue(hubJob)
+    const ops = setup()
+    await act(() => ops.current.transfer('move', 'node-a', [a], '/srv/dest', 'node-b'))
+    expect(vi.mocked(createTransfer).mock.calls[0]![0]).toMatchObject({ kind: 'move', sources: [a.path], conflict: 'ask' })
+  })
+
+  it('keeps working on the same node when the destination node is the source node', async () => {
+    vi.mocked(api.copy).mockImplementation(async (_n, body) => batch(done(body.sources[0]!)))
+    const ops = setup()
+    await act(() => ops.current.transfer('copy', 'node-a', [a], '/srv/dest', 'node-a'))
+    expect(createTransfer).not.toHaveBeenCalled()
+    expect(api.copy).toHaveBeenCalled()
+  })
+
+  it("shows the hub's refusal as a notice", async () => {
+    vi.mocked(createTransfer).mockRejectedValue(new ApiError('node_offline', 503, 'node-b is offline'))
+    const ops = setup()
+    await act(() => ops.current.transfer('copy', 'node-a', [a], '/srv/dest', 'node-b'))
+    expect((await screen.findByRole('alert')).textContent).toContain("Couldn't start copying “a.txt” to node-b. That node is offline.")
+  })
+
+  it('pastes a copy into another node as a hub copy and keeps the clipboard', async () => {
+    vi.mocked(createTransfer).mockResolvedValue(hubJob)
+    copyToClipboard('node-a', '/srv/src', [a])
+    const ops = setup()
+    await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/dest' }))
+    expect(vi.mocked(createTransfer).mock.calls[0]![0]).toMatchObject({ kind: 'copy', source_node: 'node-a', dest_node: 'node-b', dest_dir: '/srv/dest' })
+    expect(getClipboard()).not.toBeNull()
+  })
+
+  it('pastes a cut into another node as a hub move and clears the clipboard', async () => {
+    vi.mocked(createTransfer).mockResolvedValue(hubJob)
+    cutToClipboard('node-a', '/srv/src', [a])
+    const ops = setup()
+    await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/dest' }))
+    expect(vi.mocked(createTransfer).mock.calls[0]![0]).toMatchObject({ kind: 'move', sources: [a.path] })
+    expect(getClipboard()).toBeNull()
+  })
+
+  it('keeps a cut the hub refused', async () => {
+    vi.mocked(createTransfer).mockRejectedValue(new ApiError('unsupported', 501, "The agent on node-b can't receive copies."))
+    cutToClipboard('node-a', '/srv/src', [a])
+    const ops = setup()
+    await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/dest' }))
+    expect(getClipboard()).not.toBeNull()
+  })
+
+  it("refuses to paste into a node that is offline or can't copy between nodes, without asking the hub", async () => {
+    nodeList = [testNode(), testNode({ id: 'id-b', name: 'node-b', online: false })]
+    copyToClipboard('node-a', '/srv/src', [a])
+    const ops = setup()
+    await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/dest' }))
+    expect(await screen.findByText('node-b is offline.')).toBeTruthy()
+    nodeList = [testNode(), testNode({ id: 'id-b', name: 'node-b', transfers: false })]
+    await act(() => ops.current.paste({ node: 'node-b', dir: '/srv/dest' }))
+    expect(createTransfer).not.toHaveBeenCalled()
+  })
+
+  it("asks before moving the file that is open with unsaved edits to another node", async () => {
+    vi.mocked(createTransfer).mockResolvedValue(hubJob)
+    const off = registerUnsavedEdit({ node: 'node-a', path: a.path, name: a.name })
+    try {
+      const ops = setup()
+      let finished: Promise<void>
+      act(() => {
+        finished = ops.current.transfer('move', 'node-a', [a], '/srv/dest', 'node-b')
+      })
+      await userEvent.setup().click(await screen.findByRole('button', { name: 'Discard changes' }))
+      await act(() => finished)
+      expect(createTransfer).toHaveBeenCalled()
+    } finally {
+      off()
     }
   })
 })

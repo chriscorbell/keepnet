@@ -1,8 +1,10 @@
-import { useEffect, useState, type DragEvent } from 'react'
+import { useEffect, useRef, useState, type DragEvent } from 'react'
+import { baseName } from '../../app/paths'
 import type { FileEntry } from '../../proto/generated'
 import { useNodes } from '../nodes/nodes'
 import { isInsideOrSame } from './clipboard'
-import { entryBlockReason, writeBlockReason } from './permissions'
+import { hideDropChip, resetDropChip, showDropChip } from './dropChip'
+import { entryBlockReason, transferBlockReason, writeBlockReason } from './permissions'
 import { useFileOps } from './useFileOps'
 
 /** Marks a drag that started on Keepnet items (alongside the DownloadURL drag-out data). */
@@ -33,6 +35,7 @@ export function startInternalDrag(dt: DataTransfer, node: string, sourceDir: str
 /** Call from dragend. */
 export function endInternalDrag(): void {
   currentDrag = null
+  resetDropChip()
   for (const l of [...endListeners]) l()
 }
 
@@ -54,23 +57,43 @@ export interface DropTargetProps {
   onDrop: (e: DragEvent) => void
 }
 
-export type DropDecision = { state: 'idle' } | { state: 'valid' } | { state: 'invalid'; reason: string }
+export type DropDecision =
+  | { state: 'idle' }
+  /** `label` and `hint` feed the chip next to the pointer ("Copy to node-b", "Hold ⌘ to move"). */
+  | { state: 'valid'; op: 'copy' | 'move'; label: string; hint: string | null }
+  | { state: 'invalid'; reason: string }
 
 export interface DropFacts {
   drag: Pick<InternalDrag, 'node' | 'sourceDir' | 'entries'> | null
   target: DropTarget | null
+  /** `transferBlockReason` of the two nodes: offline, or an agent that can't copy between nodes (only matters across nodes). */
+  transferBlock: string | null
   /** `writeBlockReason` for the target folder (null when writable). */
   targetBlock: string | null
   /** `entryBlockReason` of the first dragged item that can't be moved away (null when all can). */
   sourceBlock: string | null
-  /** The copy modifier is held. */
+  /** The copy modifier (Option on macOS, Ctrl elsewhere) is held. Within a node it turns the move into a copy. */
   copy: boolean
+  /** The move modifier (Cmd on macOS, Shift elsewhere) is held. Across nodes it turns the copy into a move. */
+  move: boolean
+  mac: boolean
 }
 
 /** What dropping the current drag on `target` would do. Pure, so it's easy to test. */
-export function decideDrop({ drag, target, targetBlock, sourceBlock, copy }: DropFacts): DropDecision {
+export function decideDrop({ drag, target, transferBlock, targetBlock, sourceBlock, copy, move, mac }: DropFacts): DropDecision {
   if (!drag || !target) return { state: 'idle' }
-  if (drag.node !== target.node) return { state: 'invalid', reason: 'Moving between nodes arrives in a later version.' }
+  if (drag.node !== target.node) {
+    // Across nodes the hub copies (verified) and a modifier makes it a move.
+    if (transferBlock) return { state: 'invalid', reason: transferBlock }
+    if (targetBlock) return { state: 'invalid', reason: targetBlock }
+    if (move && sourceBlock) return { state: 'invalid', reason: sourceBlock }
+    return {
+      state: 'valid',
+      op: move ? 'move' : 'copy',
+      label: `${move ? 'Move' : 'Copy'} to ${target.node}`,
+      hint: move ? null : `Hold ${moveKeyName(mac)} to move`,
+    }
+  }
   // Dropping where the items already are does nothing: no highlight.
   if (target.dir === drag.sourceDir) return { state: 'idle' }
   if (drag.entries.some((e) => e.kind === 'dir' && isInsideOrSame(target.dir, e.path))) {
@@ -78,13 +101,27 @@ export function decideDrop({ drag, target, targetBlock, sourceBlock, copy }: Dro
   }
   if (targetBlock) return { state: 'invalid', reason: targetBlock }
   if (!copy && sourceBlock) return { state: 'invalid', reason: sourceBlock }
-  return { state: 'valid' }
+  const where = baseName(target.dir) || target.node
+  return {
+    state: 'valid',
+    op: copy ? 'copy' : 'move',
+    label: `${copy ? 'Copy' : 'Move'} to ${where}`,
+    hint: copy ? null : `Hold ${copyKeyName(mac)} to copy`,
+  }
 }
 
 /** Alt/Option copies on macOS, Ctrl copies elsewhere. */
 export function isCopyModifier(e: { altKey: boolean; ctrlKey: boolean }, mac: boolean): boolean {
   return mac ? e.altKey : e.ctrlKey
 }
+
+/** Cmd moves on macOS, Shift moves elsewhere (a drag between nodes copies unless this is held). */
+export function isMoveModifier(e: { metaKey: boolean; shiftKey: boolean }, mac: boolean): boolean {
+  return mac ? e.metaKey : e.shiftKey
+}
+
+const copyKeyName = (mac: boolean) => (mac ? '⌥' : 'Ctrl')
+const moveKeyName = (mac: boolean) => (mac ? '⌘' : 'Shift')
 
 function onMac(): boolean {
   return typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent)
@@ -94,9 +131,10 @@ type View = { state: DropDecision['state']; reason: string | null }
 const IDLE: View = { state: 'idle', reason: null }
 
 /**
- * Makes an element a drop target for Keepnet items: same node moves (a modifier copies);
- * other nodes are refused with a reason until M5. `state` drives the highlight; `reason` is
- * shown as the title while an invalid drag hovers. Drags from the desktop are left alone for
+ * Makes an element a drop target for Keepnet items: within a node a drop moves (a modifier
+ * copies); onto another node it copies, verified, through the hub (a modifier moves). While a
+ * drag hovers, a chip next to the pointer says what the drop would do or why it can't. `state`
+ * drives the highlight; `reason` is shown as the title while an invalid drag hovers. Drags from the desktop are left alone for
  * the upload drop zone.
  */
 export function useDropTarget(target: DropTarget | null): {
@@ -107,13 +145,16 @@ export function useDropTarget(target: DropTarget | null): {
   const { nodes } = useNodes()
   const ops = useFileOps()
   const [view, setView] = useState<View>(IDLE)
+  const chipOwner = useRef({})
 
   // A drag that ends somewhere else (Escape, dropped elsewhere) leaves no highlight behind.
   useEffect(() => {
     const reset = () => setView(IDLE)
+    const by = chipOwner.current
     endListeners.add(reset)
     return () => {
       endListeners.delete(reset)
+      hideDropChip(by)
     }
   }, [])
 
@@ -130,32 +171,39 @@ export function useDropTarget(target: DropTarget | null): {
         if (sourceBlock) break
       }
     }
+    const mac = onMac()
     return {
       drag,
       target,
+      transferBlock: drag && target && drag.node !== target.node ? transferBlockReason(sourceNode, targetNode) : null,
       targetBlock: target ? writeBlockReason(targetNode, target.dir) : null,
       sourceBlock,
-      copy: isCopyModifier(e, onMac()),
+      copy: isCopyModifier(e, mac),
+      move: isMoveModifier(e, mac),
+      mac,
     }
   }
 
   const over = (e: DragEvent) => {
     if (!isInternalDrag(e.dataTransfer)) return
-    const f = facts(e)
-    const decision = decideDrop(f)
+    const decision = decideDrop(facts(e))
     if (decision.state === 'idle') {
       show(IDLE)
+      hideDropChip(chipOwner.current)
       return
     }
     // The innermost target that has an opinion wins; the folder view behind it stays quiet.
     e.stopPropagation()
+    const at = { x: e.clientX, y: e.clientY }
     if (decision.state === 'valid') {
       e.preventDefault()
-      e.dataTransfer.dropEffect = f.copy ? 'copy' : 'move'
+      e.dataTransfer.dropEffect = decision.op
       show({ state: 'valid', reason: null })
+      showDropChip(chipOwner.current, { ...at, kind: 'valid', text: decision.label, hint: decision.hint })
     } else {
       e.dataTransfer.dropEffect = 'none'
       show({ state: 'invalid', reason: decision.reason })
+      showDropChip(chipOwner.current, { ...at, kind: 'invalid', text: decision.reason, hint: null })
     }
   }
 
@@ -163,17 +211,19 @@ export function useDropTarget(target: DropTarget | null): {
     const into = e.relatedTarget
     if (into instanceof Node && e.currentTarget.contains(into)) return
     show(IDLE)
+    hideDropChip(chipOwner.current)
   }
 
   const drop = (e: DragEvent) => {
     if (!isInternalDrag(e.dataTransfer)) return
-    const f = facts(e)
-    const decision = decideDrop(f)
+    const decision = decideDrop(facts(e))
     show(IDLE)
-    if (decision.state !== 'valid' || !f.drag || !target) return
+    hideDropChip(chipOwner.current)
+    const drag = currentDrag
+    if (decision.state !== 'valid' || !drag || !target) return
     e.preventDefault()
     e.stopPropagation()
-    void ops.transfer(f.copy ? 'copy' : 'move', f.drag.node, f.drag.entries, target.dir)
+    void ops.transfer(decision.op, drag.node, drag.entries, target.dir, target.node)
   }
 
   return { handlers: { onDragEnter: over, onDragOver: over, onDragLeave: leave, onDrop: drop }, state: view.state, reason: view.reason }

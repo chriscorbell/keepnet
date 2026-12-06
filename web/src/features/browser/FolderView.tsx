@@ -25,6 +25,7 @@ import { useNotices } from '../fileops/FileOpsProvider'
 import { entryBlockReason, writeBlockReason } from '../fileops/permissions'
 import { useFileOps } from '../fileops/useFileOps'
 import { recordRecent } from '../library/api'
+import { useNodeList } from '../nodes/nodes'
 import { QuickLook } from '../preview/QuickLook'
 import { triggerDownload } from './download'
 import { applyDragPayload, buildDragPayload } from './dragOut'
@@ -82,6 +83,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const orderRef = useRef<readonly string[]>([])
   const fileOps = useFileOps()
   const clipboard = useClipboard()
+  const nodeList = useNodeList()
   const notices = useNotices()
 
   const sorted = useMemo(() => sortEntries(entries, sort), [entries, sort])
@@ -120,7 +122,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     () => (selection.length === 0 ? writeReason : firstReason(selection.map(entryReason))),
     [selection, writeReason, entryReason],
   )
-  const decision = pasteDecision(clipboard.clip, { node, dir: path })
+  const decision = pasteDecision(clipboard.clip, { node, dir: path }, nodeList)
 
   // Reload when uploads, moves, trash or restore touch this folder. The old listing stays up (and
   // with it the selection and scroll position) until the new one arrives.

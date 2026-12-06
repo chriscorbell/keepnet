@@ -83,3 +83,39 @@ export function entryBlockReason(node: NodeSummary | undefined, entry: Pick<File
   const inside = readOnlyInside(node, entry.path)
   return inside ? `${entry.name} contains ${inside}, which is read-only in ${node.name}'s agent config.` : null
 }
+
+/**
+ * Why items can't go from `source` to `target` as a verified copy between nodes, or null: an
+ * unknown or offline node (either), or an agent too old to take part (`transfers`, from the
+ * agents' capability `hash`). Whether the target takes writes is `writeBlockReason`'s job.
+ */
+export function transferBlockReason(source: NodeSummary | undefined, target: NodeSummary | undefined): string | null {
+  for (const node of [source, target]) {
+    if (!node) return 'Unknown node.'
+    if (!node.online) return `${node.name} is offline.`
+  }
+  for (const node of [source, target]) {
+    if (node && !node.transfers) return `The agent on ${node.name} can't copy between nodes. Update it.`
+  }
+  return null
+}
+
+/**
+ * Everything that can stop a copy (or a move, which also needs the source to be changeable) of
+ * `entries` from `source` into the folder `dir` of `target`, as a plain sentence; null when it can go.
+ */
+export function crossNodeBlockReason(
+  source: NodeSummary | undefined,
+  target: NodeSummary | undefined,
+  dir: string,
+  entries: readonly Pick<FileEntry, 'path' | 'name'>[],
+  op: 'copy' | 'move',
+): string | null {
+  const reason = transferBlockReason(source, target) ?? writeBlockReason(target, dir)
+  if (reason || op === 'copy') return reason
+  for (const entry of entries) {
+    const blocked = entryBlockReason(source, entry)
+    if (blocked) return blocked
+  }
+  return null
+}
