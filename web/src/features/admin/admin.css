@@ -1,0 +1,82 @@
+.admin-page {
+  gap: 28px;
+}
+.admin-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.inline-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.inline-form .field {
+  width: min(320px, 100%);
+}
+.join-result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 760px;
+}
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+}
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.data-table th,
+.data-table td {
+  padding: 9px 12px;
+  text-align: left;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.data-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-faint);
+  border-bottom: 1px solid var(--border);
+}
+.data-table tbody tr + tr td {
+  border-top: 1px solid var(--border);
+}
+.data-table tbody tr:hover {
+  background: var(--bg-hover);
+}
+.row-actions {
+  text-align: right;
+}
+.status-pill {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--bg-raised);
+  color: var(--text-dim);
+}
+.status-pill.is-online {
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  color: var(--ok);
+}
+.status-pill.is-revoked {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+.rename-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.rename-form input {
+  height: 28px;
+  width: 160px;
+}

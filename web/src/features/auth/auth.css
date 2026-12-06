@@ -1,0 +1,33 @@
+.auth-card {
+  width: min(380px, 100%);
+  padding: 28px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-elev);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: pop-in 220ms var(--ease);
+}
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--accent);
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.auth-sub {
+  color: var(--text-dim);
+  margin-bottom: 8px;
+}
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.auth-form .btn {
+  margin-top: 4px;
+  height: 40px;
+}

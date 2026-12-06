@@ -1,0 +1,83 @@
+import { ROUTES } from '../proto/generated'
+
+/** Sub-delimiters that are safe (and much easier to read) unescaped inside a path segment. */
+const READABLE = /%(3A|40|24|26|2B|2C|3B|3D)/gi
+
+/** Percent-encodes one path segment, leaving `: @ $ & + , ; =` readable. */
+export function encodeSegment(segment: string): string {
+  return encodeURIComponent(segment).replace(READABLE, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  )
+}
+
+function decodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
+/** Encodes a wire path (`/home/me/a b`) for use in a URL path. The root stays `/`. */
+export function encodePath(wirePath: string): string {
+  const segments = wirePath.split('/').filter(Boolean)
+  return segments.length === 0 ? '/' : '/' + segments.map(encodeSegment).join('/')
+}
+
+/**
+ * Turns the (still percent-encoded) path part of a URL back into a canonical wire
+ * path. Empty and `.` segments are dropped and `..` pops one level.
+ */
+export function decodePath(urlPath: string): string {
+  const out: string[] = []
+  for (const raw of urlPath.split('/')) {
+    if (raw === '') continue
+    const segment = decodeSegment(raw)
+    if (segment === '.') continue
+    if (segment === '..') {
+      out.pop()
+      continue
+    }
+    out.push(segment)
+  }
+  return '/' + out.join('/')
+}
+
+/** App URL for browsing a folder: `/n/<node>/<path>`. */
+export function browseHref(node: string, wirePath: string): string {
+  return `/n/${encodeURIComponent(node)}${encodePath(wirePath)}`
+}
+
+function fill(template: string, params: Record<string, string>): string {
+  let out = template
+  for (const [key, value] of Object.entries(params)) {
+    out = out.replace(`{${key}}`, value).replace(`{*${key}}`, value)
+  }
+  return out
+}
+
+/** Hub URL (relative) of a file's bytes. */
+export function rawHref(node: string, wirePath: string, opts: { download?: boolean } = {}): string {
+  const base = fill(ROUTES.nodeRaw, {
+    node: encodeURIComponent(node),
+    path: encodePath(wirePath).replace(/^\//, ''),
+  })
+  return opts.download ? `${base}?download=1` : base
+}
+
+/** Hub URL (relative) of a streamed zip of the given files and folders. */
+export function zipHref(node: string, wirePaths: readonly string[], name?: string): string {
+  const base = fill(ROUTES.nodeZip, { node: encodeURIComponent(node) })
+  const query = wirePaths.map((p) => `path=${encodeURIComponent(p)}`)
+  if (name) query.push(`name=${encodeURIComponent(name)}`)
+  return `${base}?${query.join('&')}`
+}
+
+export function listHref(node: string, wirePath: string): string {
+  return `${fill(ROUTES.nodeList, { node: encodeURIComponent(node) })}?path=${encodeURIComponent(wirePath)}`
+}
+
+/** Resolves a relative URL against an origin (default: the current page's). */
+export function absoluteUrl(href: string, origin: string = window.location.origin): string {
+  return new URL(href, origin).href
+}
