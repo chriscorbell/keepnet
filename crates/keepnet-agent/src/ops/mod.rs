@@ -1,10 +1,11 @@
 //! Operations the hub can ask for. Each area lives in its own file so later
 //! milestones add files instead of editing shared ones:
-//! `write.rs` (M4), `hash.rs` (M5); the index lives in `crate::index` (M2).
+//! `write/` (M4), `hash.rs` (M5); the index lives in `crate::index` (M2).
 
 pub mod fs;
 pub mod read;
 pub mod volumes;
+pub mod write;
 
 use keepnet_proto::{ErrorBody, ErrorCode};
 use std::io::{self, ErrorKind};

@@ -25,9 +25,11 @@
 
 mod fs_ops;
 pub mod index;
+pub mod write;
 
 pub use fs_ops::*;
 pub use index::CAP_INDEX;
+pub use write::CAP_FS_WRITE;
 
 use crate::error::ErrorBody;
 use serde::{Deserialize, Serialize};
@@ -41,8 +43,9 @@ pub const IDLE_TIMEOUT_SECS: u64 = 60;
 pub const CAP_FS_READ: &str = "fs.read";
 // Capability "index" (walk, watch, change batches, reconcile): see
 // [`index::CAP_INDEX`].
+// Capability "fs.write" (uploads, edits, mkdir, rename, copy/move in the
+// node, trash): see [`write::CAP_FS_WRITE`].
 // Reserved for later milestones:
-// "fs.write"  (M4: write stream, mkdir, rename, move/copy in node, trash)
 // "hash"      (M5: BLAKE3)
 
 /// WebSocket close code: the agent credential was revoked or is unknown.
@@ -94,6 +97,11 @@ pub struct Hello {
     pub hostname: String,
     /// Operations the agent supports, e.g. [`CAP_FS_READ`].
     pub capabilities: Vec<String>,
+    /// Wire paths the agent refuses to write under (its `read_only_paths`
+    /// config). Informational: the hub and UI use it to disable actions and
+    /// say why; the agent enforces it regardless.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only_paths: Vec<String>,
 }
 
 /// Hub's reply to [`Hello`].
@@ -195,6 +203,7 @@ mod tests {
             arch: "x86_64".into(),
             hostname: "node-a".into(),
             capabilities: vec![CAP_FS_READ.into()],
+            read_only_paths: vec![],
         }));
         round_trip_hub(HubMessage::Welcome(Welcome {
             protocol_version: 1,

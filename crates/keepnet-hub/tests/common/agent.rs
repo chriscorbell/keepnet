@@ -1,0 +1,128 @@
+//! A real, in-process agent for write tests (M4): enrolled through the admin
+//! API, indexing and trashing only inside the test's own temp folder.
+
+use super::{Hub, within};
+use keepnet_agent::JoinOptions;
+use keepnet_proto::api::{CreateJoinTokenRequest, JoinTokenResponse, NodeList};
+use keepnet_proto::routes;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+pub struct RealAgent {
+    pub name: String,
+    pub config: PathBuf,
+    shutdown: CancellationToken,
+    task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+}
+
+/// Extra lines for the agent config, e.g. `read_only_paths = ["/x"]`.
+#[derive(Default)]
+pub struct AgentSetup {
+    /// Top-level TOML lines added before the tables, e.g.
+    /// `read_only_paths = ["/tmp/x/files/keep"]`.
+    pub extra_toml: String,
+}
+
+impl RealAgent {
+    /// Enrolls `name`, then runs an agent whose index root is `files` and
+    /// whose trash lives in `<files>/..` (its own temp folder, never the
+    /// volume root or the home folder). Waits until the node is online.
+    pub async fn start(
+        hub: &Hub,
+        cookie: &str,
+        name: &str,
+        files: &Path,
+        setup: AgentSetup,
+    ) -> RealAgent {
+        let token: JoinTokenResponse = hub
+            .create_token(
+                cookie,
+                &CreateJoinTokenRequest {
+                    node_name: Some(name.into()),
+                    reenroll_node_id: None,
+                },
+            )
+            .await
+            .json()
+            .await
+            .unwrap();
+        let dir = files.parent().expect("files has a parent");
+        let config = dir.join(format!("{name}.toml"));
+        within(
+            30,
+            "the agent to join",
+            keepnet_agent::join(
+                &hub.base,
+                &token.token,
+                &config,
+                JoinOptions {
+                    allow_insecure_http: true,
+                    ca_cert: None,
+                },
+            ),
+        )
+        .await
+        .expect("agent joins");
+        // Top-level keys must come before any table, so rebuild the file:
+        // the joined config (tables last) plus our keys inserted first.
+        let joined = std::fs::read_to_string(&config).unwrap();
+        let (top, tables) = match joined.find("\n[") {
+            Some(i) => joined.split_at(i + 1),
+            None => (joined.as_str(), ""),
+        };
+        // Drop the keys we set ourselves (TOML refuses duplicate keys).
+        let top: String = top
+            .lines()
+            .filter(|l| !l.starts_with("read_only_paths") && !l.starts_with("trash_roots"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let text = format!(
+            "{top}trash_roots = [{dir:?}]\n{}\n{tables}\n[index]\nroots = [{files:?}]\n",
+            setup.extra_toml,
+            dir = dir.to_str().unwrap(),
+            files = files.to_str().unwrap(),
+        );
+        std::fs::write(&config, text).unwrap();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            let config = config.clone();
+            async move { keepnet_agent::run(&config, shutdown).await }
+        });
+        let agent = RealAgent {
+            name: name.into(),
+            config,
+            shutdown,
+            task: Some(task),
+        };
+        wait_online(hub, cookie, name).await;
+        agent
+    }
+
+    pub async fn stop(mut self) {
+        self.shutdown.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = within(20, "the agent to stop", task).await;
+        }
+    }
+}
+
+impl Drop for RealAgent {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+/// Waits until `name` is online (up to 15 s).
+pub async fn wait_online(hub: &Hub, cookie: &str, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let list: NodeList = hub.get(routes::NODES, cookie).await.json().await.unwrap();
+        if list.nodes.iter().any(|n| n.name == name && n.online) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{name} never came online");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

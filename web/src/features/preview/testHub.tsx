@@ -36,6 +36,8 @@ const node: NodeSummary = {
   enrolled_at_ms: 0,
   revoked: false,
   volumes: [],
+  writable: true,
+  read_only_paths: [],
 }
 
 export const caps: PreviewCapabilities = {

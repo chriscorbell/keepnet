@@ -349,6 +349,8 @@ fn hello() -> Hello {
         arch: std::env::consts::ARCH.to_string(),
         hostname: gethostname::gethostname().to_string_lossy().into_owned(),
         capabilities: vec![CAP_FS_READ.to_string(), CAP_INDEX.to_string()],
+        // A1: advertise `fs.write` and the configured read-only paths.
+        read_only_paths: Vec::new(),
     }
 }
 

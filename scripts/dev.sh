@@ -157,8 +157,11 @@ for node in "${nodes[@]}"; do
       python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
     "$agent_bin" join "$hub_url" --token "$token" --config "$cfg" --allow-insecure-http >/dev/null
   fi
-  # Index only this node's fixture folder.
-  grep -q '^\[index\]' "$cfg" || printf '\n[index]\nroots = ["%s"]\n' "$files/$node" >> "$cfg"
+  # Index only this node's fixture folder, and keep its trash in .dev/run
+  # (never at the volume root or in your home folder).
+  mkdir -p "$state/trash/$node"
+  grep -q '^\[index\]' "$cfg" ||
+    printf '\ntrash_roots = ["%s"]\n\n[index]\nroots = ["%s"]\n' "$state/trash/$node" "$files/$node" >> "$cfg"
   "$agent_bin" run --config "$cfg" > "$state/$node.log" 2>&1 &
   if [ "$node" = node-c ]; then
     # Tests stop node-c on purpose; it isn't one of the processes whose exit

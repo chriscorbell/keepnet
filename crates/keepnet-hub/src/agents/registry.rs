@@ -437,6 +437,7 @@ mod tests {
             arch: "x86_64".into(),
             hostname: "h".into(),
             capabilities: vec![CAP_FS_READ.into()],
+            read_only_paths: vec![],
         };
         (
             AgentHandle::new("n1".into(), "node-a".into(), 1, hello, tx),
@@ -596,6 +597,7 @@ mod tests {
             arch: "x".into(),
             hostname: "h".into(),
             capabilities: vec![],
+            read_only_paths: vec![],
         };
         let h = AgentHandle::new("n".into(), "n".into(), 1, hello, tx);
         assert_eq!(

@@ -4,6 +4,7 @@
 //! gated by a capability string in [`super::Hello::capabilities`].
 
 use super::index::{IndexRequest, IndexResponse};
+use super::write::{WriteRequest, WriteResponse};
 use crate::fs::{FileEntry, Volume};
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,10 @@ pub enum AgentRequest {
     // --- index -----------------------------------------------------------
     /// An indexer request; see [`super::index`].
     Index(IndexRequest),
+
+    // --- fs.write --------------------------------------------------------
+    /// A file change; see [`super::write`].
+    Write(WriteRequest),
 }
 
 impl AgentRequest {
@@ -47,6 +52,7 @@ impl AgentRequest {
             | AgentRequest::Volumes
             | AgentRequest::ReadRange { .. } => super::CAP_FS_READ,
             AgentRequest::Index(_) => super::index::CAP_INDEX,
+            AgentRequest::Write(_) => super::write::CAP_FS_WRITE,
         }
     }
 }
@@ -77,6 +83,8 @@ pub enum AgentResponse {
     },
     /// An answer to [`AgentRequest::Index`].
     Index(IndexResponse),
+    /// An answer to [`AgentRequest::Write`] (or a progress frame).
+    Write(WriteResponse),
 }
 
 /// Max entries per [`AgentResponse::DirChunk`] frame.

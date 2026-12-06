@@ -2,6 +2,7 @@
 //! agent that speaks the real wire protocol over a WebSocket.
 #![allow(dead_code)]
 
+pub mod agent;
 pub mod fake_agent;
 
 use keepnet_hub::{Config, RunningHub, start};

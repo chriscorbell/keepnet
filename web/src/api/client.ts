@@ -39,6 +39,12 @@ function codeFromStatus(status: number): ClientErrorCode {
       return 'not_found'
     case 409:
       return 'conflict'
+    case 412:
+      return 'stale'
+    case 416:
+      return 'range_not_satisfiable'
+    case 507:
+      return 'no_space'
     case 428:
       return 'setup_required'
     case 429:
@@ -133,6 +139,18 @@ export function describeError(e: unknown): string {
         : 'Too many attempts. Try again shortly.'
     case 'no_space':
       return 'The disk is full.'
+    case 'read_only_path':
+      return "That place is read-only in the node's agent config."
+    case 'conflict':
+      return e.message || 'Something with that name already exists.'
+    case 'stale':
+      return 'The file changed on disk after you opened it.'
+    case 'cannot_trash':
+      return "This can't go to the trash on its drive, so deleting it would be permanent."
+    case 'unsupported':
+      return e.message || "The node's agent doesn't support that. Update the agent."
+    case 'cancelled':
+      return 'Cancelled.'
     default:
       return e.message || 'Something went wrong.'
   }

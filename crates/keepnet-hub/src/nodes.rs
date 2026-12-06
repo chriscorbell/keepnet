@@ -53,6 +53,9 @@ impl NodeRow {
             enrolled_at_ms: self.enrolled_at,
             revoked: self.revoked_at.is_some(),
             volumes: serde_json::from_str::<Vec<Volume>>(&self.volumes_json).unwrap_or_default(),
+            // Filled from the live connection by the caller (see `http::nodes`).
+            writable: false,
+            read_only_paths: Vec::new(),
         }
     }
 }

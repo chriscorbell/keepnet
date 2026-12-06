@@ -3,16 +3,23 @@
 
 pub mod admin;
 pub mod agent;
+pub mod agent_pull;
+pub mod audit;
 pub mod dev;
 pub mod download;
 pub mod extract;
+pub mod fileops;
 pub mod index;
+pub mod library;
 pub mod nodes;
 pub mod preview;
 pub mod preview_media;
 pub mod search;
 pub mod session;
+pub mod text;
+pub mod trash;
 pub mod ui;
+pub mod upload;
 pub mod zip;
 
 use crate::auth::api_guard;
@@ -30,7 +37,11 @@ pub fn router(state: Shared) -> Router {
         .merge(admin::routes())
         .merge(preview::json_routes())
         .merge(index::routes())
-        .merge(search::routes());
+        .merge(search::routes())
+        .merge(fileops::routes())
+        .merge(trash::routes())
+        .merge(audit::routes())
+        .merge(library::routes());
     if state.config.dev_mode {
         json = json.merge(dev::routes());
     }
@@ -41,7 +52,10 @@ pub fn router(state: Shared) -> Router {
         .merge(download::routes())
         .merge(zip::routes())
         .merge(preview::stream_routes())
-        .merge(preview_media::routes());
+        .merge(preview_media::routes())
+        // Request bodies are streamed to the agent; answers are small JSON.
+        .merge(upload::routes())
+        .merge(text::routes());
 
     // Everything under /api/v1 goes through the CSRF + session guard.
     let api = Router::new()
@@ -52,6 +66,7 @@ pub fn router(state: Shared) -> Router {
     Router::new()
         .merge(api)
         .merge(agent::routes())
+        .merge(agent_pull::routes())
         .fallback(ui::fallback)
         .with_state(state)
 }

@@ -90,6 +90,52 @@ pub const INDEX_NODE_NETWORK_MOUNTS: &str = "/api/v1/index/nodes/{id}/network-mo
 /// when it isn't connected, 501 `unsupported` for agents without `index`).
 pub const INDEX_NODE_RESCAN: &str = "/api/v1/index/nodes/{id}/rescan";
 
+// --- File management (M4) ---------------------------------------------------
+//
+// Every one of these needs the node online with an agent that supports
+// `fs.write` (503 `node_offline`, 501 `unsupported`), and every change is
+// recorded in the audit log.
+
+/// POST `api::MkdirRequest` -> `api::StatResponse`.
+pub const NODE_MKDIR: &str = "/api/v1/nodes/{node}/mkdir";
+/// POST `api::RenameEntryRequest` -> `api::StatResponse`.
+pub const NODE_RENAME: &str = "/api/v1/nodes/{node}/rename";
+/// POST `api::CopyMoveRequest` -> `api::BatchResponse`.
+pub const NODE_COPY: &str = "/api/v1/nodes/{node}/copy";
+/// POST `api::CopyMoveRequest` -> `api::BatchResponse`.
+pub const NODE_MOVE: &str = "/api/v1/nodes/{node}/move";
+/// POST `api::PathsRequest` -> `api::BatchResponse` (moves to the trash).
+pub const NODE_TRASH: &str = "/api/v1/nodes/{node}/trash";
+/// POST `api::PathsRequest` -> `api::BatchResponse` (deletes permanently).
+pub const NODE_DELETE: &str = "/api/v1/nodes/{node}/delete";
+/// POST `api::TrashIdsRequest` -> `api::BatchResponse`.
+pub const NODE_TRASH_RESTORE: &str = "/api/v1/nodes/{node}/trash/restore";
+/// POST `api::TrashIdsRequest` -> `api::BatchResponse` (deletes permanently).
+pub const NODE_TRASH_PURGE: &str = "/api/v1/nodes/{node}/trash/purge";
+/// POST -> `api::PurgeResponse` (deletes everything in the node's trash).
+pub const NODE_TRASH_EMPTY: &str = "/api/v1/nodes/{node}/trash/empty";
+/// GET -> `api::TrashList`: every node's trash.
+pub const TRASH: &str = "/api/v1/trash";
+/// PUT `?path=...` (`api::SaveTextQuery`), body = the file's new bytes ->
+/// `api::StatResponse`. Quick text edits.
+pub const NODE_TEXT: &str = "/api/v1/nodes/{node}/text";
+/// POST `api::CreateUploadRequest` -> `api::CreateUploadResponse`.
+pub const NODE_UPLOADS: &str = "/api/v1/nodes/{node}/uploads";
+/// GET -> `api::UploadSession`; PUT `?offset=<n>`, body = bytes ->
+/// `api::UploadSession`; DELETE -> 204 (cancels, removes the partial file).
+pub const UPLOAD: &str = "/api/v1/uploads/{id}";
+/// POST `api::FinishUploadRequest` -> `api::ItemResult`.
+pub const UPLOAD_FINISH: &str = "/api/v1/uploads/{id}/finish";
+/// GET -> `api::PinList`; POST `api::CreatePinRequest` -> `api::Pin`.
+pub const PINS: &str = "/api/v1/pins";
+/// DELETE -> 204.
+pub const PIN: &str = "/api/v1/pins/{id}";
+/// GET `?limit=<n>` -> `api::RecentList`; POST `api::RecordRecentRequest`
+/// -> 204; DELETE -> 204 (clears the list).
+pub const RECENT: &str = "/api/v1/recent";
+/// GET `api::AuditQuery` as the query string -> `api::AuditList`.
+pub const AUDIT: &str = "/api/v1/audit";
+
 /// POST `api::CreateJoinTokenRequest` -> `api::JoinTokenResponse`.
 pub const ADMIN_JOIN_TOKENS: &str = "/api/v1/admin/join-tokens";
 /// PATCH `api::RenameNodeRequest` -> `api::NodeSummary`; DELETE -> 204
@@ -119,6 +165,12 @@ pub const AGENT_CONNECT: &str = "/api/agent/v1/connect";
 /// for the transfer the hub asked for. 204 when the hub consumed it all; 410
 /// if the hub no longer wants it.
 pub const AGENT_TRANSFER: &str = "/api/agent/v1/transfers/{transfer_id}";
+
+/// GET, `Authorization: Bearer <agent credential>`: the bytes the hub holds
+/// for an upload chunk or edit (`agent::write`), exactly the length the
+/// request named. 410 if the hub no longer has them; 403 for another node's
+/// transfer.
+pub const AGENT_PULL: &str = "/api/agent/v1/pull/{transfer_id}";
 
 /// Fills `{name}` placeholders in a route template. `{*path}` takes the value
 /// as-is (callers percent-encode segments).

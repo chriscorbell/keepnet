@@ -1,6 +1,6 @@
 //! Shared application state.
 
-use crate::agents::{AgentRegistry, Transfers};
+use crate::agents::{AgentRegistry, Pulls, Transfers};
 use crate::auth::ratelimit::RateLimiter;
 use crate::config::Config;
 use crate::db::{Db, DbError};
@@ -29,6 +29,8 @@ pub struct AppState {
     pub verify_slots: tokio::sync::Semaphore,
     pub agents: AgentRegistry,
     pub transfers: Transfers,
+    /// Bytes waiting for an agent to fetch them (uploads, quick edits).
+    pub pulls: Pulls,
     /// Cancelled when the hub is shutting down.
     pub shutdown: CancellationToken,
     /// Directory the web UI is served from, if any.
@@ -61,6 +63,7 @@ impl AppState {
             verify_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFIES),
             agents: AgentRegistry::new(),
             transfers: Transfers::new(),
+            pulls: Pulls::new(),
             shutdown: CancellationToken::new(),
             ui_dir,
             setup_done: AtomicBool::new(false),

@@ -42,8 +42,13 @@ pub enum ErrorCode {
     ReadOnlyPath,
     /// Disk full.
     NoSpace,
-    /// Range not satisfiable.
+    /// Range not satisfiable (also: an upload chunk at the wrong offset).
     RangeNotSatisfiable,
+    /// The file changed on disk since the client read it (quick edits).
+    Stale,
+    /// The item has no trash on its filesystem (no writable volume root or
+    /// home folder there); deleting it would be permanent.
+    CannotTrash,
     /// The peer doesn't support this operation (or protocol version).
     Unsupported,
     /// The agent didn't answer in time.
@@ -71,7 +76,8 @@ impl ErrorCode {
             | ErrorCode::PermissionDenied
             | ErrorCode::ReadOnlyPath => 403,
             ErrorCode::NodeNotFound | ErrorCode::NotFound => 404,
-            ErrorCode::Conflict | ErrorCode::AlreadySetUp => 409,
+            ErrorCode::Conflict | ErrorCode::AlreadySetUp | ErrorCode::CannotTrash => 409,
+            ErrorCode::Stale => 412,
             ErrorCode::SetupRequired => 428,
             ErrorCode::RangeNotSatisfiable => 416,
             ErrorCode::RateLimited => 429,

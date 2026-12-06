@@ -20,9 +20,9 @@ pub struct JoinOptions {
 
 /// Trades `token` for a credential at `hub_url` and writes the config file
 /// (owner-only; see [`AgentConfig::save`]). An existing config's
-/// `read_only_paths` and `[index]` table are kept (read from the file alone, so
-/// environment overrides are never written into it), so re-enrolling doesn't
-/// lose them.
+/// `read_only_paths`, `trash_roots` and `[index]` table are kept (read from the
+/// file alone, so environment overrides are never written into it), so
+/// re-enrolling doesn't lose them.
 pub async fn join(
     hub_url: &str,
     token: &str,
@@ -76,8 +76,8 @@ pub async fn join(
         .await
         .context("the hub's enrollment answer was not understood")?;
 
-    let (read_only_paths, index) = AgentConfig::load_file(config_path)
-        .map(|c| (c.read_only_paths, c.index))
+    let (read_only_paths, trash_roots, index) = AgentConfig::load_file(config_path)
+        .map(|c| (c.read_only_paths, c.trash_roots, c.index))
         .unwrap_or_default();
     let config = AgentConfig {
         hub_url: base,
@@ -87,6 +87,7 @@ pub async fn join(
         allow_insecure_http: opts.allow_insecure_http,
         ca_cert,
         read_only_paths,
+        trash_roots,
         index,
     };
     config

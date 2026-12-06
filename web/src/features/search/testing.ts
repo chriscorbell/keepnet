@@ -18,6 +18,8 @@ export function node(name: string, online = true): NodeSummary {
     enrolled_at_ms: 0,
     revoked: false,
     volumes: [],
+    writable: online,
+    read_only_paths: [],
   }
 }
 

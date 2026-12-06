@@ -33,4 +33,11 @@ pub struct NodeSummary {
     pub revoked: bool,
     /// Last known volumes (kept while offline).
     pub volumes: Vec<Volume>,
+    /// Online and its agent supports file changes (`fs.write`).
+    #[serde(default)]
+    pub writable: bool,
+    /// Wire paths the agent refuses to write under (from its config, while
+    /// online). Writes there are disabled in the UI.
+    #[serde(default)]
+    pub read_only_paths: Vec<String>,
 }

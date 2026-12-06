@@ -111,6 +111,7 @@ pub async fn handle(ctx: Arc<Ctx>, out: Out, id: u64, request: AgentRequest) {
             length,
         } => read_range(&ctx, &out, id, transfer_id, path, offset, length).await,
         AgentRequest::Index(request) => index_request(&ctx, &out, id, request).await,
+        AgentRequest::Write(request) => ops::write::handle(&ctx, &out, id, request).await,
     }
 }
 

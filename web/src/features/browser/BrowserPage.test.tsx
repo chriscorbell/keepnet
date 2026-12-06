@@ -31,6 +31,8 @@ const node = (over: Partial<NodeSummary> = {}): NodeSummary => ({
   enrolled_at_ms: 0,
   revoked: false,
   volumes: [],
+  writable: true,
+  read_only_paths: [],
   ...over,
 })
 

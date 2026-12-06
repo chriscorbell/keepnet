@@ -32,6 +32,7 @@ pub mod api;
 pub mod error;
 pub mod fs;
 pub mod ignore;
+pub mod names;
 pub mod path;
 pub mod routes;
 

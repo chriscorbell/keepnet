@@ -23,9 +23,16 @@ pub struct AgentConfig {
     /// Extra trust anchor (PEM) for the hub's certificate, pinned at join.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert: Option<PathBuf>,
-    /// Paths the agent refuses to write under (enforced from M4 on).
+    /// Paths the agent refuses to write under. The agent enforces this for
+    /// every write, including the source of a move, rename or trash.
     #[serde(default)]
     pub read_only_paths: Vec<String>,
+    /// Folders (absolute native paths) where the agent may keep a
+    /// `.keepnet-trash` folder, tried before the volume root and the home
+    /// folder for items on the same filesystem. Useful when volume roots
+    /// aren't writable (a network share, a container mount).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trash_roots: Vec<String>,
     /// Machine-level indexing knobs (the `[index]` table). The ignore list
     /// and network-mount opt-ins live on the hub.
     #[serde(default, skip_serializing_if = "IndexConfig::is_default")]
@@ -271,6 +278,7 @@ mod tests {
             allow_insecure_http: false,
             ca_cert: Some(PathBuf::from("/etc/keepnet/hub-ca.pem")),
             read_only_paths: vec!["/srv/data/backup".into()],
+            trash_roots: Vec::new(),
             index: IndexConfig::default(),
         }
     }

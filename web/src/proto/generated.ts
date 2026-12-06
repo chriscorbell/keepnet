@@ -1,7 +1,7 @@
 // Generated from crates/keepnet-proto. Do not edit by hand.
 // Regenerate: KEEPNET_UPDATE_TS=1 cargo test -p keepnet-proto --test ts_bindings
 
-export type ErrorCode = "invalid_request" | "unauthorized" | "forbidden" | "csrf_required" | "rate_limited" | "setup_required" | "already_set_up" | "invalid_token" | "node_not_found" | "node_offline" | "not_found" | "permission_denied" | "not_a_directory" | "is_a_directory" | "conflict" | "read_only_path" | "no_space" | "range_not_satisfiable" | "unsupported" | "timeout" | "cancelled" | "io" | "internal";
+export type ErrorCode = "invalid_request" | "unauthorized" | "forbidden" | "csrf_required" | "rate_limited" | "setup_required" | "already_set_up" | "invalid_token" | "node_not_found" | "node_offline" | "not_found" | "permission_denied" | "not_a_directory" | "is_a_directory" | "conflict" | "read_only_path" | "no_space" | "range_not_satisfiable" | "stale" | "cannot_trash" | "unsupported" | "timeout" | "cancelled" | "io" | "internal";
 
 export type ErrorBody = { code: ErrorCode, message: string, 
 /**
@@ -134,7 +134,16 @@ revoked: boolean,
 /**
  * Last known volumes (kept while offline).
  */
-volumes: Array<Volume>, };
+volumes: Array<Volume>, 
+/**
+ * Online and its agent supports file changes (`fs.write`).
+ */
+writable: boolean, 
+/**
+ * Wire paths the agent refuses to write under (from its config, while
+ * online). Writes there are disabled in the UI.
+ */
+read_only_paths: Array<string>, };
 
 export type ListResponse = { node: string, 
 /**
@@ -445,6 +454,196 @@ export type UpdateIgnoreRequest = { ignore: Array<string>, };
 
 export type UpdateNetworkMountsRequest = { enabled: Array<string>, };
 
+export type ConflictMode = "ask" | "replace" | "keep_both" | "skip";
+
+export type ItemStatus = "done" | "conflict" | "skipped" | "failed";
+
+export type ItemResult = { 
+/**
+ * The item as the request named it: a source path, a trash item id,
+ * or an upload's target path.
+ */
+source: string, status: ItemStatus, 
+/**
+ * `done`: the entry as it is now (the copy, the moved or restored item,
+ * the new folder). Absent for trash, delete and purge.
+ */
+entry?: FileEntry, 
+/**
+ * `conflict` and `skipped`: the entry already at the destination.
+ */
+existing?: FileEntry, 
+/**
+ * `done` for trash: where the item went.
+ */
+trash_item?: TrashItem, 
+/**
+ * `failed`: why. `cannot_trash` means the item has no trash on its
+ * filesystem; the UI asks before deleting it permanently.
+ */
+error?: ErrorBody, };
+
+export type BatchResponse = { node: string, 
+/**
+ * One per requested item, in request order.
+ */
+results: Array<ItemResult>, };
+
+export type MkdirRequest = { path: string, };
+
+export type RenameEntryRequest = { path: string, new_name: string, };
+
+export type CopyMoveRequest = { sources: Array<string>, dest_dir: string, conflict?: ConflictMode, };
+
+export type PathsRequest = { paths: Array<string>, };
+
+export type TrashItem = { 
+/**
+ * Opaque id for restore and purge: the wire path of the item's entry
+ * folder inside the trash, `<trash_dir>/<entry id>`.
+ */
+id: string, 
+/**
+ * The item's original name.
+ */
+name: string, 
+/**
+ * Where it was, as a wire path.
+ */
+original_path: string, deleted_at_ms: number, kind: EntryKind, category: FileCategory, 
+/**
+ * Bytes for a file; for a folder, the total recorded when it was
+ * trashed (0 if unknown).
+ */
+size: number, 
+/**
+ * Wire path of the `.keepnet-trash` folder holding it.
+ */
+trash_dir: string, };
+
+export type TrashIdsRequest = { ids: Array<string>, };
+
+export type PurgeResponse = { purged: number, };
+
+export type TrashList = { 
+/**
+ * Sorted by node name.
+ */
+nodes: Array<NodeTrash>, };
+
+export type NodeTrash = { node: string, online: boolean, 
+/**
+ * The agent supports file changes (`fs.write`).
+ */
+writable: boolean, 
+/**
+ * Newest first. Empty while the node is offline (its trash lives on
+ * the node).
+ */
+items: Array<TrashItem>, 
+/**
+ * Why the trash couldn't be read (offline, old agent, I/O error).
+ */
+error?: ErrorBody, };
+
+export type CreateUploadRequest = { 
+/**
+ * Wire path of the folder the upload goes into.
+ */
+dir: string, 
+/**
+ * `/`-separated path below `dir`: `a.jpg`, or `photos/2024/a.jpg` for a
+ * dropped folder. Every segment must be a valid name.
+ */
+relative_path: string, size: number, 
+/**
+ * The file's modification time, kept on the uploaded file.
+ */
+mtime_ms?: number, conflict?: ConflictMode, };
+
+export type UploadOpenStatus = "ready" | "conflict" | "skipped";
+
+export type CreateUploadResponse = { status: UploadOpenStatus, session?: UploadSession, existing?: FileEntry, };
+
+export type UploadSession = { id: string, node: string, 
+/**
+ * Wire path the file will have (before any `keep_both` renaming at
+ * finish).
+ */
+path: string, size: number, 
+/**
+ * Bytes the agent holds so far.
+ */
+offset: number, };
+
+export type FinishUploadRequest = { 
+/**
+ * Overrides the mode the upload was opened with.
+ */
+conflict?: ConflictMode, };
+
+export type SaveTextQuery = { path: string, base_size?: number, base_mtime_ms?: number, 
+/**
+ * Overwrite whatever is on disk now.
+ */
+force?: boolean, };
+
+export type PinList = { 
+/**
+ * Oldest first (the order they were pinned).
+ */
+pins: Array<Pin>, };
+
+export type Pin = { id: number, node: string, path: string, 
+/**
+ * Last path segment (the node name for `/`).
+ */
+name: string, created_at_ms: number, };
+
+export type CreatePinRequest = { node: string, path: string, };
+
+export type RecentAction = "opened" | "previewed" | "downloaded";
+
+export type RecentList = { 
+/**
+ * Newest first, one row per file.
+ */
+items: Array<RecentItem>, };
+
+export type RecentItem = { node: string, path: string, name: string, category: FileCategory, 
+/**
+ * The last thing done with it.
+ */
+action: RecentAction, at_ms: number, };
+
+export type RecordRecentRequest = { node: string, path: string, action: RecentAction, };
+
+export type AuditQuery = { 
+/**
+ * 1..=500, default 100.
+ */
+limit?: number, 
+/**
+ * Exclusive id cursor: entries older than this one.
+ */
+before?: number, 
+/**
+ * An exact action (`file.trash`) or a prefix ending in `.` (`file.`).
+ */
+action?: string, 
+/**
+ * Only entries whose target is on this node (`node:/...`).
+ */
+node?: string, 
+/**
+ * `ok`, or `error` for every failed entry.
+ */
+result?: string, 
+/**
+ * Substring of the target or detail, case-insensitive.
+ */
+q?: string, };
+
 export const CSRF_HEADER = "x-keepnet-csrf";
 export const CSRF_HEADER_VALUE = "1";
 export const SESSION_COOKIE = "keepnet_session";
@@ -454,6 +653,13 @@ export const SEARCH_DEFAULT_LIMIT = 50;
 export const SEARCH_MAX_QUERY_CHARS = 256;
 export const IGNORE_MAX_PATTERNS = 500;
 export const IGNORE_MAX_PATTERN_LEN = 1024;
+
+export const MAX_BATCH_ITEMS = 1000;
+export const MAX_RECENT = 200;
+export const UPLOAD_CHUNK_BYTES = 8388608;
+export const MAX_NAME_BYTES = 255;
+export const TRASH_DIR_NAME = ".keepnet-trash";
+export const PARTIAL_PREFIX = ".keepnet-partial";
 
 /** API route templates; fill `{name}` and `{*path}` placeholders. */
 export const ROUTES = {
@@ -484,4 +690,22 @@ export const ROUTES = {
   indexIgnore: "/api/v1/index/settings/ignore",
   indexNodeNetworkMounts: "/api/v1/index/nodes/{id}/network-mounts",
   indexNodeRescan: "/api/v1/index/nodes/{id}/rescan",
+  nodeMkdir: "/api/v1/nodes/{node}/mkdir",
+  nodeRename: "/api/v1/nodes/{node}/rename",
+  nodeCopy: "/api/v1/nodes/{node}/copy",
+  nodeMove: "/api/v1/nodes/{node}/move",
+  nodeTrash: "/api/v1/nodes/{node}/trash",
+  nodeDelete: "/api/v1/nodes/{node}/delete",
+  nodeTrashRestore: "/api/v1/nodes/{node}/trash/restore",
+  nodeTrashPurge: "/api/v1/nodes/{node}/trash/purge",
+  nodeTrashEmpty: "/api/v1/nodes/{node}/trash/empty",
+  trash: "/api/v1/trash",
+  nodeText: "/api/v1/nodes/{node}/text",
+  nodeUploads: "/api/v1/nodes/{node}/uploads",
+  upload: "/api/v1/uploads/{id}",
+  uploadFinish: "/api/v1/uploads/{id}/finish",
+  pins: "/api/v1/pins",
+  pin: "/api/v1/pins/{id}",
+  recent: "/api/v1/recent",
+  audit: "/api/v1/audit",
 } as const;

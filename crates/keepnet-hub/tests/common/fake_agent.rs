@@ -161,6 +161,7 @@ impl FakeAgent {
             arch: "x86_64".into(),
             hostname: opts.hostname.clone(),
             capabilities: opts.capabilities.clone(),
+            read_only_paths: vec![],
         });
         within(
             30,
@@ -548,6 +549,16 @@ impl Ctx {
                 }
             }
             AgentRequest::Index(req) => self.handle_index(id, req),
+            // The fake agent never advertises `fs.write`; write tests use the
+            // real agent (see `common::agent`).
+            AgentRequest::Write(_) => self.reply(
+                id,
+                false,
+                Err(keepnet_proto::ErrorBody::new(
+                    keepnet_proto::ErrorCode::Unsupported,
+                    "the fake agent can't write",
+                )),
+            ),
             AgentRequest::ReadRange {
                 transfer_id,
                 path,

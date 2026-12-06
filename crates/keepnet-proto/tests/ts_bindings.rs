@@ -4,7 +4,7 @@
 //! Regenerate with:
 //! `KEEPNET_UPDATE_TS=1 cargo test -p keepnet-proto --test ts_bindings`
 
-use keepnet_proto::{agent, api, error, fs, ignore, path, routes};
+use keepnet_proto::{agent, api, error, fs, ignore, names, path, routes};
 use std::path::PathBuf;
 use ts_rs::{Config, TS};
 
@@ -72,6 +72,34 @@ fn generate() -> String {
     decl::<api::NodeIndexSettings>(&cfg, &mut out);
     decl::<api::UpdateIgnoreRequest>(&cfg, &mut out);
     decl::<api::UpdateNetworkMountsRequest>(&cfg, &mut out);
+    // File management (M4).
+    decl::<api::ConflictMode>(&cfg, &mut out);
+    decl::<api::ItemStatus>(&cfg, &mut out);
+    decl::<api::ItemResult>(&cfg, &mut out);
+    decl::<api::BatchResponse>(&cfg, &mut out);
+    decl::<api::MkdirRequest>(&cfg, &mut out);
+    decl::<api::RenameEntryRequest>(&cfg, &mut out);
+    decl::<api::CopyMoveRequest>(&cfg, &mut out);
+    decl::<api::PathsRequest>(&cfg, &mut out);
+    decl::<api::TrashItem>(&cfg, &mut out);
+    decl::<api::TrashIdsRequest>(&cfg, &mut out);
+    decl::<api::PurgeResponse>(&cfg, &mut out);
+    decl::<api::TrashList>(&cfg, &mut out);
+    decl::<api::NodeTrash>(&cfg, &mut out);
+    decl::<api::CreateUploadRequest>(&cfg, &mut out);
+    decl::<api::UploadOpenStatus>(&cfg, &mut out);
+    decl::<api::CreateUploadResponse>(&cfg, &mut out);
+    decl::<api::UploadSession>(&cfg, &mut out);
+    decl::<api::FinishUploadRequest>(&cfg, &mut out);
+    decl::<api::SaveTextQuery>(&cfg, &mut out);
+    decl::<api::PinList>(&cfg, &mut out);
+    decl::<api::Pin>(&cfg, &mut out);
+    decl::<api::CreatePinRequest>(&cfg, &mut out);
+    decl::<api::RecentAction>(&cfg, &mut out);
+    decl::<api::RecentList>(&cfg, &mut out);
+    decl::<api::RecentItem>(&cfg, &mut out);
+    decl::<api::RecordRecentRequest>(&cfg, &mut out);
+    decl::<api::AuditQuery>(&cfg, &mut out);
 
     // Constants.
     let consts: &[(&str, &str)] = &[
@@ -96,6 +124,15 @@ fn generate() -> String {
         "export const IGNORE_MAX_PATTERNS = {};\nexport const IGNORE_MAX_PATTERN_LEN = {};\n\n",
         ignore::MAX_PATTERNS,
         ignore::MAX_PATTERN_LEN
+    ));
+    out.push_str(&format!(
+        "export const MAX_BATCH_ITEMS = {};\nexport const MAX_RECENT = {};\nexport const UPLOAD_CHUNK_BYTES = {};\nexport const MAX_NAME_BYTES = {};\nexport const TRASH_DIR_NAME = {:?};\nexport const PARTIAL_PREFIX = {:?};\n\n",
+        api::MAX_BATCH_ITEMS,
+        api::MAX_RECENT,
+        api::UPLOAD_CHUNK_BYTES,
+        names::MAX_NAME_BYTES,
+        names::TRASH_DIR_NAME,
+        names::PARTIAL_PREFIX
     ));
     let route_list: &[(&str, &str)] = &[
         ("session", routes::SESSION),
@@ -125,6 +162,24 @@ fn generate() -> String {
         ("indexIgnore", routes::INDEX_IGNORE),
         ("indexNodeNetworkMounts", routes::INDEX_NODE_NETWORK_MOUNTS),
         ("indexNodeRescan", routes::INDEX_NODE_RESCAN),
+        ("nodeMkdir", routes::NODE_MKDIR),
+        ("nodeRename", routes::NODE_RENAME),
+        ("nodeCopy", routes::NODE_COPY),
+        ("nodeMove", routes::NODE_MOVE),
+        ("nodeTrash", routes::NODE_TRASH),
+        ("nodeDelete", routes::NODE_DELETE),
+        ("nodeTrashRestore", routes::NODE_TRASH_RESTORE),
+        ("nodeTrashPurge", routes::NODE_TRASH_PURGE),
+        ("nodeTrashEmpty", routes::NODE_TRASH_EMPTY),
+        ("trash", routes::TRASH),
+        ("nodeText", routes::NODE_TEXT),
+        ("nodeUploads", routes::NODE_UPLOADS),
+        ("upload", routes::UPLOAD),
+        ("uploadFinish", routes::UPLOAD_FINISH),
+        ("pins", routes::PINS),
+        ("pin", routes::PIN),
+        ("recent", routes::RECENT),
+        ("audit", routes::AUDIT),
     ];
     out.push_str("/** API route templates; fill `{name}` and `{*path}` placeholders. */\n");
     out.push_str("export const ROUTES = {\n");

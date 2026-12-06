@@ -9,6 +9,7 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod fileops;
 pub mod http;
 pub mod index;
 pub mod nodes;
@@ -154,6 +155,11 @@ pub async fn start(config: Config) -> Result<RunningHub> {
     if let Some(tls) = &tls {
         tls::spawn_reloader(tls.clone(), tls::RELOAD_POLL, state.shutdown.clone());
     }
+
+    // File management housekeeping: purge expired trash, drop abandoned
+    // upload sessions.
+    http::trash::spawn_auto_purge(state.clone());
+    http::upload::spawn_cleanup(state.clone());
 
     let shutdown = state.shutdown.clone();
     let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
