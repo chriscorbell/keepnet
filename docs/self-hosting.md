@@ -45,8 +45,9 @@ for the threat model.
 - A machine that is on whenever you want to reach your files, with Docker (and
   the Compose plugin), or the hub binary and a way to run it as a service.
 - Disk for the data directory: the account database (small), the file index
-  (roughly 300 to 500 bytes per indexed file, so a few hundred MB for a million
-  files) and the preview cache (10 GB by default; see `preview_cache_mb` in
+  (roughly 1 KB per indexed file, so about 1 GB for a million files and 5 to 8 GB
+  for five to eight million; deeper and longer paths cost more, see
+  [performance.md](performance.md#how-big-the-index-is)) and the preview cache (10 GB by default; see `preview_cache_mb` in
   [configuration.md](configuration.md)).
 - A name for the hub that your browser and every agent can resolve, for example
   `hub.example.lan`, and a TLS certificate for it (see [HTTPS](#https)).

@@ -220,7 +220,7 @@ scripts/bench-agent.sh             # agent idle memory and CPU, walk rate, index
 scripts/measure-agent-walk.sh      # agent walk throughput and memory on 100k files
 ```
 
-The search benchmark databases go to `target/bench/` (about 0.5 GB per million
+The search benchmark databases go to `target/bench/` (about 0.85 GB per million
 entries); delete them when you're done.
 
 The UI's API types are generated from `crates/keepnet-proto`. After changing a type

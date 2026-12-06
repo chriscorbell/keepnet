@@ -181,8 +181,12 @@ Cancelling a job removes it; a failed job keeps it so that retrying resumes.
 
 `index.db` holds every node's file entries for search and offline browsing. It is
 derived data: delete it (with the hub stopped) and agents send everything again
-on their next connect. Plan for roughly 300 to 500 bytes of disk per indexed
-entry.
+on their next connect. Plan for roughly 1 KB of disk per indexed entry: about
+800 bytes for typical paths of around 110 characters, and more for deep or long
+ones (about 55 bytes plus 7 bytes per character of the full path). Most of it is
+the substring-search index, which covers every entry's folder path. A few million
+entries take a few gigabytes; see
+[performance.md](performance.md#how-big-the-index-is).
 
 Index settings are edited in the web UI (**Admin → Indexing**) and pushed to
 agents:

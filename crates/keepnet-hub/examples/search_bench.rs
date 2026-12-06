@@ -2,8 +2,19 @@
 //! straight into an `index.db`, then times a fixed suite of queries.
 //!
 //! ```text
-//! cargo run --release -p keepnet-hub --example search_bench -- <entries> [db-path] [--rounds N]
+//! cargo run --release -p keepnet-hub --example search_bench -- <entries> [db-path] [--rounds N] [--shape realistic|compact]
 //! ```
+//!
+//! Two path shapes. `realistic` (the default) puts every unit of data under
+//! one of a few "shelves": two to five extra folders with full-word names
+//! below the area's base folder, the way real home folders, project trees,
+//! photo libraries and backups nest (`Pictures/Family Trips/2019 Italy/
+//! Rome/...`). Entries come out with a median depth around 9 and full paths
+//! of about 120 characters; that is the shape to size disks with. `compact`
+//! is the older, shallower layout (median depth 6, full paths of about 55
+//! characters) that the search timings were first recorded with; it is kept
+//! so those numbers can be reproduced, and its database is named
+//! `index-<entries>-compact.db`.
 //!
 //! Prefer `scripts/bench-search.sh`, which also keeps SQLite's temporary
 //! files next to the database. An existing `db-path` is reused (the run fails
@@ -698,6 +709,13 @@ fn deep_unit(em: &mut Em, base: &str) {
     }
 }
 
+/// How deep and long the generated paths are (see the module docs).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shape {
+    Realistic,
+    Compact,
+}
+
 struct Profile {
     name: &'static str,
     share: f64,
@@ -791,7 +809,35 @@ fn schema_objects(conn: &Connection) -> Vec<(String, String)> {
         .collect()
 }
 
-fn generate(path: &Path, total: u64, now: i64) -> anyhow::Result<()> {
+/// A folder below `base`, two to five levels down, named the way people
+/// name folders (several words, years, sometimes kebab or snake case), made
+/// with all its parents. Used as the place a unit of data lands.
+fn make_shelf(em: &mut Em, area: Area, base: &str) -> String {
+    let levels = em.rng.range(2, 5);
+    let mut path = base.to_string();
+    for _ in 0..levels {
+        let name = match (area, em.rng.below(6)) {
+            (Area::Projects, 0..=3) => em.v.kebab_r(&mut em.rng, 1, 3),
+            (_, 0) => format!(
+                "{} {}",
+                em.v.phrase_r(&mut em.rng, 1, 3),
+                em.rng.range(2008, 2025)
+            ),
+            (_, 1) => em.v.snake_r(&mut em.rng, 2, 3),
+            (_, 2) => em.v.phrase_r(&mut em.rng, 2, 4),
+            _ => em.v.phrase_r(&mut em.rng, 1, 3),
+        };
+        em.mk_path(&format!("{path}/{name}"));
+        path = format!("{path}/{name}");
+    }
+    if area == Area::Media {
+        em.mk_path(&format!("{path}/movies"));
+        em.mk_path(&format!("{path}/tv"));
+    }
+    path
+}
+
+fn generate(path: &Path, total: u64, now: i64, shape: Shape) -> anyhow::Result<()> {
     // The schema exactly as a hub creates it.
     drop(IndexStore::open(path)?);
     let conn = Connection::open(path)?;
@@ -855,12 +901,26 @@ fn generate(path: &Path, total: u64, now: i64) -> anyhow::Result<()> {
                 em.mk_path(&format!("{base}/tv"));
             }
         }
+        // Realistic shape: the shelves each area's units are placed under.
+        let shelves: Vec<Vec<String>> = p
+            .areas
+            .iter()
+            .map(|(area, base, weight)| {
+                if shape == Shape::Compact {
+                    return vec![base.to_string()];
+                }
+                // Wider for areas with many entries, never fewer than a few.
+                let share = (budget as f64 * *weight as f64 / weights as f64) / 1500.0;
+                let n = (share as usize).clamp(6, 400);
+                (0..n).map(|_| make_shelf(&mut em, *area, base)).collect()
+            })
+            .collect();
         while !em.full() {
             let mut pick = em.rng.below(weights as usize) as u32;
-            let (area, base, _) = *p
+            let ai = p
                 .areas
                 .iter()
-                .find(|a| {
+                .position(|a| {
                     if pick < a.2 {
                         true
                     } else {
@@ -869,6 +929,11 @@ fn generate(path: &Path, total: u64, now: i64) -> anyhow::Result<()> {
                     }
                 })
                 .unwrap();
+            let area = p.areas[ai].0;
+            let pool = &shelves[ai];
+            // A few shelves hold most of the units.
+            let idx = ((pool.len() as f64) * em.rng.unit().powf(1.8)) as usize;
+            let base = pool[idx.min(pool.len() - 1)].as_str();
             match area {
                 Area::Photos => photo_unit(&mut em, base),
                 Area::Music => music_unit(&mut em, base),
@@ -969,6 +1034,78 @@ fn remove_db_files_but_main(path: &Path) {
         p.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(p));
     }
+}
+
+/// Prints what the file costs per entry, what the paths look like and where
+/// the bytes are (per table and index, from SQLite's `dbstat`).
+fn print_size_report(c: &Connection, file_bytes: u64, total: i64) -> anyhow::Result<()> {
+    println!(
+        "size: {:.0} bytes per entry ({} bytes / {total} entries, checkpointed, WAL not included)",
+        file_bytes as f64 / total as f64,
+        file_bytes
+    );
+    // Every 20th row: ids follow generation order, so this is a fair sample.
+    let mut depths: Vec<i64> = Vec::new();
+    let mut lens: Vec<i64> = Vec::new();
+    let mut names: Vec<i64> = Vec::new();
+    let mut stmt = c.prepare(
+        "SELECT length(parent) - length(replace(parent, '/', '')) + 1, \
+                length(parent) + length(name) + 1, length(name) \
+         FROM entries WHERE id % 20 = 0 AND name <> ''",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    for r in rows {
+        let (d, l, n): (i64, i64, i64) = r?;
+        depths.push(d);
+        lens.push(l);
+        names.push(n);
+    }
+    for v in [&mut depths, &mut lens, &mut names] {
+        v.sort_unstable();
+    }
+    let q = |v: &[i64], p: f64| v[((v.len() - 1) as f64 * p) as usize];
+    let mean = |v: &[i64]| v.iter().sum::<i64>() as f64 / v.len().max(1) as f64;
+    println!(
+        "paths (sample of {}): depth p50 {} p90 {} max {}; full path chars mean {:.0} p50 {} p90 {}; name chars mean {:.0} p50 {} p90 {}",
+        depths.len(),
+        q(&depths, 0.5),
+        q(&depths, 0.9),
+        depths.last().copied().unwrap_or(0),
+        mean(&lens),
+        q(&lens, 0.5),
+        q(&lens, 0.9),
+        mean(&names),
+        q(&names, 0.5),
+        q(&names, 0.9)
+    );
+    let (dirs, files): (i64, i64) = c.query_row(
+        "SELECT COALESCE(SUM(kind = 1), 0), COALESCE(SUM(kind <> 1), 0) FROM entries",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (folders_with_kids, widest): (i64, i64) = c.query_row(
+        "SELECT COUNT(*), MAX(n) FROM (SELECT COUNT(*) n FROM entries GROUP BY nkey, parent)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    println!(
+        "{dirs} folders, {files} other entries; {folders_with_kids} folders hold entries (widest {widest})"
+    );
+    println!("\n| table / index | MB | bytes per entry |\n|---|---:|---:|");
+    let mut stmt = c.prepare(
+        "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name HAVING SUM(pgsize) > 1048576 ORDER BY 2 DESC",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for r in rows {
+        let (name, bytes) = r?;
+        println!(
+            "| {name} | {:.0} | {:.0} |",
+            bytes as f64 / 1048576.0,
+            bytes as f64 / total as f64
+        );
+    }
+    println!();
+    Ok(())
 }
 
 // --- Queries ----------------------------------------------------------------------------
@@ -1208,6 +1345,7 @@ fn main() -> anyhow::Result<()> {
     let mut entries: Option<u64> = None;
     let mut db: Option<PathBuf> = None;
     let mut rounds = 8usize;
+    let mut shape = Shape::Realistic;
     let mut time_sql: Vec<String> = Vec::new();
     let mut one_off: Vec<String> = Vec::new();
     while let Some(a) = args.next() {
@@ -1217,6 +1355,12 @@ fn main() -> anyhow::Result<()> {
         } else if a == "--time-sql" {
             // Development aid: time a statement (a SELECT) against the database.
             time_sql.extend(args.next());
+        } else if a == "--shape" {
+            shape = match args.next().as_deref() {
+                Some("realistic") => Shape::Realistic,
+                Some("compact") => Shape::Compact,
+                other => anyhow::bail!("--shape takes realistic or compact, not {other:?}"),
+            };
         } else if a == "--rounds" {
             rounds = args.next().and_then(|v| v.parse().ok()).unwrap_or(8);
         } else if entries.is_none() {
@@ -1225,9 +1369,17 @@ fn main() -> anyhow::Result<()> {
             db = Some(PathBuf::from(a));
         }
     }
-    let entries = entries
-        .ok_or_else(|| anyhow::anyhow!("usage: search_bench <entries> [db-path] [--rounds N]"))?;
-    let db = db.unwrap_or_else(|| PathBuf::from(format!("target/bench/index-{entries}.db")));
+    let entries = entries.ok_or_else(|| {
+        anyhow::anyhow!(
+            "usage: search_bench <entries> [db-path] [--rounds N] [--shape realistic|compact]"
+        )
+    })?;
+    let db = db.unwrap_or_else(|| {
+        PathBuf::from(match shape {
+            Shape::Realistic => format!("target/bench/index-{entries}.db"),
+            Shape::Compact => format!("target/bench/index-{entries}-compact.db"),
+        })
+    });
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1264,7 +1416,7 @@ fn main() -> anyhow::Result<()> {
         let tmp = PathBuf::from(tmp);
         remove_db_files(&tmp);
         let t = Instant::now();
-        generate(&tmp, entries, now)?;
+        generate(&tmp, entries, now, shape)?;
         remove_db_files_but_main(&tmp);
         std::fs::rename(&tmp, &db)?;
         gen_secs = Some(t.elapsed().as_secs_f64());
@@ -1376,6 +1528,10 @@ fn main() -> anyhow::Result<()> {
             .map(|m| m.len())
             .unwrap_or(0);
         println!("database: {} (+ {} WAL)", kb(size), kb(wal));
+        {
+            let c = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            print_size_report(&c, size, total)?;
+        }
         if let Some(s) = gen_secs {
             println!("generation: {s:.0}s");
         }

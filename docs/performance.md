@@ -8,7 +8,7 @@ below can be reproduced (and compared after a change) on any machine.
 | List a 10,000-entry folder on a LAN | under 300 ms | 20 ms median, 33 ms p95 through the API; 36 ms in the browser | pass |
 | UI ready, cold load, on a LAN | under 1 s | 101 ms median (small folder), 175 ms (10,000-entry folder) | pass |
 | Initial JavaScript | under 300 KiB gzipped, viewers on demand | 128 KiB on the wire, one script; viewers load only when opened | pass |
-| Search over 5 million indexed entries | under 100 ms | median 5 ms, p95 69 ms, slowest query 94 ms | pass, thin margin on a few queries |
+| Search over 5 million indexed entries | under 100 ms | median 7 ms, p95 57 ms, slowest query 95 ms | pass, thin margin on a few queries |
 | Thumbnail after scrolling into view, uncached | about 500 ms | 90 ms image, 290 ms video poster, 7 ms PDF (hub side) | pass |
 | Cached thumbnail | immediate | 0-1 ms from the hub; none from the browser's cache | pass |
 | Agent at idle | under 30 MB RSS, near 0% CPU | 8 MiB at start, 10-11 MiB after indexing 100,000 files; 0.02% CPU over 60 s | pass |
@@ -36,7 +36,7 @@ same machine only.
 | --- | --- | --- |
 | `scripts/bench-list.sh` | 10,000-entry listing through the hub API with a real agent | seconds |
 | `scripts/bench-web.sh` | cold load, first rows of big folders, JS on the wire (Playwright) | a minute |
-| `scripts/bench-search.sh 5000000` | search over a synthetic 5M-entry index | 3-4 minutes, 2.2 GB in `target/bench/` |
+| `scripts/bench-search.sh 5000000` | search over a synthetic 5M-entry index, and the index's size per entry | 4 minutes, 4.2 GB in `target/bench/` |
 | `scripts/bench-agent.sh` | agent idle memory and CPU, walk throughput, indexing throttle | 3 minutes |
 | `scripts/check-previews.sh -- --release --test perf_thumbs -- --ignored --nocapture` | thumbnail latency, in the tool container | 5 minutes the first time |
 
@@ -50,8 +50,8 @@ regression of an order of magnitude, never machine noise):
 - the bench scripts parse (`bash -n`) and the perf Playwright files type-check.
 
 The timing runs are kept out of the checks because they are slow, need a quiet machine and
-(for search) gigabytes of disk. Delete `target/bench/index-*.db` when you are done with the
-search benchmark.
+(for search) gigabytes of disk. Delete `target/bench/index-*.db` (about 0.85 GB per million entries) when you are done with
+the search benchmark.
 
 ## 1. Listing a 10,000-entry folder
 
@@ -128,9 +128,11 @@ in the build and load when the matching viewer opens:
 ## 3. Search over 5 million entries
 
 **Method.** `scripts/bench-search.sh 5000000` builds a synthetic index of 5,000,001 rows in
-six nodes (realistic paths, names, sizes and dates, accented and decomposed Unicode, deep
-trees; 2.22 GB, 148 s to generate) and times 64 queries, 8 rounds each, with a warm cache
-(`crates/keepnet-hub/examples/search_bench.rs`). The queries cover common and rare words,
+six nodes (paths, names, sizes and dates shaped like real machines, accented and decomposed
+Unicode, deep trees; 4.17 GB, 167 s to generate) and times 64 queries, 8 rounds each, with a
+warm cache (`crates/keepnet-hub/examples/search_bench.rs`). The paths are deliberately
+realistic, see [How big the index is](#how-big-the-index-is) for the distribution. The queries
+cover common and rare words,
 one to three characters, multi-term, path matches, filters (type, size, date, node), filter-only
 and non-ASCII searches, and four concurrent searches. The timing is of the hub's search
 function, the same code the `/api/v1/search` endpoint calls; it does not include the HTTP
@@ -140,28 +142,99 @@ request and the JSON of 50 hits (a few milliseconds).
 
 | query type | p50 | p95 | max |
 | --- | ---: | ---: | ---: |
-| common word | 0.1 ms | 0.2 | 0.3 |
-| exact name or prefix | 0.1 ms | 2.5 | 2.9 |
-| rare word | 2.4 ms | 3.0 | 3.1 |
-| no match | 0.3 ms | 0.3 | 0.4 |
-| non-ASCII | 3.9 ms | 42.7 | 45.1 |
-| filter only | 2.0 ms | 69.5 | 73.9 |
-| 3 characters | 19.6 ms | 48.2 | 48.3 |
-| filtered | 24.5 ms | 56.2 | 59.1 |
-| selective filter | 29.4 ms | 56.1 | 56.5 |
-| 1-2 characters | 45.3 ms | 45.8 | 46.2 |
-| 4 concurrent | 48.0 ms | 52.6 | 57.9 |
-| short + long term | 50.4 ms | 60.0 | 61.3 |
-| multi-term | 60.0 ms | 79.4 | 86.5 |
-| path match | 65.2 ms | 91.0 | 93.7 |
-| **all 640 samples** | **5.4 ms** | **69.1** | **93.7** |
+| common word | 0.1 ms | 0.2 | 0.2 |
+| exact name or prefix | 0.1 ms | 2.6 | 3.3 |
+| rare word | 2.5 ms | 4.0 | 4.7 |
+| no match | 0.4 ms | 0.4 | 0.6 |
+| non-ASCII | 6.0 ms | 44.1 | 45.7 |
+| filter only | 1.6 ms | 67.6 | 94.8 |
+| 3 characters | 20.5 ms | 49.0 | 49.0 |
+| filtered | 24.7 ms | 56.3 | 56.6 |
+| selective filter | 22.7 ms | 49.6 | 51.9 |
+| 1-2 characters | 45.4 ms | 45.7 | 46.0 |
+| 4 concurrent | 48.9 ms | 53.3 | 54.9 |
+| short + long term | 49.9 ms | 50.5 | 50.7 |
+| multi-term | 54.5 ms | 64.0 | 65.8 |
+| path match | 53.1 ms | 66.1 | 67.8 |
+| **all 640 samples** | **7.1 ms** | **56.9** | **94.8** |
+
+(An earlier run on shorter synthetic paths, `--shape compact`, gave a median of 5.4 ms and a
+p95 of 69 ms; the realistic paths cost a little at the median and the two runs are within the
+noise of a shared machine at the tail. Nothing in this table changed because of a code change.)
 
 Every query is under 100 ms, but the slowest ones (path matches such as `documents invoice`,
-multi-term queries such as `report 2023`) have only about 10% headroom on this machine. The
+multi-term queries such as `report 2023`, and the filter-only queries over the whole index)
+have little headroom on this machine. The
 first run of this benchmark, while the machine was fully loaded with other builds, had a
 multi-term p95 of 118 ms and a maximum of 220 ms, so a busy hub can exceed the target on those
 queries. Queries that match a very common 1-2 character term scan many rows and sit around
 45 ms.
+
+### How big the index is
+
+`index.db` costs about **800 to 1,100 bytes per indexed entry** with real-world paths, not
+the 300 to 500 bytes this page and the configuration docs used to say. A deployment that
+indexed about 7.5 million entries reached 7.7 GB (about 1 KB per entry). The old figure came
+from a generator whose paths were half as long as real ones (median depth 6, 55 characters);
+the cost is almost linear in path length because every entry stores its folder path as text
+in three places.
+
+**Method.** The same benchmark reports the size of the checkpointed file (WAL not included) per entry, the paths it generated, and a per-table and per-index
+breakdown from SQLite's `dbstat`. `--shape realistic` is the default; `--shape compact` is
+the older shallow layout. The realistic shape puts each unit of data (a photo month, a music
+album, a project, a document folder, a backup tree) under one of a few "shelves": two to five
+extra folders with word-based names under the area's base folder, so folders are wide (the
+widest holds 3,000 to 5,900 entries) and paths run deep. Measured over the generated entries:
+
+| | realistic (default) | compact |
+| --- | ---: | ---: |
+| depth (folders above the entry), median / 90th percentile | 9 / 12 | 6 / 8 |
+| full path characters, mean / median / 90th percentile | 112 / 109 / 150 | 55 / 51 / 78 |
+| name characters, mean / median / 90th percentile | 17 / 13 / 28 | 17 / 12 / 27 |
+| folders | 4.7% of entries | 4.3% |
+| **bytes per entry, 1M entries** | **816** | **439** |
+| **bytes per entry, 5M entries** | **834** | |
+
+Where the bytes go (5M realistic entries, 4.17 GB):
+
+| table or index | what it holds | MB | bytes per entry |
+| --- | --- | ---: | ---: |
+| `entries_fts_data` | the trigram index over name and folder path: one posting per 3-character window | 2,371 | 497 |
+| `entries` | the rows (folder path, name, size, dates) | 707 | 148 |
+| `entries_loc` | unique index on node, folder path, name (repeats both strings) | 601 | 126 |
+| `entries_name` | case-insensitive name index for exact and prefix search | 159 | 33 |
+| `entries_mtime` | newest-first walks and date filters | 72 | 15 |
+| `entries_fts_docsize` | FTS5 per-row token counts | 66 | 14 |
+
+A good rule is **about 55 bytes plus 7 bytes per character of the full path**: 439 B at 55
+characters, 816 B at 109, about 1,070 B at 145. The trigram index is the biggest part (60%)
+and grows with path length because it indexes the folder path of every entry, which is what
+makes path searches such as `projects src` fast. Paths of 150 characters or more, which are
+common under long file-sync, photo-library and application-data folders, are what take a
+real index to 1 KB per entry.
+
+Things measured that did **not** help enough to change the schema (1M entries, loaded in
+2,000-row batches the way the hub applies them, against the 846 B baseline):
+
+| option | result |
+| --- | --- |
+| `columnsize=0` on the FTS table (drops `entries_fts_docsize`) | 835 B, -1.3%; needs the trigram index rebuilt |
+| drop `entries_name` | 810 B, -4%, but exact and prefix searches become scans |
+| FTS5 `pgsz` 4000 | 853 B, +0.8% |
+| SQLite page size 8192 | 842 B, -0.5% |
+| `optimize` after loading incrementally | 850 B, no change (loading in batches costs 3.7% against the one-pass rebuild the benchmark uses) |
+| FTS5 `detail=column` or `none` | not tried: the search uses phrase and column-filtered queries, which need the default `detail=full` |
+
+The two real savings are structural, and neither is a small change: store each folder once
+and give entries a folder id instead of a path (`entries` and `entries_loc` shrink by about
+two thirds), and trigram-index only names and folders instead of every entry's whole path
+(the trigram index drops by roughly 60%, but a path query then has to match folders first).
+Together they might bring an entry to roughly 300 to 350 bytes (an estimate from the table
+above, not a measurement). They change the schema and the
+search code, so they would be a rebuild of every hub's index; they are not done. Deleting
+entries also leaves free pages in the file that later writes reuse but that are never
+returned to the operating system, so a hub whose files churn heavily can be larger than a
+fresh index of the same size.
 
 ## 4. Thumbnails
 
