@@ -6,51 +6,164 @@ use crate::paths::{self, Target};
 use keepnet_proto::fs::EntryDetails;
 use keepnet_proto::{EntryKind, ErrorBody, ErrorCode, FileEntry, path};
 use std::fs::Metadata;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 
 /// How long counting a folder's entries may take. A huge or slow folder (or a
 /// network mount that stalls) is left without a count rather than slowing the
 /// pane down.
 pub const COUNT_BUDGET: Duration = Duration::from_secs(2);
 
+/// How long looking up the owner's and group's names may take. Past that the
+/// numeric ids are shown.
+pub const NAME_BUDGET: Duration = Duration::from_secs(1);
+
 /// How many entries are read between looks at the clock.
 const COUNT_CHECK_EVERY: u64 = 256;
 
-/// `Details`: the entry exactly as `Stat` reports it, and its details.
-pub async fn details(wire: String) -> Result<(FileEntry, EntryDetails), ErrorBody> {
-    details_within(wire, COUNT_BUDGET).await
+/// How many threads of the blocking pool each kind of Details work may hold
+/// at once.
+///
+/// A read that hangs in the kernel (a dead network mount, a name service that
+/// doesn't answer) can't be interrupted: the request times out and is
+/// answered, but its thread stays stuck until the OS gives up. Every
+/// re-selection of the same folder would add another, and the pool is shared
+/// with every other request of the agent. So each kind of work has a fixed
+/// number of slots, and a slot is only given back when its thread actually
+/// returns. When none is free, the work is skipped (the count and the names
+/// are optional) instead of queueing.
+const STAT_SLOTS: usize = 16;
+const NAME_SLOTS: usize = 4;
+const COUNT_SLOTS: usize = 4;
+
+/// The slots of each kind of blocking work (see [`STAT_SLOTS`]).
+#[derive(Clone)]
+struct Gates {
+    stat: Arc<Semaphore>,
+    names: Arc<Semaphore>,
+    count: Arc<Semaphore>,
 }
 
-async fn details_within(
-    wire: String,
-    budget: Duration,
-) -> Result<(FileEntry, EntryDetails), ErrorBody> {
+impl Gates {
+    fn new(stat: usize, names: usize, count: usize) -> Gates {
+        Gates {
+            stat: Arc::new(Semaphore::new(stat)),
+            names: Arc::new(Semaphore::new(names)),
+            count: Arc::new(Semaphore::new(count)),
+        }
+    }
+}
+
+/// Runs `work` on the blocking pool if `gate` has a free slot. The slot moves
+/// into the closure, so it is released when the thread ends, not when the
+/// caller stops waiting for it. `None` when every slot is taken.
+fn spawn_gated<T: Send + 'static>(
+    gate: &Arc<Semaphore>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<tokio::task::JoinHandle<T>> {
+    let slot = Arc::clone(gate).try_acquire_owned().ok()?;
+    Some(tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        work()
+    }))
+}
+
+type CountFn = dyn Fn(&Path, Duration, &AtomicBool) -> Option<u64> + Send + Sync;
+type NamesFn = dyn Fn(u32, u32) -> (Option<String>, Option<String>) + Send + Sync;
+
+/// Everything Details does that can block on the OS, apart from the stat.
+/// Swapped for stand-ins that hang in the tests.
+#[derive(Clone)]
+struct Probe {
+    count: Arc<CountFn>,
+    names: Arc<NamesFn>,
+}
+
+impl Probe {
+    fn system() -> Probe {
+        Probe {
+            count: Arc::new(count_blocking),
+            names: Arc::new(names_blocking),
+        }
+    }
+}
+
+/// What a Details request uses: slots, budgets and the OS lookups.
+#[derive(Clone)]
+struct Env {
+    gates: Gates,
+    probe: Probe,
+    count_budget: Duration,
+    name_budget: Duration,
+}
+
+static SYSTEM: LazyLock<Env> = LazyLock::new(|| Env {
+    gates: Gates::new(STAT_SLOTS, NAME_SLOTS, COUNT_SLOTS),
+    probe: Probe::system(),
+    count_budget: COUNT_BUDGET,
+    name_budget: NAME_BUDGET,
+});
+
+/// `Details`: the entry exactly as `Stat` reports it, and its details.
+pub async fn details(wire: String) -> Result<(FileEntry, EntryDetails), ErrorBody> {
+    details_in(&SYSTEM, wire).await
+}
+
+async fn details_in(env: &Env, wire: String) -> Result<(FileEntry, EntryDetails), ErrorBody> {
     // The protected-place check looks at links on disk, which can hang on a
     // dead network mount: it runs on the blocking pool with the metadata.
-    let (entry, mut details, count_native) =
-        tokio::task::spawn_blocking(move || metadata_blocking(&paths::resolve_checked(&wire)?))
-            .await
-            .map_err(|e| {
-                ErrorBody::new(ErrorCode::Internal, format!("details task failed: {e}"))
-            })??;
-    if let Some(native) = count_native {
-        details.item_count = count_entries(native, budget).await;
+    let stat = spawn_gated(&env.gates.stat, move || {
+        metadata_blocking(&paths::resolve_checked(&wire)?)
+    })
+    .ok_or_else(|| {
+        ErrorBody::new(
+            ErrorCode::Timeout,
+            "too many lookups are stuck on unresponsive storage (an unresponsive network drive?)",
+        )
+    })?;
+    let Gathered {
+        entry,
+        mut details,
+        ids,
+        count,
+    } = stat
+        .await
+        .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("details task failed: {e}")))??;
+    // Looking up names (users, groups) can hang too, on a directory service
+    // that doesn't answer; the numeric ids stay in their place then.
+    if let Some((uid, gid)) = ids {
+        let (owner, group) = lookup_names(env, uid, gid).await;
+        details.owner = owner.or(details.owner);
+        details.group = group.or(details.group);
+    }
+    if let Some(native) = count {
+        details.item_count = count_entries(env, native).await;
     }
     Ok((entry, details))
 }
 
-/// The entry, the details that come from its metadata, and the native path of
-/// a folder whose entries should be counted.
-type Gathered = (FileEntry, EntryDetails, Option<std::path::PathBuf>);
+/// What the stat gathered: the entry, the details that come from its
+/// metadata, the (uid, gid) whose names are still to be looked up, and the
+/// native path of a folder whose entries should be counted.
+struct Gathered {
+    entry: FileEntry,
+    details: EntryDetails,
+    ids: Option<(u32, u32)>,
+    count: Option<PathBuf>,
+}
 
 fn metadata_blocking(target: &Target) -> Result<Gathered, ErrorBody> {
     let (wire, native) = match target {
         Target::VirtualRoot => {
-            let entry = FileEntry::new("", "/", EntryKind::Dir, 0);
-            return Ok((entry, EntryDetails::default(), None));
+            return Ok(Gathered {
+                entry: FileEntry::new("", "/", EntryKind::Dir, 0),
+                details: EntryDetails::default(),
+                ids: None,
+                count: None,
+            });
         }
         Target::Path { wire, native } => (wire.as_str(), native.as_path()),
     };
@@ -63,16 +176,23 @@ fn metadata_blocking(target: &Target) -> Result<Gathered, ErrorBody> {
     } else {
         meta
     };
-    let details = details_of(&described);
+    let (details, ids) = details_of(&described);
     let count = (entry.kind == EntryKind::Dir
         && !entry.unreadable
         && crate::tcc::blocked_native(native).is_none())
     .then(|| native.to_path_buf());
-    Ok((entry, details, count))
+    Ok(Gathered {
+        entry,
+        details,
+        ids,
+        count,
+    })
 }
 
-/// The fields the OS reports for `meta` (everything but the item count).
-fn details_of(meta: &Metadata) -> EntryDetails {
+/// The fields the OS reports for `meta` (everything but the item count), and
+/// the ids whose names to look up. The owner and group start out as the
+/// numeric ids.
+fn details_of(meta: &Metadata) -> (EntryDetails, Option<(u32, u32)>) {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut details = EntryDetails {
         created_ms: meta.created().ok().and_then(|t| {
@@ -85,28 +205,59 @@ fn details_of(meta: &Metadata) -> EntryDetails {
         ..EntryDetails::default()
     };
     #[cfg(unix)]
-    {
+    let ids = {
         use std::os::unix::fs::MetadataExt;
         details.mode = Some(meta.mode() & 0o7777);
         let (uid, gid) = (meta.uid(), meta.gid());
-        details.owner = Some(crate::sysuser::uid_name(uid).unwrap_or_else(|| uid.to_string()));
-        details.group = Some(crate::sysuser::gid_name(gid).unwrap_or_else(|| gid.to_string()));
+        details.owner = Some(uid.to_string());
+        details.group = Some(gid.to_string());
+        Some((uid, gid))
+    };
+    #[cfg(not(unix))]
+    let ids = None;
+    (details, ids)
+}
+
+/// The names of `uid` and `gid`, each `None` when the system has no entry,
+/// when the lookup doesn't finish within the name budget, or when every slot
+/// for name lookups is held by one that is still stuck.
+async fn lookup_names(env: &Env, uid: u32, gid: u32) -> (Option<String>, Option<String>) {
+    let names = Arc::clone(&env.probe.names);
+    let Some(work) = spawn_gated(&env.gates.names, move || names(uid, gid)) else {
+        return (None, None);
+    };
+    match tokio::time::timeout(env.name_budget, work).await {
+        Ok(Ok(names)) => names,
+        _ => (None, None),
     }
-    details
+}
+
+fn names_blocking(uid: u32, gid: u32) -> (Option<String>, Option<String>) {
+    #[cfg(unix)]
+    {
+        (crate::sysuser::uid_name(uid), crate::sysuser::gid_name(gid))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (uid, gid);
+        (None, None)
+    }
 }
 
 /// How many entries `native` holds directly (hidden ones included, Keepnet's
 /// own names and names a listing would skip left out, so the count matches
-/// the listing). `None` when it can't be read or doesn't finish within
-/// `budget`.
-async fn count_entries(native: std::path::PathBuf, budget: Duration) -> Option<u64> {
+/// the listing). `None` when it can't be read, doesn't finish within the
+/// budget, or every slot for counting is held by a count that is still stuck.
+async fn count_entries(env: &Env, native: PathBuf) -> Option<u64> {
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&cancel);
-    let work = tokio::task::spawn_blocking(move || count_blocking(&native, budget, &stop));
+    let (count, budget) = (Arc::clone(&env.probe.count), env.count_budget);
+    let work = spawn_gated(&env.gates.count, move || count(&native, budget, &stop))?;
     match tokio::time::timeout(budget + Duration::from_millis(250), work).await {
         Ok(Ok(count)) => count,
         // A stalled read can't be interrupted; tell the loop to stop if it
-        // ever wakes up, and move on without a count.
+        // ever wakes up, and move on without a count. Its slot stays taken
+        // until it does.
         _ => {
             cancel.store(true, Ordering::Relaxed);
             None
@@ -140,6 +291,22 @@ fn count_blocking(native: &Path, budget: Duration, cancel: &AtomicBool) -> Optio
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn env_with(count_budget: Duration) -> Env {
+        Env {
+            gates: Gates::new(STAT_SLOTS, NAME_SLOTS, COUNT_SLOTS),
+            probe: Probe::system(),
+            count_budget,
+            name_budget: NAME_BUDGET,
+        }
+    }
+
+    async fn details_within(
+        wire: String,
+        budget: Duration,
+    ) -> Result<(FileEntry, EntryDetails), ErrorBody> {
+        details_in(&env_with(budget), wire).await
+    }
 
     fn w(p: &Path) -> String {
         p.to_str().unwrap().to_string()
@@ -303,5 +470,175 @@ mod tests {
         guard.set_granted(true);
         let (_, d) = details(w(&docs)).await.unwrap();
         assert_eq!(d.item_count, Some(1));
+    }
+
+    /// A lookup that never returns until `release` is sent to it, counting how
+    /// many threads started it and how many are still inside.
+    struct Hang {
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        inside: Arc<std::sync::atomic::AtomicUsize>,
+        release: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl Hang {
+        fn new() -> Hang {
+            Hang {
+                started: Arc::default(),
+                inside: Arc::default(),
+                release: tokio::sync::watch::channel(false).0,
+            }
+        }
+
+        /// Blocks the calling (blocking-pool) thread until released.
+        fn block(&self) -> impl Fn() + Send + Sync + 'static {
+            let (started, inside) = (Arc::clone(&self.started), Arc::clone(&self.inside));
+            let release = self.release.clone();
+            move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                inside.fetch_add(1, Ordering::SeqCst);
+                let mut rx = release.subscribe();
+                while !*rx.borrow_and_update() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                inside.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        fn started(&self) -> usize {
+            self.started.load(Ordering::SeqCst)
+        }
+
+        async fn until_gone(&self) {
+            self.release.send(true).unwrap();
+            while self.inside.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    fn hung_counts(hang: &Hang, slots: usize) -> Env {
+        let block = hang.block();
+        Env {
+            gates: Gates::new(STAT_SLOTS, NAME_SLOTS, slots),
+            probe: Probe {
+                count: Arc::new(move |_: &Path, _, _: &AtomicBool| {
+                    block();
+                    Some(7)
+                }),
+                names: Arc::new(names_blocking),
+            },
+            count_budget: Duration::from_millis(20),
+            name_budget: NAME_BUDGET,
+        }
+    }
+
+    async fn folder() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"").unwrap();
+        let wire = w(dir.path());
+        (dir, wire)
+    }
+
+    #[tokio::test]
+    async fn a_hung_count_holds_one_slot_and_never_more_than_the_slots() {
+        let (_dir, wire) = folder().await;
+        let hang = Hang::new();
+        let env = hung_counts(&hang, 2);
+        // Every call still answers: the entry and its details, no count.
+        for _ in 0..6 {
+            let (entry, d) = details_in(&env, wire.clone()).await.unwrap();
+            assert_eq!(entry.kind, EntryKind::Dir);
+            assert_eq!(d.item_count, None);
+            assert!(d.mode.is_some());
+        }
+        // Only two counts ever got a thread; the other four were skipped.
+        assert_eq!(hang.started(), 2);
+        assert_eq!(env.gates.count.available_permits(), 0);
+        // The slots come back when the stuck threads end, and counting works.
+        hang.until_gone().await;
+        let freed = env.gates.count.clone();
+        while freed.available_permits() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // (The count function waits for the release again: a new call starts
+        // exactly one more thread, and answers right away since it's released.)
+        let before = hang.started();
+        let env = Env {
+            count_budget: Duration::from_secs(5),
+            ..env
+        };
+        let (_, d) = details_in(&env, wire).await.unwrap();
+        assert_eq!(hang.started(), before + 1);
+        assert_eq!(d.item_count, Some(7));
+    }
+
+    #[tokio::test]
+    async fn stuck_counts_leave_the_other_lookups_working() {
+        let (_dir, wire) = folder().await;
+        let hang = Hang::new();
+        let env = hung_counts(&hang, 1);
+        details_in(&env, wire.clone()).await.unwrap();
+        assert_eq!(env.gates.count.available_permits(), 0);
+        // A file (no count) and the names still work with the slot taken.
+        let file = std::path::Path::new(&wire).join("a");
+        let (_, d) = details_in(&env, w(&file)).await.unwrap();
+        assert!(d.owner.is_some() && d.group.is_some());
+        hang.until_gone().await;
+    }
+
+    #[tokio::test]
+    async fn hung_name_lookups_fall_back_to_ids_and_are_bounded() {
+        let (_dir, wire) = folder().await;
+        let hang = Hang::new();
+        let block = hang.block();
+        let env = Env {
+            gates: Gates::new(STAT_SLOTS, 1, COUNT_SLOTS),
+            probe: Probe {
+                count: Arc::new(count_blocking),
+                names: Arc::new(move |_, _| {
+                    block();
+                    (Some("alice".into()), Some("staff".into()))
+                }),
+            },
+            count_budget: COUNT_BUDGET,
+            name_budget: Duration::from_millis(20),
+        };
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&wire).unwrap();
+        for _ in 0..4 {
+            let (_, d) = details_in(&env, wire.clone()).await.unwrap();
+            assert_eq!(d.owner, Some(meta.uid().to_string()));
+            assert_eq!(d.group, Some(meta.gid().to_string()));
+            assert_eq!(d.item_count, Some(1), "the rest of the answer is intact");
+        }
+        assert_eq!(hang.started(), 1);
+        hang.until_gone().await;
+    }
+
+    #[tokio::test]
+    async fn names_come_from_the_lookup_when_it_answers() {
+        let (_dir, wire) = folder().await;
+        let env = Env {
+            probe: Probe {
+                count: Arc::new(count_blocking),
+                names: Arc::new(|_, _| (Some("alice".into()), None)),
+            },
+            ..env_with(COUNT_BUDGET)
+        };
+        let (_, d) = details_in(&env, wire).await.unwrap();
+        assert_eq!(d.owner.as_deref(), Some("alice"));
+        // A group without a name keeps its id.
+        assert!(d.group.as_deref().is_some_and(|g| g.parse::<u32>().is_ok()));
+    }
+
+    #[tokio::test]
+    async fn stat_with_every_slot_stuck_is_a_timeout_error_not_a_wait() {
+        let (_dir, wire) = folder().await;
+        let env = Env {
+            gates: Gates::new(0, NAME_SLOTS, COUNT_SLOTS),
+            ..env_with(COUNT_BUDGET)
+        };
+        let err = details_in(&env, wire).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
     }
 }

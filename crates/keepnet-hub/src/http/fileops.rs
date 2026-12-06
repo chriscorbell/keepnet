@@ -4,7 +4,7 @@ use super::extract::ApiJson;
 use super::library::{drop_paths, rewrite_paths};
 use super::nodes::resolve_node;
 use crate::error::{ApiErr, ApiResult};
-use crate::fileops::{audit_file, detached, location, node_writable, write_request};
+use crate::fileops::{audit_file, audit_file_to, detached, location, node_writable, write_request};
 use crate::nodes::NodeRow;
 use crate::state::{AppState, Shared};
 use axum::extract::{Path, State};
@@ -182,7 +182,8 @@ async fn rename(
     detached(async move {
         match write_request(&state, &row.id, request).await {
             Ok(WriteResponse::Done { entry }) => {
-                audit_file(&state, "file.rename", &target, Ok(()), &detail).await;
+                let dest = location(&row.name, &entry.path);
+                audit_file_to(&state, "file.rename", &target, Ok(()), &detail, Some(&dest)).await;
                 let new = entry.path.clone();
                 adjust_library(&state, &row.id, move |c, id| {
                     rewrite_paths(c, id, &wire, &new)
@@ -287,7 +288,8 @@ async fn run_transfer(
                     location(&row.name, &entry.path),
                     conflict_detail(mode)
                 );
-                audit_file(state, action, &target, Ok(()), &detail).await;
+                let dest = location(&row.name, &entry.path);
+                audit_file_to(state, action, &target, Ok(()), &detail, Some(&dest)).await;
                 if op == TransferOp::Move {
                     let new = entry.path.clone();
                     adjust_library(state, &row.id, move |c, id| {

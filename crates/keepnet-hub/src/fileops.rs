@@ -116,6 +116,19 @@ pub async fn audit_file(
     result: Result<(), &ErrorBody>,
     detail: &str,
 ) {
+    audit_file_to(state, action, target, result, detail, None).await;
+}
+
+/// [`audit_file`] for a rename, move or copy: `dest` is where the item went
+/// (`node:/wire/path`), kept only when the change succeeded.
+pub async fn audit_file_to(
+    state: &AppState,
+    action: &str,
+    target: &str,
+    result: Result<(), &ErrorBody>,
+    detail: &str,
+    dest: Option<&str>,
+) {
     let (result, detail) = match result {
         Ok(()) => ("ok".to_string(), detail.to_string()),
         Err(e) => {
@@ -131,7 +144,9 @@ pub async fn audit_file(
             (code, detail)
         }
     };
-    crate::audit::record(&state.db, "owner", action, target, &result, &detail).await;
+    let dest = dest.filter(|_| result == "ok");
+    crate::audit::record_with_dest(&state.db, "owner", action, target, &result, &detail, dest)
+        .await;
 }
 
 #[cfg(test)]

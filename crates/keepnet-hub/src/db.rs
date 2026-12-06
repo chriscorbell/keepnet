@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_files.sql"),
     include_str!("../migrations/0005_transfers.sql"),
     include_str!("../migrations/0006_prefs_places.sql"),
+    include_str!("../migrations/0007_audit_dest.sql"),
 ];
 
 const POOL_SIZE: usize = 4;
@@ -125,6 +126,24 @@ impl Db {
         })
         .await
     }
+}
+
+/// Test helper: a database file at the schema of migration `version` (the
+/// number of migrations applied), for `seed` to fill with rows as an older
+/// release wrote them. Opening it with [`Db::open`] then migrates it.
+#[cfg(test)]
+pub fn create_at_version(
+    path: &Path,
+    version: usize,
+    seed: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) {
+    let conn = open_connection(path).unwrap();
+    for sql in &MIGRATIONS[..version] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", version as i64)
+        .unwrap();
+    seed(&conn).unwrap();
 }
 
 /// True when a SQLite error is a UNIQUE/PRIMARY KEY constraint violation.

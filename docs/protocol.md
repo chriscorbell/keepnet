@@ -407,15 +407,24 @@ reports for the path (links followed, the same path checks, errors and timeout a
 | Field | Meaning |
 | --- | --- |
 | `created_ms` | Creation (birth) time in Unix milliseconds, where the filesystem keeps one. |
-| `owner`, `group` | Unix: the names for the uid and gid, or the number as a string when it has no name. Not set on Windows. |
+| `owner`, `group` | Unix: the names for the uid and gid, or the number as a string when it has no name, when the lookup takes more than about 1 second, or when too many earlier lookups are still stuck (see below). Not set on Windows. |
 | `mode` | Unix permission bits (`mode & 0o7777`, so `0o644` is `420`). Not set on Windows. |
 | `read_only` | Windows: the read-only attribute. Unix: no write bit for anyone. |
-| `item_count` | Folders only: the entries directly inside, hidden ones included, counted without looking at each entry (Keepnet's own `.keepnet-trash` and partial files and names that aren't UTF-8 are left out, as in a listing). Left out when the agent may not open the folder, or when counting takes more than about 2 seconds. |
+| `item_count` | Folders only: the entries directly inside, hidden ones included, counted without looking at each entry (Keepnet's own `.keepnet-trash` and partial files and names that aren't UTF-8 are left out, as in a listing). Left out when the agent may not open the folder, when counting takes more than about 2 seconds, or when too many earlier counts are still stuck (see below). |
 
 For a link, `details` describes the target, like `entry`. A path macOS privacy
 protection keeps the agent out of (no Full Disk Access) fails the way `stat` and
 `list_dir` do, with `permission_denied`, and a protected folder is never opened to
 count it.
+
+A read that hangs in the kernel (a dead network mount, a directory service that
+doesn't answer) can't be interrupted, so its thread stays stuck after the request
+has been answered. The agent therefore limits how many threads Details work may
+hold: 16 for the stat, 4 for name lookups and 4 for counting, each slot given back
+only when its thread actually returns. When no slot is free, a count is left out
+and names stay numeric (the rest of the answer is unchanged); when every stat slot
+is stuck the request fails at once with `timeout` instead of queueing behind them.
+Other requests are not affected.
 
 ### Nodes and bytes
 
@@ -523,7 +532,7 @@ resumes from the last confirmed byte instead of starting over.
 | `GET /api/v1/recent?limit=` | Recent files, newest first; `limit` 1 to 200, default 50. |
 | `POST /api/v1/recent` | Record one: `{node, path, action}` with `opened`, `previewed` or `downloaded` (`204`). |
 | `DELETE /api/v1/recent` | Clear the list (`204`). |
-| `GET /api/v1/audit?action=file.&node=..&result=error&q=..&limit=..&before=..` | The audit log, newest first, with filters (`result` is `ok` or `error`). `limit` is 1 to 500 (default 100); `before` is an entry id, for the next page. The Activity page uses this one. `target=node:/wire/path` (the Details pane's Activity tab) keeps the rows about one location: those whose `target` is that path or anything inside it, plus successful moves and copies whose destination (the `to node:/path (...)` in the detail) is that path or inside it, and successful renames whose new name makes that path. Paths are normalized like other endpoints' (`400 invalid_request` when it doesn't look like `node:/path`); `%`, `_` and `/a/b` versus `/a/bc` are matched literally and exactly. It combines with the other filters and with `limit` and `before`. |
+| `GET /api/v1/audit?action=file.&node=..&result=error&q=..&limit=..&before=..` | The audit log, newest first, with filters (`result` is `ok` or `error`). `limit` is 1 to 500 (default 100); `before` is an entry id, for the next page. The Activity page uses this one. `target=node:/wire/path` (the Details pane's Activity tab) keeps the rows about one location: those whose `target` is that path or anything inside it, plus the rows whose `dest` is that path or inside it. `dest` is where a successful rename, move or copy put the item (`node:/wire/path`, the item's new path; no other row has one, and failed attempts have none); rows from before it existed were filled in when the hub was upgraded (from the `to ...` detail). Both columns are indexed, so the match is a pair of range lookups, not a scan. Paths are normalized like other endpoints' (`400 invalid_request` when it doesn't look like `node:/path`) and matched exactly as recorded: byte for byte, so case matters (`/C:/Users` and `/c:/users` are different locations on Windows, as paths are recorded the way they were sent), `%`, `_` and `/a/b` versus `/a/bc` are literal. Copies and moves made as transfer jobs (`transfer.copy`, `transfer.move`) are found by their source only. It combines with the other filters and with `limit` and `before`. |
 
 ### Preferences
 

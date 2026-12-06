@@ -2,7 +2,7 @@
 
 use crate::db::Db;
 use crate::util::now_ms;
-use keepnet_proto::api::{AuditEntry, AuditQuery, ConflictMode};
+use keepnet_proto::api::{AuditEntry, AuditQuery};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params, params_from_iter};
 
@@ -15,24 +15,64 @@ pub fn insert(
     result: &str,
     detail: &str,
 ) -> rusqlite::Result<()> {
+    insert_with_dest(conn, actor, action, target, result, detail, None)
+}
+
+/// [`insert`] for a successful rename, move or copy: `dest` is where the item
+/// ended up (`node:/wire/path`), which the `target` filter searches along
+/// with `target`.
+pub fn insert_with_dest(
+    conn: &Connection,
+    actor: &str,
+    action: &str,
+    target: &str,
+    result: &str,
+    detail: &str,
+    dest: Option<&str>,
+) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO audit_log(at, actor, action, target, result, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![now_ms(), actor, action, target, result, detail],
+        "INSERT INTO audit_log(at, actor, action, target, result, detail, dest) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![now_ms(), actor, action, target, result, detail, dest],
     )?;
     Ok(())
 }
 
 /// Best-effort audit entry: a failure to log is itself logged, never fatal.
 pub async fn record(db: &Db, actor: &str, action: &str, target: &str, result: &str, detail: &str) {
-    let (actor, action, target, result, detail) = (
+    record_with_dest(db, actor, action, target, result, detail, None).await;
+}
+
+/// [`record`] with the destination of a successful rename, move or copy.
+pub async fn record_with_dest(
+    db: &Db,
+    actor: &str,
+    action: &str,
+    target: &str,
+    result: &str,
+    detail: &str,
+    dest: Option<&str>,
+) {
+    let (actor, action, target, result, detail, dest) = (
         actor.to_string(),
         action.to_string(),
         target.to_string(),
         result.to_string(),
         detail.to_string(),
+        dest.map(str::to_string),
     );
     if let Err(e) = db
-        .call(move |c| insert(c, &actor, &action, &target, &result, &detail))
+        .call(move |c| {
+            insert_with_dest(
+                c,
+                &actor,
+                &action,
+                &target,
+                &result,
+                &detail,
+                dest.as_deref(),
+            )
+        })
         .await
     {
         tracing::error!("could not write audit entry: {e}");
@@ -63,13 +103,6 @@ pub fn list(
     rows.collect()
 }
 
-const ALL_CONFLICT_MODES: [ConflictMode; 4] = [
-    ConflictMode::Ask,
-    ConflictMode::Replace,
-    ConflictMode::KeepBoth,
-    ConflictMode::Skip,
-];
-
 /// Splits and normalizes an [`AuditQuery::target`] (`node:/wire/path`) into
 /// the node name and the normalized wire path.
 pub fn parse_target(raw: &str) -> Result<(String, String), String> {
@@ -83,50 +116,41 @@ pub fn parse_target(raw: &str) -> Result<(String, String), String> {
 }
 
 /// The `target` filter's clause and arguments for the location `node:path`
-/// (already normalized): rows whose target is that location or inside it,
-/// plus the changes that put something there: successful moves and copies
-/// whose destination (`to node:/dest (conflict)` in the detail) is the
-/// location or inside it, and a successful rename whose new name makes the
-/// location (a rename records the new name only, so its destination is the
-/// target's folder plus that name). Everything is compared with `substr` and
-/// equality, never `LIKE`, so `%` and `_` in names are ordinary characters,
-/// and `/a/b` never matches `/a/bc`.
+/// (already normalized): rows whose target is that location or inside it, plus
+/// the changes that put something there (a successful rename, move or copy
+/// records where the item went in `dest`; see migration 0007).
+///
+/// Both columns are indexed, and "inside" is the range of strings that start
+/// with `node:/path/`: from that prefix up to the same text with its last `/`
+/// replaced by the next character (`0`). Comparisons are binary (so exact:
+/// the match is case-sensitive, and `%` and `_` are ordinary characters, as
+/// there is no `LIKE`), and `/a/b` never matches `/a/bc`.
+///
+/// `EXPLAIN QUERY PLAN` shows `MULTI-INDEX OR` over `audit_target_idx` and
+/// `audit_dest_idx` for this clause (see the test `the_target_filter_uses_its_indexes`).
 fn target_clause(node: &str, path: &str, args: &mut Vec<Value>) -> String {
-    let text = |s: &str| Value::Text(s.to_string());
-    let len = |s: &str| Value::Integer(s.chars().count() as i64);
-    let base = path.trim_end_matches('/');
     let exact = format!("{node}:{path}");
-    let inside = format!("{node}:{base}/");
-    let to_inside = format!("to {inside}");
-    // `file.move` and `file.copy` details: `to <location> (<conflict>)`.
-    let to_exact: Vec<String> = ALL_CONFLICT_MODES
-        .iter()
-        .map(|m| format!("to {exact} ({})", crate::http::fileops::conflict_detail(*m)))
-        .collect();
-
-    let mut sql = String::from("(target = ? OR substr(target, 1, ?) = ?");
-    args.extend([text(&exact), len(&inside), text(&inside)]);
-    sql.push_str(" OR (result = 'ok' AND action IN ('file.move', 'file.copy') AND (substr(detail, 1, ?) = ? OR detail IN (");
-    args.extend([len(&to_inside), text(&to_inside)]);
-    sql.push_str(&vec!["?"; to_exact.len()].join(", "));
-    args.extend(to_exact.iter().map(|d| text(d)));
-    sql.push_str(")))");
-    if let Some(parent) = keepnet_proto::path::parent(path) {
-        let parent_prefix = format!("{node}:{}/", parent.trim_end_matches('/'));
-        let name = keepnet_proto::path::file_name(path);
-        sql.push_str(
-            " OR (result = 'ok' AND action = 'file.rename' AND detail = ? \
-             AND substr(target, 1, ?) = ? AND instr(substr(target, ?), '/') = 0)",
-        );
+    // The root's prefix is `node:/` too, so everything on the node is inside.
+    let prefix = format!("{node}:{}/", path.trim_end_matches('/'));
+    let upper = format!("{}0", &prefix[..prefix.len() - 1]);
+    // One indexed lookup per column and shape, so the planner can't pick a
+    // walk down the primary key (which is what it does for a `before` cursor,
+    // and would read the whole table for a location with few rows).
+    let mut branches = Vec::new();
+    for col in ["target", "dest"] {
+        branches.push(format!("SELECT id FROM audit_log WHERE {col} = ?"));
+        branches.push(format!(
+            "SELECT id FROM audit_log WHERE {col} >= ? AND {col} < ?"
+        ));
         args.extend([
-            text(&format!("to {name}")),
-            len(&parent_prefix),
-            text(&parent_prefix),
-            Value::Integer(parent_prefix.chars().count() as i64 + 1),
+            Value::Text(exact.clone()),
+            Value::Text(prefix.clone()),
+            Value::Text(upper.clone()),
         ]);
     }
-    sql.push(')');
-    sql
+    // The arguments above were pushed per column; the placeholders per branch
+    // consume them in that same order (exact, prefix, upper).
+    format!("id IN ({})", branches.join(" UNION "))
 }
 
 /// Newest first, with the optional filters of [`AuditQuery`] (all combined
@@ -135,6 +159,24 @@ fn target_clause(node: &str, path: &str, args: &mut Vec<Value>) -> String {
 /// ordinary characters; the `q` match is case-insensitive for ASCII letters.
 /// `result` is `ok` or `error` (anything else matches nothing).
 pub fn list_filtered(conn: &Connection, q: &AuditQuery) -> rusqlite::Result<Vec<AuditEntry>> {
+    let (sql, args) = filtered_sql(q);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |r| {
+        Ok(AuditEntry {
+            id: r.get(0)?,
+            at_ms: r.get(1)?,
+            actor: r.get(2)?,
+            action: r.get(3)?,
+            target: r.get(4)?,
+            result: r.get(5)?,
+            detail: r.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// The statement and arguments behind [`list_filtered`].
+fn filtered_sql(q: &AuditQuery) -> (String, Vec<Value>) {
     let mut clauses: Vec<String> = Vec::new();
     let mut args: Vec<Value> = Vec::new();
     if let Some(before) = q.before {
@@ -182,22 +224,11 @@ pub fn list_filtered(conn: &Connection, q: &AuditQuery) -> rusqlite::Result<Vec<
         format!("WHERE {} ", clauses.join(" AND "))
     };
     args.push(Value::Integer(i64::from(limit)));
-    let mut stmt = conn.prepare(&format!(
+    let sql = format!(
         "SELECT id, at, actor, action, target, result, detail FROM audit_log \
          {where_sql}ORDER BY id DESC LIMIT ?"
-    ))?;
-    let rows = stmt.query_map(params_from_iter(args), |r| {
-        Ok(AuditEntry {
-            id: r.get(0)?,
-            at_ms: r.get(1)?,
-            actor: r.get(2)?,
-            action: r.get(3)?,
-            target: r.get(4)?,
-            result: r.get(5)?,
-            detail: r.get(6)?,
-        })
-    })?;
-    rows.collect()
+    );
+    (sql, args)
 }
 
 #[cfg(test)]
@@ -382,84 +413,141 @@ mod tests {
         assert!(next.iter().all(|e| e.id < cursor));
     }
 
+    /// action, target, result, detail, and the `dest` a current hub records.
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+    );
+
+    const LOCATED: &[Row] = &[
+        // The folder itself, a sibling sharing its prefix, its contents.
+        ("file.mkdir", "node-a:/a/b", "ok", "", None),
+        ("file.mkdir", "node-a:/a/bc", "ok", "", None),
+        ("file.upload", "node-a:/a/b/f.txt", "ok", "12 bytes", None),
+        ("file.upload", "node-a:/a/bc/g.txt", "ok", "12 bytes", None),
+        ("file.upload", "node-ab:/a/b/f.txt", "ok", "12 bytes", None),
+        // A rename of /a/b/old.txt to new.txt records only the new name.
+        (
+            "file.rename",
+            "node-a:/a/b/old.txt",
+            "ok",
+            "to new.txt",
+            Some("node-a:/a/b/new.txt"),
+        ),
+        (
+            "file.rename",
+            "node-a:/a/bc/old.txt",
+            "ok",
+            "to new.txt",
+            Some("node-a:/a/bc/new.txt"),
+        ),
+        (
+            "file.rename",
+            "node-a:/a/b/deep/old.txt",
+            "ok",
+            "to new.txt",
+            Some("node-a:/a/b/deep/new.txt"),
+        ),
+        (
+            "file.rename",
+            "node-a:/a/b/x.txt",
+            "conflict",
+            "to new.txt",
+            None,
+        ),
+        // Moves and copies record the destination in the detail.
+        (
+            "file.move",
+            "node-a:/z/m.txt",
+            "ok",
+            "to node-a:/a/b/m.txt (ask)",
+            Some("node-a:/a/b/m.txt"),
+        ),
+        (
+            "file.move",
+            "node-a:/z/n.txt",
+            "ok",
+            "to node-a:/a/bc/n.txt (ask)",
+            Some("node-a:/a/bc/n.txt"),
+        ),
+        (
+            "file.move",
+            "node-a:/z/o.txt",
+            "ok",
+            "to node-ab:/a/b/o.txt (ask)",
+            Some("node-ab:/a/b/o.txt"),
+        ),
+        (
+            "file.copy",
+            "node-a:/z/p.txt",
+            "ok",
+            "to node-a:/a/b/p.txt (replace; any existing item went to the trash)",
+            Some("node-a:/a/b/p.txt"),
+        ),
+        // A failed move names the destination folder, not an entry.
+        (
+            "file.move",
+            "node-a:/z/q.txt",
+            "conflict",
+            "to node-a:/a/b (ask)",
+            None,
+        ),
+        // A destination with a parenthesis in its name.
+        (
+            "file.move",
+            "node-a:/z/r.txt",
+            "ok",
+            "to node-a:/a/x (1) (keep_both)",
+            Some("node-a:/a/x (1)"),
+        ),
+        // Wildcards are ordinary characters.
+        ("file.upload", "node-a:/w/50%_done.txt", "ok", "", None),
+        ("file.upload", "node-a:/w/50xxdone.txt", "ok", "", None),
+        (
+            "file.move",
+            "node-a:/z/s.txt",
+            "ok",
+            "to node-a:/w/100%_ok.txt (skip)",
+            Some("node-a:/w/100%_ok.txt"),
+        ),
+        (
+            "file.move",
+            "node-a:/z/t.txt",
+            "ok",
+            "to node-a:/w/100xxok.txt (skip)",
+            Some("node-a:/w/100xxok.txt"),
+        ),
+    ];
+
+    /// A database written by this version: the rows carry their `dest`.
     async fn located() -> (tempfile::TempDir, Db) {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("k.db")).unwrap();
-        let rows = [
-            // The folder itself, a sibling sharing its prefix, its contents.
-            ("file.mkdir", "node-a:/a/b", "ok", ""),
-            ("file.mkdir", "node-a:/a/bc", "ok", ""),
-            ("file.upload", "node-a:/a/b/f.txt", "ok", "12 bytes"),
-            ("file.upload", "node-a:/a/bc/g.txt", "ok", "12 bytes"),
-            ("file.upload", "node-ab:/a/b/f.txt", "ok", "12 bytes"),
-            // A rename of /a/b/old.txt to new.txt records only the new name.
-            ("file.rename", "node-a:/a/b/old.txt", "ok", "to new.txt"),
-            ("file.rename", "node-a:/a/bc/old.txt", "ok", "to new.txt"),
-            (
-                "file.rename",
-                "node-a:/a/b/deep/old.txt",
-                "ok",
-                "to new.txt",
-            ),
-            ("file.rename", "node-a:/a/b/x.txt", "conflict", "to new.txt"),
-            // Moves and copies record the destination in the detail.
-            (
-                "file.move",
-                "node-a:/z/m.txt",
-                "ok",
-                "to node-a:/a/b/m.txt (ask)",
-            ),
-            (
-                "file.move",
-                "node-a:/z/n.txt",
-                "ok",
-                "to node-a:/a/bc/n.txt (ask)",
-            ),
-            (
-                "file.move",
-                "node-a:/z/o.txt",
-                "ok",
-                "to node-ab:/a/b/o.txt (ask)",
-            ),
-            (
-                "file.copy",
-                "node-a:/z/p.txt",
-                "ok",
-                "to node-a:/a/b/p.txt (replace; any existing item went to the trash)",
-            ),
-            // A failed move names the destination folder, not an entry.
-            (
-                "file.move",
-                "node-a:/z/q.txt",
-                "conflict",
-                "to node-a:/a/b (ask)",
-            ),
-            // A destination with a parenthesis in its name.
-            (
-                "file.move",
-                "node-a:/z/r.txt",
-                "ok",
-                "to node-a:/a/x (1) (keep_both)",
-            ),
-            // Wildcards are ordinary characters.
-            ("file.upload", "node-a:/w/50%_done.txt", "ok", ""),
-            ("file.upload", "node-a:/w/50xxdone.txt", "ok", ""),
-            (
-                "file.move",
-                "node-a:/z/s.txt",
-                "ok",
-                "to node-a:/w/100%_ok.txt (skip)",
-            ),
-            (
-                "file.move",
-                "node-a:/z/t.txt",
-                "ok",
-                "to node-a:/w/100xxok.txt (skip)",
-            ),
-        ];
-        for (a, t, r, d) in rows {
-            record(&db, "owner", a, t, r, d).await;
+        for (a, t, r, d, dest) in LOCATED {
+            record_with_dest(&db, "owner", a, t, r, d, *dest).await;
         }
+        (dir, db)
+    }
+
+    /// The same rows as a release from before the `dest` column wrote them,
+    /// opened (and migrated) by this one.
+    async fn located_legacy() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        crate::db::create_at_version(&path, 6, |c| {
+            for (a, t, r, d, _) in LOCATED {
+                c.execute(
+                    "INSERT INTO audit_log(at, actor, action, target, result, detail) \
+                     VALUES (1, 'owner', ?1, ?2, ?3, ?4)",
+                    params![a, t, r, d],
+                )?;
+            }
+            Ok(())
+        });
+        let db = Db::open(&path).unwrap();
         (dir, db)
     }
 
@@ -490,16 +578,21 @@ mod tests {
 
     #[tokio::test]
     async fn the_target_filter_matches_a_file_a_folder_and_what_is_inside() {
-        let (_dir, db) = located().await;
+        for (_dir, db) in [located().await, located_legacy().await] {
+            check_the_target_filter_matches_a_file_a_folder_and_what_is_inside(&db).await;
+        }
+    }
+
+    async fn check_the_target_filter_matches_a_file_a_folder_and_what_is_inside(db: &Db) {
         // One file: its own rows, and the rename that produced its name.
         assert_eq!(
-            at(&db, "node-a:/a/b/f.txt").await,
+            at(db, "node-a:/a/b/f.txt").await,
             ["file.upload node-a:/a/b/f.txt"]
         );
         // A folder: itself, anything inside it at any depth, and what was
         // moved or copied into it. Not `/a/bc`, not another node.
         assert_eq!(
-            at(&db, "node-a:/a/b").await,
+            at(db, "node-a:/a/b").await,
             [
                 "file.copy node-a:/z/p.txt",
                 "file.mkdir node-a:/a/b",
@@ -511,7 +604,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            at(&db, "node-a:/a/bc").await,
+            at(db, "node-a:/a/bc").await,
             [
                 "file.mkdir node-a:/a/bc",
                 "file.move node-a:/z/n.txt",
@@ -521,87 +614,102 @@ mod tests {
         );
         // The same path on another node is a different location.
         assert_eq!(
-            at(&db, "node-ab:/a/b").await,
+            at(db, "node-ab:/a/b").await,
             [
                 "file.move node-a:/z/o.txt",
                 "file.upload node-ab:/a/b/f.txt"
             ]
         );
         // A trailing slash and doubled slashes spell the same folder.
-        assert_eq!(at(&db, "node-a:/a/b/").await.len(), 7);
+        assert_eq!(at(db, "node-a:/a/b/").await.len(), 7);
     }
 
     #[tokio::test]
     async fn renames_and_moves_are_found_under_their_new_name() {
-        let (_dir, db) = located().await;
+        for (_dir, db) in [located().await, located_legacy().await] {
+            check_renames_and_moves_are_found_under_their_new_name(&db).await;
+        }
+    }
+
+    async fn check_renames_and_moves_are_found_under_their_new_name(db: &Db) {
         // The renamed file, under the name it has now.
         assert_eq!(
-            at(&db, "node-a:/a/b/new.txt").await,
+            at(db, "node-a:/a/b/new.txt").await,
             ["file.rename node-a:/a/b/old.txt"]
         );
         // Not in another folder that shares the new name, and not when the
         // rename failed.
         assert_eq!(
-            at(&db, "node-a:/a/bc/new.txt").await,
+            at(db, "node-a:/a/bc/new.txt").await,
             ["file.rename node-a:/a/bc/old.txt"]
         );
-        assert!(at(&db, "node-a:/a/new.txt").await.is_empty());
+        assert!(at(db, "node-a:/a/new.txt").await.is_empty());
         assert_eq!(
-            at(&db, "node-a:/a/b/deep/new.txt").await,
+            at(db, "node-a:/a/b/deep/new.txt").await,
             ["file.rename node-a:/a/b/deep/old.txt"]
         );
         // A move or copy destination.
         assert_eq!(
-            at(&db, "node-a:/a/b/m.txt").await,
+            at(db, "node-a:/a/b/m.txt").await,
             ["file.move node-a:/z/m.txt"]
         );
         assert_eq!(
-            at(&db, "node-a:/a/b/p.txt").await,
+            at(db, "node-a:/a/b/p.txt").await,
             ["file.copy node-a:/z/p.txt"]
         );
-        assert!(at(&db, "node-a:/a/b/n.txt").await.is_empty());
+        assert!(at(db, "node-a:/a/b/n.txt").await.is_empty());
         // A failed move's destination is a folder it didn't reach.
         assert!(
-            at(&db, "node-a:/a")
+            at(db, "node-a:/a")
                 .await
                 .iter()
                 .all(|g| !g.contains("q.txt"))
         );
         // A name that itself contains " (" isn't taken for its parent.
         assert_eq!(
-            at(&db, "node-a:/a/x (1)").await,
+            at(db, "node-a:/a/x (1)").await,
             ["file.move node-a:/z/r.txt"]
         );
-        assert!(at(&db, "node-a:/a/x").await.is_empty());
+        assert!(at(db, "node-a:/a/x").await.is_empty());
     }
 
     #[tokio::test]
     async fn wildcards_in_the_target_are_literal() {
-        let (_dir, db) = located().await;
+        for (_dir, db) in [located().await, located_legacy().await] {
+            check_wildcards_in_the_target_are_literal(&db).await;
+        }
+    }
+
+    async fn check_wildcards_in_the_target_are_literal(db: &Db) {
         assert_eq!(
-            at(&db, "node-a:/w/50%_done.txt").await,
+            at(db, "node-a:/w/50%_done.txt").await,
             ["file.upload node-a:/w/50%_done.txt"]
         );
         assert_eq!(
-            at(&db, "node-a:/w/100%_ok.txt").await,
+            at(db, "node-a:/w/100%_ok.txt").await,
             ["file.move node-a:/z/s.txt"]
         );
-        assert!(at(&db, "node-a:/w/%").await.is_empty());
-        assert!(at(&db, "node-a:/%").await.is_empty());
-        assert!(at(&db, "node-%:/w/50%_done.txt").await.is_empty());
+        assert!(at(db, "node-a:/w/%").await.is_empty());
+        assert!(at(db, "node-a:/%").await.is_empty());
+        assert!(at(db, "node-%:/w/50%_done.txt").await.is_empty());
         // The root holds everything on the node.
         assert_eq!(
-            at(&db, "node-a:/").await.len(),
+            at(db, "node-a:/").await.len(),
             18,
             "all but the other node's upload"
         );
         // A malformed target matches nothing rather than everything.
-        assert!(at(&db, "nonsense").await.is_empty());
+        assert!(at(db, "nonsense").await.is_empty());
     }
 
     #[tokio::test]
     async fn the_target_filter_combines_and_pages() {
-        let (_dir, db) = located().await;
+        for (_dir, db) in [located().await, located_legacy().await] {
+            check_the_target_filter_combines_and_pages(&db).await;
+        }
+    }
+
+    async fn check_the_target_filter_combines_and_pages(db: &Db) {
         let q = |action: &str, before: Option<i64>, limit: Option<u32>| AuditQuery {
             target: Some("node-a:/a/b".into()),
             action: Some(action.into()),
@@ -610,7 +718,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            run(&db, q("file.rename", None, None)).await.len(),
+            run(db, q("file.rename", None, None)).await.len(),
             3,
             "target AND action"
         );
@@ -632,7 +740,173 @@ mod tests {
             result: Some("error".into()),
             ..Default::default()
         };
-        assert_eq!(run(&db, result).await, ["file.rename node-a:/a/b/x.txt"]);
+        assert_eq!(run(db, result).await, ["file.rename node-a:/a/b/x.txt"]);
+    }
+
+    async fn dests(db: &Db) -> Vec<(String, Option<String>)> {
+        db.call(|c| {
+            let mut stmt = c.prepare("SELECT target, dest FROM audit_log ORDER BY id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_backfill_gives_old_rows_the_dest_a_new_row_gets() {
+        let (_a, new) = located().await;
+        let (_b, old) = located_legacy().await;
+        let (new, old) = (dests(&new).await, dests(&old).await);
+        assert_eq!(new, old);
+        // Failures and other actions have none; the rest have one.
+        assert_eq!(new.iter().filter(|(_, d)| d.is_some()).count(), 10);
+    }
+
+    #[tokio::test]
+    async fn older_detail_formats_are_backfilled_and_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        crate::db::create_at_version(&path, 6, |c| {
+            let rows = [
+                // Before the detail said what happened to an item in the way.
+                (
+                    "file.copy",
+                    "node-a:/z/a.txt",
+                    "ok",
+                    "to node-a:/d/a.txt (replace)",
+                ),
+                ("file.move", "node-a:/z/b", "ok", "to node-a:/d/b (replace)"),
+                (
+                    "file.move",
+                    "node-a:/z/c",
+                    "ok",
+                    "to node-a:/d/c (replace; any existing item went to the trash)",
+                ),
+                (
+                    "file.copy",
+                    "node-a:/z/d",
+                    "ok",
+                    "to node-a:/d/d (keep_both)",
+                ),
+                // A name that looks like a suffix, and a rename at the root.
+                (
+                    "file.move",
+                    "node-a:/z/e",
+                    "ok",
+                    "to node-a:/d/e (ask) (skip)",
+                ),
+                ("file.rename", "node-a:/old", "ok", "to new"),
+                ("file.rename", "node-a:/D:/dir/old", "ok", "to 50% (1).txt"),
+                // Not successful, and not a change: no dest.
+                (
+                    "file.copy",
+                    "node-a:/z/f",
+                    "conflict",
+                    "to node-a:/d/f (ask); exists",
+                ),
+                ("file.upload", "node-a:/d/g", "ok", "to node-a:/d/g (ask)"),
+                ("file.rename", "node-a:/z/h", "ok", ""),
+                ("file.rename", "node-a:/z/i", "ok", "to "),
+            ];
+            for (a, t, r, d) in rows {
+                c.execute(
+                    "INSERT INTO audit_log(at, actor, action, target, result, detail) \
+                     VALUES (1, 'owner', ?1, ?2, ?3, ?4)",
+                    params![a, t, r, d],
+                )?;
+            }
+            Ok(())
+        });
+        let db = Db::open(&path).unwrap();
+        let dests: Vec<_> = dests(&db)
+            .await
+            .into_iter()
+            .map(|(_, d)| d.unwrap_or_default())
+            .collect();
+        assert_eq!(
+            dests,
+            [
+                "node-a:/d/a.txt",
+                "node-a:/d/b",
+                "node-a:/d/c",
+                "node-a:/d/d",
+                "node-a:/d/e (ask)",
+                "node-a:/new",
+                "node-a:/D:/dir/50% (1).txt",
+                "",
+                "",
+                "",
+                "",
+            ]
+        );
+        // Exact-path and folder queries find the legacy rows.
+        assert_eq!(
+            at(&db, "node-a:/d/a.txt").await,
+            ["file.copy node-a:/z/a.txt"]
+        );
+        assert_eq!(at(&db, "node-a:/d/b").await, ["file.move node-a:/z/b"]);
+        assert_eq!(at(&db, "node-a:/d/c").await, ["file.move node-a:/z/c"]);
+        assert_eq!(at(&db, "node-a:/new").await, ["file.rename node-a:/old"]);
+        assert_eq!(
+            at(&db, "node-a:/D:/dir").await,
+            ["file.rename node-a:/D:/dir/old"]
+        );
+        assert_eq!(
+            at(&db, "node-a:/d").await.len(),
+            6,
+            "five changes and the upload"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_target_match_is_exact_not_case_folded() {
+        let (_dir, db) = located().await;
+        assert!(at(&db, "node-a:/A/B/f.txt").await.is_empty());
+        assert!(at(&db, "Node-a:/a/b/f.txt").await.is_empty());
+        assert!(at(&db, "node-a:/a/b/M.txt").await.is_empty());
+    }
+
+    /// `target_clause` must let SQLite use the two indexes, whatever else the
+    /// query filters on, rather than scan the table.
+    #[tokio::test]
+    async fn the_target_filter_uses_its_indexes() {
+        let (_dir, db) = located().await;
+        let plans = db
+            .call(|c| {
+                let mut plans = Vec::new();
+                for (before, action) in [
+                    (None, None),
+                    (Some(100), None),
+                    (Some(100), Some("file.")),
+                    (None, Some("file.rename")),
+                ] {
+                    let q = AuditQuery {
+                        target: Some("node-a:/a/b".into()),
+                        before,
+                        action: action.map(Into::into),
+                        ..Default::default()
+                    };
+                    let (sql, args) = filtered_sql(&q);
+                    let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let rows = stmt.query_map(params_from_iter(args), |r| r.get::<_, String>(3))?;
+                    plans.push(rows.collect::<Result<Vec<_>, _>>()?.join(" | "));
+                }
+                Ok(plans)
+            })
+            .await
+            .unwrap();
+        for plan in plans {
+            assert!(!plan.contains("SCAN audit_log"), "{plan}");
+            for index in [
+                "COVERING INDEX audit_target_idx (target=?)",
+                "COVERING INDEX audit_target_idx (target>? AND target<?)",
+                "COVERING INDEX audit_dest_idx (dest=?)",
+                "COVERING INDEX audit_dest_idx (dest>? AND dest<?)",
+            ] {
+                assert!(plan.contains(index), "{index} in {plan}");
+            }
+        }
     }
 
     #[tokio::test]
