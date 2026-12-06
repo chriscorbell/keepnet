@@ -56,6 +56,14 @@ async fn defaults_until_something_is_set() {
     // An empty patch changes nothing but still answers.
     let r = patch(&hub, &cookie, json!({})).await;
     assert!(!r.prefs.show_hidden);
+    // A patch that changes nothing writes nothing: still "never set".
+    assert_eq!(r.updated_at_ms, 0);
+    let r = patch(&hub, &cookie, json!({"show_hidden": false, "theme": null})).await;
+    assert_eq!(r.updated_at_ms, 0);
+    let set = patch(&hub, &cookie, json!({"show_hidden": true})).await;
+    assert!(set.updated_at_ms > 0);
+    let again = patch(&hub, &cookie, json!({"show_hidden": true})).await;
+    assert_eq!(again.updated_at_ms, set.updated_at_ms);
     hub.shutdown().await;
 }
 

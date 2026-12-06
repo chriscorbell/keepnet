@@ -11,8 +11,9 @@ use tokio::sync::Semaphore;
 
 /// Migrations in order. Index + 1 is the `user_version` after applying, so
 /// the list must match the files in `migrations/` in file-number order (a
-/// test checks it) and a migration is never inserted before one that has
-/// already shipped.
+/// test checks it), and a new migration is only ever appended: inserting one
+/// before a migration that has already shipped would make upgraded
+/// databases skip it.
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_index.sql"),

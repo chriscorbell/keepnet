@@ -55,8 +55,14 @@ async fn patch_prefs(
             // Immediate: take the write lock before reading, so the merge
             // sees (and keeps) whatever a concurrent patch stored.
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut prefs = load(&tx, user)?.prefs;
+            let before = load(&tx, user)?;
+            let mut prefs = before.prefs.clone();
             merge(&mut prefs, patch);
+            // Nothing changed: no write, and `updated_at_ms` keeps meaning
+            // "last real change" (0 while nothing was ever set).
+            if prefs == before.prefs {
+                return Ok(before);
+            }
             let now = now_ms();
             let json = serde_json::to_string(&prefs)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
