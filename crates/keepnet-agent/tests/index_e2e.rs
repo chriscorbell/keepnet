@@ -105,8 +105,10 @@ fn settings(ignore: &[&str]) -> IndexSettings {
     }
 }
 
+/// The wire path of a native one (`/C:/Users/...` on Windows).
 fn s(p: &Path) -> String {
-    p.to_str().unwrap().to_string()
+    keepnet_agent::paths::native_to_wire(keepnet_agent::paths::Flavor::CURRENT, p.to_str().unwrap())
+        .unwrap()
 }
 
 fn write(p: &Path, body: &[u8]) {
@@ -199,8 +201,18 @@ async fn a_full_start_streams_batches_that_match_the_tree() {
         for i in 0..2105 {
             write(&root.join(format!("big/f{i:05}.txt")), b"x");
         }
-        std::os::unix::fs::symlink(root.join("docs"), root.join("link-to-docs")).unwrap();
-        std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("docs"), root.join("link-to-docs")).unwrap();
+            std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(root.join("docs"), root.join("link-to-docs"))
+                .unwrap();
+            std::os::windows::fs::symlink_file(root.join("nowhere"), root.join("dangling"))
+                .unwrap();
+        }
     })
     .await;
     let mut mirror = Mirror::new();
@@ -818,7 +830,7 @@ async fn a_root_that_is_no_longer_configured_is_removed_from_the_index() {
             .unwrap()
             .join("tree2");
         write(&second.join("old/kept.txt"), b"x");
-        cfg.index.roots.push(s(&second));
+        cfg.index.roots.push(second.to_str().unwrap().to_string());
     })
     .await;
     let second = env.root.parent().unwrap().join("tree2");
@@ -838,7 +850,7 @@ async fn a_root_that_is_no_longer_configured_is_removed_from_the_index() {
     // The owner drops the second root from the config and restarts the agent.
     env.agent.take().unwrap().stop().await;
     let mut cfg = AgentConfig::load(&env.sb.config_path()).unwrap();
-    cfg.index.roots = vec![s(&env.root)];
+    cfg.index.roots = vec![env.root.to_str().unwrap().to_string()];
     cfg.save(&env.sb.config_path()).unwrap();
     env.agent = Some(spawn_agent(&env.sb));
     let mut conn = env.hub.accept().await;

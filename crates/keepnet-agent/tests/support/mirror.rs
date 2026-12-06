@@ -117,7 +117,13 @@ impl Mirror {
 
     /// Entries below `root` as `relative path -> (kind, size)`.
     pub fn under(&self, root: &Path) -> BTreeMap<String, (EntryKind, u64)> {
-        let prefix = format!("{}/", root.to_str().unwrap());
+        // Index paths are wire paths (`/C:/Users/...` on Windows).
+        let wire = keepnet_agent::paths::native_to_wire(
+            keepnet_agent::paths::Flavor::CURRENT,
+            root.to_str().unwrap(),
+        )
+        .unwrap();
+        let prefix = format!("{wire}/");
         self.entries
             .iter()
             .filter_map(|(k, e)| {
