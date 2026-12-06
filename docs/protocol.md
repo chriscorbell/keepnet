@@ -432,7 +432,9 @@ entry's path. Results are ranked exact name, name prefix, substring, then path
 match, newest first within each, and include offline nodes marked `online: false`.
 Terms shorter than three characters only match at the start of a name.
 `exclude_hidden=true` leaves out entries with the hidden flag, entries whose name
-starts with `.`, and everything inside a folder whose name starts with `.`. It is
+starts with `.`, and everything inside a folder whose name starts with `.` below
+the node's index root (an index rooted inside a dot folder, such as `/srv/.data`,
+still finds its files). It is
 applied before the limit, so a query still returns up to `limit` visible results.
 It is not a filter by itself: an empty `q` still needs another one.
 

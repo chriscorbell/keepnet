@@ -1435,6 +1435,7 @@ fn main() -> anyhow::Result<()> {
                 id: format!("bench-{}", p.name),
                 name: p.name.to_string(),
                 online: i < 4,
+                roots: Vec::new(),
             })
             .collect();
         let total: i64 = index

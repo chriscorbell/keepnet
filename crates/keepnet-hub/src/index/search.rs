@@ -148,6 +148,11 @@ pub struct SearchNode {
     pub id: String,
     pub name: String,
     pub online: bool,
+    /// The folders its index starts from (wire paths, from the agent's
+    /// last index status); empty when unknown or the whole machine. Hiding
+    /// entries "inside a dot folder" only looks at folders below these, so an
+    /// index rooted inside a dot folder (`/srv/.data`) still finds its files.
+    pub roots: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -740,23 +745,80 @@ struct Filters {
     max_size: Option<i64>,
     /// Leave out hidden entries and anything inside a dot folder.
     exclude_hidden: bool,
+    /// Index roots other than `/` by nkey, longest first: a dot folder only
+    /// counts below the root an entry is in.
+    roots: HashMap<i64, Vec<String>>,
+}
+
+/// The part of `parent` below the deepest of `roots` that holds it (all of
+/// it when none does).
+fn below_root<'a>(roots: Option<&Vec<String>>, parent: &'a str) -> &'a str {
+    for root in roots.into_iter().flatten() {
+        if parent == root {
+            return "";
+        }
+        if let Some(rest) = parent.strip_prefix(root.as_str())
+            && rest.starts_with('/')
+        {
+            return rest;
+        }
+    }
+    parent
+}
+
+/// An SQL string literal.
+fn sql_text(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 /// The SQL form of "hidden" (alias `e`): the hidden flag, a name starting
-/// with `.`, or a folder on the way (`parent` holds the whole folder path,
-/// which always starts with `/`) whose name starts with `.`.
-const NOT_HIDDEN_SQL: &str =
-    " AND (e.flags & 2) = 0 AND e.name NOT LIKE '.%' AND e.parent NOT LIKE '%/.%'";
+/// with `.`, or a folder on the way below the entry's index root (`parent`
+/// holds the whole folder path, which always starts with `/`) whose name
+/// starts with `.`.
+fn not_hidden_sql(roots: &HashMap<i64, Vec<String>>) -> String {
+    // Deepest roots first, so an entry is judged below the root it is in.
+    let mut all: Vec<(i64, &String)> = roots
+        .iter()
+        .flat_map(|(k, rs)| rs.iter().map(move |r| (*k, r)))
+        .collect();
+    all.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    let mut dotted = String::from("CASE");
+    for (nkey, root) in all {
+        let len = root.len();
+        dotted.push_str(&format!(
+            " WHEN e.nkey = {nkey} AND (e.parent = {r} OR substr(e.parent, 1, {l1}) = {rs}) \
+             THEN substr(e.parent, {l1}) LIKE '%/.%'",
+            r = sql_text(root),
+            rs = sql_text(&format!("{root}/")),
+            l1 = len + 1,
+        ));
+    }
+    let dotted = if dotted == "CASE" {
+        // No roots to look below: the whole path counts (a CASE needs a WHEN).
+        "e.parent LIKE '%/.%'".to_string()
+    } else {
+        dotted + " ELSE e.parent LIKE '%/.%' END"
+    };
+    format!(" AND (e.flags & 2) = 0 AND e.name NOT LIKE '.%' AND NOT ({dotted})")
+}
 
-/// [`NOT_HIDDEN_SQL`] for a row read in Rust.
-fn is_hidden(flags: i64, name: &str, parent: &str) -> bool {
+/// [`not_hidden_sql`] for a row read in Rust.
+fn is_hidden(
+    roots: &HashMap<i64, Vec<String>>,
+    nkey: i64,
+    flags: i64,
+    name: &str,
+    parent: &str,
+) -> bool {
     flags & FLAG_HIDDEN != 0
         || name.starts_with('.')
-        || parent.split('/').any(|seg| seg.starts_with('.'))
+        || below_root(roots.get(&nkey), parent)
+            .split('/')
+            .any(|seg| seg.starts_with('.'))
 }
 
 impl Filters {
-    fn new(q: &SearchQuery, nkeys: Option<&[i64]>) -> Filters {
+    fn new(q: &SearchQuery, nkeys: Option<&[i64]>, known: &HashMap<i64, &SearchNode>) -> Filters {
         let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
         let mut f = Filters {
             sql: String::new(),
@@ -766,7 +828,22 @@ impl Filters {
             min_size: q.min_size.map(clamp),
             max_size: q.max_size.map(clamp),
             exclude_hidden: q.exclude_hidden == Some(true),
+            roots: HashMap::new(),
         };
+        if f.exclude_hidden {
+            for (nkey, node) in known {
+                let mut rs: Vec<String> = node
+                    .roots
+                    .iter()
+                    .filter(|r| r.as_str() != "/")
+                    .cloned()
+                    .collect();
+                rs.sort_by_key(|r| std::cmp::Reverse(r.len()));
+                if !rs.is_empty() {
+                    f.roots.insert(*nkey, rs);
+                }
+            }
+        }
         if !q.kind.is_empty() {
             let mut codes: Vec<i64> = q.kind.iter().map(|k| category_code(*k)).collect();
             codes.sort_unstable();
@@ -800,7 +877,7 @@ impl Filters {
         }
         f.sql.push_str(&f.mtime_sql.clone());
         if f.exclude_hidden {
-            f.sql.push_str(NOT_HIDDEN_SQL);
+            f.sql.push_str(&not_hidden_sql(&f.roots));
         }
         f
     }
@@ -899,7 +976,7 @@ fn search_index(
     if keys.is_empty() && restrict {
         return Ok(empty());
     }
-    let filters = Filters::new(query, restrict.then_some(keys.as_slice()));
+    let filters = Filters::new(query, restrict.then_some(keys.as_slice()), &known);
 
     let n_rows: i64 =
         conn.query_row("SELECT COALESCE(MAX(id), 0) FROM entries", [], |r| r.get(0))?;
@@ -1400,7 +1477,9 @@ impl Ctx<'_> {
             let mtime: Option<i64> = r.get(1)?;
             let name = r.get_ref(2)?.as_str().unwrap_or_default();
             let parent = r.get_ref(3)?.as_str().unwrap_or_default();
-            if self.filters.exclude_hidden && is_hidden(r.get(7)?, name, parent) {
+            if self.filters.exclude_hidden
+                && is_hidden(&self.filters.roots, r.get(4)?, r.get(7)?, name, parent)
+            {
                 continue;
             }
             if f(id, mtime.unwrap_or(i64::MIN), name, parent) {

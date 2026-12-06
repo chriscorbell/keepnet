@@ -978,6 +978,7 @@ async fn engine_matches_a_brute_force_model() {
             id: format!("id-{i}"),
             name: format!("node-{i}"),
             online: i == 0,
+            roots: Vec::new(),
         })
         .collect();
     let mut rows = build_rows(7, 1500);
@@ -1260,6 +1261,7 @@ async fn a_walk_that_gives_up_still_finds_the_old_matches_exactly() {
         id: "n".into(),
         name: "node-a".into(),
         online: true,
+        roots: Vec::new(),
     }];
     // The matching rows are the oldest ones (the last 1000 rows are "hay"),
     // so a newest-first walk can't find them within its budget.
@@ -1324,6 +1326,7 @@ impl Mini {
                 id: format!("id-{n}"),
                 name: n.to_string(),
                 online: true,
+                roots: Vec::new(),
             })
             .collect();
         Mini {
@@ -1517,6 +1520,7 @@ async fn a_common_term_walks_newest_first_and_stays_correct() {
         id: "n".into(),
         name: "node-a".into(),
         online: true,
+        roots: Vec::new(),
     }];
     index
         .write(|c| {
@@ -2236,6 +2240,7 @@ async fn exclude_hidden_gives_the_same_answer_on_every_plan() {
             id: env.ids[*n].clone(),
             name: n.to_string(),
             online: *online,
+            roots: Vec::new(),
         })
         .collect();
     let index = env.hub.hub.state().index.clone();
@@ -2274,6 +2279,50 @@ async fn exclude_hidden_gives_the_same_answer_on_every_plan() {
                 .map(|h| (h.node.clone(), h.entry.path.clone()))
                 .collect();
             assert_eq!(got, expect, "query {q:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn exclude_hidden_only_counts_dot_folders_below_the_index_root() {
+    // An index rooted inside a dot folder (a dev checkout, a container
+    // volume) still finds its files; dot folders below the root still hide.
+    let env = Env::new(&["node-a"], &[]).await;
+    let n = "node-a";
+    env.file(n, "/srv/.data/docs/report.txt", 1, 100).await;
+    env.file(n, "/srv/.data/.cache/report-cached.txt", 1, 110)
+        .await;
+    env.file(n, "/srv/.data/report-top.txt", 1, 120).await;
+    env.file(n, "/srv/.data2/report-other.txt", 1, 130).await;
+    env.file(n, "/elsewhere/.x/report-x.txt", 1, 140).await;
+    let index = env.hub.hub.state().index.clone();
+    let nodes = vec![SearchNode {
+        id: env.ids[n].clone(),
+        name: n.to_string(),
+        online: true,
+        roots: vec!["/".into(), "/srv/.data".into(), "/srv/.da'ta".into()],
+    }];
+    let mut tunings = all_tunings();
+    tunings.push(Tuning::default());
+    for (q, extra) in [("report", None), ("", Some(0i64))] {
+        let query = SearchQuery {
+            q: q.into(),
+            modified_after: extra,
+            exclude_hidden: Some(true),
+            limit: Some(50),
+            ..Default::default()
+        };
+        for t in &tunings {
+            let r = search_with(&index, &nodes, &query, patient(t.clone()))
+                .await
+                .unwrap();
+            let mut got: Vec<_> = r.hits.iter().map(|h| h.entry.path.clone()).collect();
+            got.sort();
+            assert_eq!(
+                got,
+                ["/srv/.data/docs/report.txt", "/srv/.data/report-top.txt"],
+                "query {q:?}"
+            );
         }
     }
 }

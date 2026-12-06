@@ -3,6 +3,7 @@
 use super::extract::ApiQuery;
 use crate::error::{ApiErr, ApiResult};
 use crate::index::search::{SearchError, SearchNode, search_with, validate};
+use crate::index::settings;
 use crate::nodes;
 use crate::state::Shared;
 use axum::extract::State;
@@ -25,12 +26,29 @@ async fn search_index(
 ) -> ApiResult<Json<SearchResponse>> {
     let started = Instant::now();
     validate(&query).map_err(ApiErr::invalid)?;
-    let rows = state.db.call(|c| nodes::all(c)).await?;
+    // The index roots matter only for leaving out what is inside dot folders.
+    let want_roots = query.exclude_hidden == Some(true);
+    let (rows, mut index_rows) = state
+        .db
+        .call(move |c| {
+            let index_rows = if want_roots {
+                settings::all_node_rows(c)?
+            } else {
+                Default::default()
+            };
+            Ok((nodes::all(c)?, index_rows))
+        })
+        .await?;
     let online = state.agents.online_ids();
     let nodes: Vec<SearchNode> = rows
         .into_iter()
         .map(|r| SearchNode {
             online: online.contains(&r.id),
+            roots: index_rows
+                .remove(&r.id)
+                .and_then(|row| row.status)
+                .map(|s| s.roots)
+                .unwrap_or_default(),
             id: r.id,
             name: r.name,
         })
