@@ -1,0 +1,75 @@
+//! Operations the hub asks an agent to perform, and their results.
+//!
+//! Grouped by area. New areas (index, writes, hashing) add variants here,
+//! gated by a capability string in [`super::Hello::capabilities`].
+
+use crate::fs::{FileEntry, Volume};
+use serde::{Deserialize, Serialize};
+
+/// A request from hub to agent. Paths are canonical wire paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum AgentRequest {
+    // --- fs.read ---------------------------------------------------------
+    /// List a folder. Answered with one or more [`AgentResponse::DirChunk`]s
+    /// (`more: true` on all but the last). Order is unspecified.
+    ListDir { path: String },
+    /// Stat one path, following symlinks (`is_symlink` still reports the
+    /// link). Answered with [`AgentResponse::Entry`].
+    Stat { path: String },
+    /// Report mounted volumes. Answered with [`AgentResponse::Volumes`].
+    Volumes,
+    /// Read `length` bytes (to EOF when `None`) from `offset` of a regular
+    /// file. The agent answers [`AgentResponse::ReadStarted`] once the file is
+    /// open, then POSTs exactly the bytes to the transfer URL for
+    /// `transfer_id`. If the file is shorter than requested, it sends what
+    /// exists; the hub detects the short body.
+    ReadRange {
+        transfer_id: String,
+        path: String,
+        offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length: Option<u64>,
+    },
+}
+
+impl AgentRequest {
+    /// The capability an agent must advertise for this request.
+    pub fn capability(&self) -> &'static str {
+        match self {
+            AgentRequest::ListDir { .. }
+            | AgentRequest::Stat { .. }
+            | AgentRequest::Volumes
+            | AgentRequest::ReadRange { .. } => super::CAP_FS_READ,
+        }
+    }
+}
+
+/// A successful result from agent to hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentResponse {
+    /// A slice of a folder listing.
+    DirChunk {
+        entries: Vec<FileEntry>,
+    },
+    /// The stat result.
+    Entry {
+        entry: FileEntry,
+    },
+    Volumes {
+        volumes: Vec<Volume>,
+    },
+    /// The file is open and the upload to the transfer URL is starting.
+    /// `size` is the whole file's size; `length` is how many bytes will be
+    /// sent.
+    ReadStarted {
+        size: u64,
+        length: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mtime_ms: Option<i64>,
+    },
+}
+
+/// Max entries per [`AgentResponse::DirChunk`] frame.
+pub const DIR_CHUNK_ENTRIES: usize = 2000;

@@ -1,0 +1,102 @@
+//! Generates `web/src/proto/generated.ts` from the proto types and fails when
+//! the committed file is stale.
+//!
+//! Regenerate with:
+//! `KEEPNET_UPDATE_TS=1 cargo test -p keepnet-proto --test ts_bindings`
+
+use keepnet_proto::{api, error, fs, path, routes};
+use std::path::PathBuf;
+use ts_rs::{Config, TS};
+
+fn decl<T: TS>(cfg: &Config, out: &mut String) {
+    out.push_str("export ");
+    out.push_str(&T::decl(cfg));
+    out.push_str("\n\n");
+}
+
+fn generate() -> String {
+    let cfg = Config::new().with_large_int("number");
+    let mut out = String::from(
+        "// Generated from crates/keepnet-proto. Do not edit by hand.\n\
+         // Regenerate: KEEPNET_UPDATE_TS=1 cargo test -p keepnet-proto --test ts_bindings\n\n",
+    );
+    // Shared building blocks.
+    decl::<error::ErrorCode>(&cfg, &mut out);
+    decl::<error::ErrorBody>(&cfg, &mut out);
+    decl::<fs::EntryKind>(&cfg, &mut out);
+    decl::<fs::FileCategory>(&cfg, &mut out);
+    decl::<fs::FileEntry>(&cfg, &mut out);
+    decl::<fs::Volume>(&cfg, &mut out);
+    decl::<path::Location>(&cfg, &mut out);
+    // HTTP API, by area.
+    decl::<api::ApiError>(&cfg, &mut out);
+    decl::<api::SessionInfo>(&cfg, &mut out);
+    decl::<api::UserInfo>(&cfg, &mut out);
+    decl::<api::SetupRequest>(&cfg, &mut out);
+    decl::<api::LoginRequest>(&cfg, &mut out);
+    decl::<api::NodeList>(&cfg, &mut out);
+    decl::<api::NodeSummary>(&cfg, &mut out);
+    decl::<api::ListResponse>(&cfg, &mut out);
+    decl::<api::StatResponse>(&cfg, &mut out);
+    decl::<api::CreateJoinTokenRequest>(&cfg, &mut out);
+    decl::<api::JoinTokenResponse>(&cfg, &mut out);
+    decl::<api::RenameNodeRequest>(&cfg, &mut out);
+    decl::<api::AuditList>(&cfg, &mut out);
+    decl::<api::AuditEntry>(&cfg, &mut out);
+    decl::<api::UploadProbeResponse>(&cfg, &mut out);
+    decl::<api::UploadProbeFile>(&cfg, &mut out);
+
+    // Constants.
+    let consts: &[(&str, &str)] = &[
+        ("CSRF_HEADER", routes::CSRF_HEADER),
+        ("CSRF_HEADER_VALUE", routes::CSRF_HEADER_VALUE),
+        ("SESSION_COOKIE", routes::SESSION_COOKIE),
+    ];
+    for (k, v) in consts {
+        out.push_str(&format!("export const {k} = {v:?};\n"));
+    }
+    out.push_str(&format!(
+        "export const MIN_PASSWORD_LEN = {};\n\n",
+        api::MIN_PASSWORD_LEN
+    ));
+    let route_list: &[(&str, &str)] = &[
+        ("session", routes::SESSION),
+        ("setup", routes::SETUP),
+        ("login", routes::LOGIN),
+        ("logout", routes::LOGOUT),
+        ("logoutAll", routes::LOGOUT_ALL),
+        ("nodes", routes::NODES),
+        ("nodeList", routes::NODE_LIST),
+        ("nodeStat", routes::NODE_STAT),
+        ("nodeRaw", routes::NODE_RAW),
+        ("nodeZip", routes::NODE_ZIP),
+        ("adminJoinTokens", routes::ADMIN_JOIN_TOKENS),
+        ("adminNode", routes::ADMIN_NODE),
+        ("adminNodeRevoke", routes::ADMIN_NODE_REVOKE),
+        ("adminAudit", routes::ADMIN_AUDIT),
+        ("devUploadProbe", routes::DEV_UPLOAD_PROBE),
+    ];
+    out.push_str("/** API route templates; fill `{name}` and `{*path}` placeholders. */\n");
+    out.push_str("export const ROUTES = {\n");
+    for (k, v) in route_list {
+        out.push_str(&format!("  {k}: {v:?},\n"));
+    }
+    out.push_str("} as const;\n");
+    out
+}
+
+#[test]
+fn typescript_bindings_are_up_to_date() {
+    let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/proto/generated.ts");
+    let fresh = generate();
+    if std::env::var_os("KEEPNET_UPDATE_TS").is_some() {
+        std::fs::write(&target, &fresh).expect("write generated.ts");
+        return;
+    }
+    let current = std::fs::read_to_string(&target).unwrap_or_default();
+    assert!(
+        current == fresh,
+        "web/src/proto/generated.ts is stale. Regenerate it with:\n  \
+         KEEPNET_UPDATE_TS=1 cargo test -p keepnet-proto --test ts_bindings"
+    );
+}

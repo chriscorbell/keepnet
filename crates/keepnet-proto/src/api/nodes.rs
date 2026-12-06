@@ -1,0 +1,36 @@
+use crate::fs::Volume;
+use serde::{Deserialize, Serialize};
+
+/// `GET /api/v1/nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct NodeList {
+    /// Sorted by name.
+    pub nodes: Vec<NodeSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct NodeSummary {
+    /// Stable id (a UUID). Admin endpoints use it.
+    pub id: String,
+    /// Unique, URL-safe name (see `path::validate_node_name`). Browsing URLs
+    /// use it.
+    pub name: String,
+    pub online: bool,
+    /// Last time the agent was connected (now, when online), Unix ms.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub last_seen_ms: Option<i64>,
+    /// From the agent's last hello; empty until first connect.
+    pub os: String,
+    pub arch: String,
+    pub hostname: String,
+    pub agent_version: String,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub enrolled_at_ms: i64,
+    /// Credential revoked; the agent can't connect until re-enrolled.
+    pub revoked: bool,
+    /// Last known volumes (kept while offline).
+    pub volumes: Vec<Volume>,
+}

@@ -1,0 +1,240 @@
+// Generated from crates/keepnet-proto. Do not edit by hand.
+// Regenerate: KEEPNET_UPDATE_TS=1 cargo test -p keepnet-proto --test ts_bindings
+
+export type ErrorCode = "invalid_request" | "unauthorized" | "forbidden" | "csrf_required" | "rate_limited" | "setup_required" | "already_set_up" | "invalid_token" | "node_not_found" | "node_offline" | "not_found" | "permission_denied" | "not_a_directory" | "is_a_directory" | "conflict" | "read_only_path" | "no_space" | "range_not_satisfiable" | "unsupported" | "timeout" | "cancelled" | "io" | "internal";
+
+export type ErrorBody = { code: ErrorCode, message: string, 
+/**
+ * For [`ErrorCode::RateLimited`]: how long to wait before retrying.
+ */
+retry_after_ms?: number, };
+
+export type EntryKind = "file" | "dir" | "other";
+
+export type FileCategory = "folder" | "image" | "video" | "audio" | "document" | "code" | "archive" | "other";
+
+export type FileEntry = { 
+/**
+ * The final path segment. On Windows drive roots this is like `C:`.
+ */
+name: string, 
+/**
+ * Absolute wire path (see [`crate::path`]), e.g. `/home/user/a.txt` or
+ * `/C:/Users/user/a.txt`.
+ */
+path: string, kind: EntryKind, category: FileCategory, 
+/**
+ * Size in bytes (0 for folders).
+ */
+size: number, 
+/**
+ * Last modification time, Unix milliseconds.
+ */
+mtime_ms?: number, 
+/**
+ * The entry is a symbolic link; `kind`, `size` and `mtime_ms` describe
+ * its target.
+ */
+is_symlink?: boolean, 
+/**
+ * The link target as stored in the link, when `is_symlink`.
+ */
+link_target?: string, 
+/**
+ * Dotfile on Unix, hidden attribute on Windows.
+ */
+hidden?: boolean, 
+/**
+ * The agent can't read this entry (listing succeeded, open won't).
+ */
+unreadable?: boolean, };
+
+export type Volume = { 
+/**
+ * Wire path of the mount point: `/`, `/home`, `/C:`.
+ */
+mount_point: string, 
+/**
+ * Display label (volume label, or the mount point when there is none).
+ */
+label: string, 
+/**
+ * Filesystem type as the OS reports it (`ext4`, `apfs`, `NTFS`, ...).
+ */
+fs_type: string, total_bytes: number, 
+/**
+ * Bytes available to the agent's user.
+ */
+free_bytes: number, 
+/**
+ * `total_bytes - free_bytes` as the OS counts it.
+ */
+used_bytes: number, removable: boolean, read_only: boolean, };
+
+export type Location = { node: string, path: string, };
+
+export type ApiError = { error: ErrorBody, };
+
+export type SessionInfo = { 
+/**
+ * No owner account exists yet; show the first-run screen.
+ */
+setup_required: boolean, 
+/**
+ * The signed-in user, if any.
+ */
+user: UserInfo | null, 
+/**
+ * Hub version (semver).
+ */
+version: string, 
+/**
+ * The hub runs with `dev_mode = true` (dev-only tools are available).
+ */
+dev_mode: boolean, };
+
+export type UserInfo = { username: string, };
+
+export type SetupRequest = { username: string, 
+/**
+ * At least [`MIN_PASSWORD_LEN`] characters.
+ */
+password: string, };
+
+export type LoginRequest = { username: string, password: string, };
+
+export type NodeList = { 
+/**
+ * Sorted by name.
+ */
+nodes: Array<NodeSummary>, };
+
+export type NodeSummary = { 
+/**
+ * Stable id (a UUID). Admin endpoints use it.
+ */
+id: string, 
+/**
+ * Unique, URL-safe name (see `path::validate_node_name`). Browsing URLs
+ * use it.
+ */
+name: string, online: boolean, 
+/**
+ * Last time the agent was connected (now, when online), Unix ms.
+ */
+last_seen_ms: number | null, 
+/**
+ * From the agent's last hello; empty until first connect.
+ */
+os: string, arch: string, hostname: string, agent_version: string, enrolled_at_ms: number, 
+/**
+ * Credential revoked; the agent can't connect until re-enrolled.
+ */
+revoked: boolean, 
+/**
+ * Last known volumes (kept while offline).
+ */
+volumes: Array<Volume>, };
+
+export type ListResponse = { node: string, 
+/**
+ * Canonical wire path of the folder.
+ */
+path: string, 
+/**
+ * Unsorted; the UI sorts.
+ */
+entries: Array<FileEntry>, 
+/**
+ * The listing came from the hub's index because the node is offline
+ * (M2+). Always false in M1.
+ */
+cached: boolean, };
+
+export type StatResponse = { node: string, entry: FileEntry, };
+
+export type CreateJoinTokenRequest = { 
+/**
+ * Name for the new node. When omitted, the agent's hostname (slugified,
+ * de-duplicated) is used at join time.
+ */
+node_name?: string, 
+/**
+ * Re-enroll an existing node: joining with this token replaces that
+ * node's credential (and clears a revocation) instead of adding a node.
+ */
+reenroll_node_id?: string, };
+
+export type JoinTokenResponse = { 
+/**
+ * One-time token, shown once.
+ */
+token: string, expires_at_ms: number, 
+/**
+ * Ready-to-paste command, e.g.
+ * `keepnet-agent join https://hub.example.lan --token kjt_...`.
+ */
+join_command: string, };
+
+export type RenameNodeRequest = { name: string, };
+
+export type AuditList = { 
+/**
+ * Newest first.
+ */
+entries: Array<AuditEntry>, };
+
+export type AuditEntry = { id: number, at_ms: number, 
+/**
+ * `owner`, `agent:<node name>`, `cli`, or `anonymous`.
+ */
+actor: string, 
+/**
+ * Dotted action name, e.g. `auth.login`, `auth.login_failed`,
+ * `node.enrolled`, `node.revoked`, `file.trash` (M4).
+ */
+action: string, 
+/**
+ * What was acted on: a location, node name, or username.
+ */
+target: string, 
+/**
+ * `ok` or an error code.
+ */
+result: string, 
+/**
+ * Extra detail (client IP, old name, ...).
+ */
+detail: string, };
+
+export type UploadProbeResponse = { files: Array<UploadProbeFile>, };
+
+export type UploadProbeFile = { 
+/**
+ * Relative path as sent, e.g. `photos/2024/a.jpg`.
+ */
+relative_path: string, size: number, };
+
+export const CSRF_HEADER = "x-keepnet-csrf";
+export const CSRF_HEADER_VALUE = "1";
+export const SESSION_COOKIE = "keepnet_session";
+export const MIN_PASSWORD_LEN = 10;
+
+/** API route templates; fill `{name}` and `{*path}` placeholders. */
+export const ROUTES = {
+  session: "/api/v1/session",
+  setup: "/api/v1/setup",
+  login: "/api/v1/login",
+  logout: "/api/v1/logout",
+  logoutAll: "/api/v1/logout-all",
+  nodes: "/api/v1/nodes",
+  nodeList: "/api/v1/nodes/{node}/list",
+  nodeStat: "/api/v1/nodes/{node}/stat",
+  nodeRaw: "/api/v1/nodes/{node}/raw/{*path}",
+  nodeZip: "/api/v1/nodes/{node}/zip",
+  adminJoinTokens: "/api/v1/admin/join-tokens",
+  adminNode: "/api/v1/admin/nodes/{id}",
+  adminNodeRevoke: "/api/v1/admin/nodes/{id}/revoke",
+  adminAudit: "/api/v1/admin/audit",
+  devUploadProbe: "/api/v1/dev/upload-probe",
+} as const;

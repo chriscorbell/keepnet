@@ -1,0 +1,22 @@
+[package]
+name = "keepnet-proto"
+description = "Shared types and the versioned wire protocol for Keepnet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ts-rs = { workspace = true, optional = true }
+
+[features]
+default = []
+# Derives TypeScript declarations for the web UI. Enabled for tests, which
+# also check that web/src/proto/generated.ts is up to date.
+ts = ["dep:ts-rs"]
+
+[dev-dependencies]
+ts-rs.workspace = true
+keepnet-proto = { path = ".", features = ["ts"] }
