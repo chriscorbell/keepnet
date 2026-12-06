@@ -3,16 +3,26 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::task::AbortHandle;
 
-type Map = Arc<Mutex<HashMap<u64, AbortHandle>>>;
+/// One running request: a token unique to this spawn (so a finished task
+/// can't remove a later task's entry for the same id) and its abort handle,
+/// which is `None` for the moment between reserving the id and spawning.
+struct Entry {
+    token: u64,
+    handle: Option<AbortHandle>,
+}
+
+type Map = Arc<Mutex<HashMap<u64, Entry>>>;
 
 /// The set of in-flight request tasks of one connection. Dropping it aborts
 /// every task still running.
 #[derive(Default)]
 pub struct Inflight {
     tasks: Map,
+    next_token: AtomicU64,
 }
 
 /// A request id that is already being served.
@@ -22,12 +32,15 @@ pub struct DuplicateId;
 /// Removes a finished task's entry, whichever way the task ends.
 struct Done {
     id: u64,
+    token: u64,
     tasks: Map,
 }
 
 impl Drop for Done {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.tasks.lock() {
+        if let Ok(mut map) = self.tasks.lock()
+            && map.get(&self.id).is_some_and(|e| e.token == self.token)
+        {
             map.remove(&self.id);
         }
     }
@@ -41,31 +54,53 @@ impl Inflight {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        // Hold the lock across check + spawn + insert so a task that finishes
-        // at once can't remove its entry before it exists, and two spawns of
-        // one id can't both pass the check.
-        let mut map = self.tasks.lock().expect("inflight lock");
-        if map.contains_key(&id) {
-            return Err(DuplicateId);
+        // Reserve the id first, so two spawns of one id can't both pass the
+        // check. The lock is not held across `tokio::spawn`: while the
+        // runtime shuts down, spawn drops the task (and its `Done`, which
+        // takes this lock) on the spot.
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut map = self.tasks.lock().expect("inflight lock");
+            if map.contains_key(&id) {
+                return Err(DuplicateId);
+            }
+            map.insert(
+                id,
+                Entry {
+                    token,
+                    handle: None,
+                },
+            );
         }
         let done = Done {
             id,
+            token,
             tasks: self.tasks.clone(),
         };
         let handle = tokio::spawn(async move {
             let _done = done;
             fut.await;
-        });
-        map.insert(id, handle.abort_handle());
+        })
+        .abort_handle();
+        let mut map = self.tasks.lock().expect("inflight lock");
+        match map.get_mut(&id) {
+            Some(e) if e.token == token => e.handle = Some(handle),
+            // Already finished, or cancelled before it was spawned.
+            _ => handle.abort(),
+        }
         Ok(())
     }
 
     /// Aborts request `id` if it is still running. Returns whether it was.
     pub fn cancel(&self, id: u64) -> bool {
-        let handle = self.tasks.lock().expect("inflight lock").remove(&id);
-        match handle {
-            Some(h) => {
-                h.abort();
+        let entry = self.tasks.lock().expect("inflight lock").remove(&id);
+        match entry {
+            Some(e) => {
+                // Without a handle the task isn't spawned yet; `spawn` aborts
+                // it when it finds the entry gone.
+                if let Some(h) = e.handle {
+                    h.abort();
+                }
                 true
             }
             None => false,
@@ -87,7 +122,7 @@ impl Inflight {
             .lock()
             .expect("inflight lock")
             .drain()
-            .map(|(_, h)| h)
+            .filter_map(|(_, e)| e.handle)
             .collect();
         for h in handles {
             h.abort();
@@ -167,6 +202,54 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    /// While a runtime shuts down, `tokio::spawn` drops the new task on the
+    /// spot; that must not deadlock on the in-flight map (it used to, which
+    /// hung runtime shutdown forever).
+    #[test]
+    fn spawning_while_the_runtime_shuts_down_does_not_deadlock() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        rt.shutdown_background();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ctx = handle.enter();
+            let inflight = Inflight::default();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let flag = SetOnDrop(dropped.clone());
+            let r = inflight.spawn(1, async move {
+                let _flag = flag;
+            });
+            let _ = tx.send((r, dropped.load(Ordering::SeqCst), inflight.len()));
+        });
+        let (r, dropped, len) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Inflight::spawn deadlocked during runtime shutdown");
+        assert_eq!(r, Ok(()));
+        assert!(dropped, "the task was dropped unstarted");
+        assert_eq!(len, 0, "its entry is gone");
+    }
+
+    #[tokio::test]
+    async fn cancelled_then_reused_ids_keep_the_new_task() {
+        let inflight = Inflight::default();
+        let (release, wait) = oneshot::channel::<()>();
+        inflight
+            .spawn(3, async move {
+                let _ = wait.await;
+            })
+            .unwrap();
+        // Cancel removes the entry at once; the old task ends a bit later.
+        assert!(inflight.cancel(3));
+        inflight.spawn(3, std::future::pending()).unwrap();
+        drop(release);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(inflight.len(), 1, "the old task's end leaves the new entry");
+        assert!(inflight.cancel(3));
     }
 
     #[tokio::test]
