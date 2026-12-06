@@ -289,10 +289,7 @@ fn real_main(cli: Cli) -> Result<i32> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!(
-                    "{}",
-                    doctor::render_text(&report, std::io::stdout().is_terminal())
-                );
+                print!("{}", doctor::render_text(&report, use_color()));
             }
             Ok(if report.failed() { 1 } else { 0 })
         }),
@@ -337,10 +334,25 @@ fn finish_plan(plan: &install::Plan, dry_run: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// The running binary's absolute path, with symlinks resolved.
+/// ANSI colors in `doctor` output: only on a terminal, never with
+/// `NO_COLOR` set, and not on Windows, whose classic console prints the
+/// escape codes literally.
+fn use_color() -> bool {
+    std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+        && !cfg!(windows)
+}
+
+/// The running binary's absolute path. On Unix symlinks are resolved; on
+/// Windows `canonicalize` would return a `\\?\` path that service managers
+/// don't handle well, so the path is only made absolute.
 fn current_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("cannot find the path of this program")?;
-    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+    if cfg!(windows) {
+        Ok(std::path::absolute(&exe).unwrap_or(exe))
+    } else {
+        Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+    }
 }
 
 /// A small runtime: the agent is idle most of the time. The blocking pool is
