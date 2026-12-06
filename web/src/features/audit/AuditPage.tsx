@@ -180,15 +180,15 @@ export default function AuditPage() {
               <tbody>
                 {entries.map((a) => (
                   <tr key={a.id} data-testid="activity-row">
-                    <td className="activity-when">{formatDate(a.at_ms)}</td>
-                    <td className="activity-action" title={a.action}>
+                    <td className="activity-when" data-label="When">{formatDate(a.at_ms)}</td>
+                    <td className="activity-action" title={a.action} data-label="Action">
                       {actionLabel(a.action)}
                     </td>
-                    <td className="activity-target">
+                    <td className="activity-target" data-label="Target">
                       <Target target={a.target} />
                     </td>
-                    <td>{a.result === 'ok' ? <span className="activity-ok">OK</span> : <span className="activity-error">{a.result}</span>}</td>
-                    <td className="activity-detail">{a.detail || '—'}</td>
+                    <td className="activity-result" data-label="Result">{a.result === 'ok' ? <span className="activity-ok">OK</span> : <span className="activity-error">{a.result}</span>}</td>
+                    <td className="activity-detail" data-label="Detail">{a.detail || '—'}</td>
                   </tr>
                 ))}
               </tbody>

@@ -1,4 +1,4 @@
-import { Search, SearchX, TriangleAlert } from 'lucide-react'
+import { Search, SearchX, TriangleAlert, X } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { browseHref, rawHref } from '../../api/urls'
@@ -186,6 +186,10 @@ export default function SearchPalette({ onClose }: { onClose: () => void }) {
           {results.loading && (
             <span className="search-spin" aria-hidden="true" />
           )}
+          {/* A phone has no Escape key. Keyboard users close with Escape, so the button stays out of the tab order. */}
+          <button type="button" className="icon-btn search-close" aria-label="Close search" tabIndex={-1} onClick={onClose}>
+            <X size={18} aria-hidden="true" />
+          </button>
         </div>
 
         <FilterBar filters={filters} onChange={setFilters} nodes={nodes} />

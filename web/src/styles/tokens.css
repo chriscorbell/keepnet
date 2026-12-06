@@ -36,6 +36,12 @@
   --radius: 8px;
   --radius-sm: 6px;
   --sidebar-w: 264px;
+  /* Smallest tap target on phones and touch screens (see "Touch" blocks in each stylesheet). */
+  --touch-target: 44px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
   --row-h: 36px;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   --dur: 160ms;

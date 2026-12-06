@@ -12,6 +12,7 @@
   min-width: 200px;
 }
 .activity-scroll {
+  position: relative;
   overflow-x: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -19,6 +20,7 @@
 }
 .activity-table {
   width: 100%;
+  min-width: 640px;
   border-collapse: collapse;
   font-size: 13px;
 }
@@ -67,4 +69,89 @@
 }
 .activity-more {
   align-self: flex-start;
+}
+
+/* Touch: phones and any coarse pointer. */
+@media (max-width: 767px), (pointer: coarse) {
+  .activity-more {
+    min-width: var(--touch-target);
+  }
+}
+
+/* A phone shows each entry as a card instead of a table row: no sideways scrolling. */
+@media (max-width: 767px) {
+  .activity-filters {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  .activity-filters .field,
+  .activity-filters .field.grow {
+    min-width: 0;
+  }
+  .activity-filters .field.grow {
+    grid-column: 1 / -1;
+  }
+  .activity-filters .field:first-child {
+    grid-column: 1 / -1;
+  }
+  .activity-scroll {
+    overflow: visible;
+    border: 0;
+    background: transparent;
+  }
+  .activity-table,
+  .activity-table tbody {
+    display: block;
+    min-width: 0;
+  }
+  .activity-table thead {
+    display: none;
+  }
+  .activity-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 12px;
+    margin-bottom: 10px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elev);
+  }
+  .activity-table tbody tr + tr td,
+  .activity-table td {
+    border-top: 0;
+    padding: 0;
+    min-width: 0;
+  }
+  .activity-table tbody tr:hover {
+    background: var(--bg-elev);
+  }
+  .activity-action {
+    grid-column: 1;
+    grid-row: 1;
+    font-weight: 600;
+  }
+  .activity-result {
+    grid-column: 2;
+    grid-row: 1;
+    text-align: right;
+  }
+  .activity-target {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    max-width: none;
+    margin-top: 4px;
+  }
+  .activity-detail {
+    grid-column: 1 / -1;
+    grid-row: 3;
+  }
+  .activity-when {
+    grid-column: 1 / -1;
+    grid-row: 4;
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--text-faint);
+  }
 }

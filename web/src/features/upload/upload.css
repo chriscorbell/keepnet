@@ -71,9 +71,11 @@
     opacity: 0;
   }
 }
-@media (max-width: 767px) {
+@media (max-width: 767px), (pointer: coarse) {
   .upload-button .menu-trigger,
   .upload-trigger {
-    height: 40px;
+    height: var(--touch-target);
+    min-width: var(--touch-target);
   }
 }
+

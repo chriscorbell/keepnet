@@ -126,18 +126,18 @@ export function NodeTable() {
             <tbody>
               {nodes.map((n) => (
                 <tr key={n.id} data-testid="admin-node-row" data-node={n.name}>
-                  <td>{renaming === n.id ? <RenameCell node={n} onDone={() => setRenaming(null)} /> : <strong>{n.name}</strong>}</td>
-                  <td>
+                  <td className="cell-name" data-label="Name">{renaming === n.id ? <RenameCell node={n} onDone={() => setRenaming(null)} /> : <strong>{n.name}</strong>}</td>
+                  <td data-label="Status">
                     <span className={`status-pill ${n.revoked ? 'is-revoked' : n.online ? 'is-online' : ''}`}>
                       {n.revoked ? 'Revoked' : n.online ? 'Online' : 'Offline'}
                     </span>
                   </td>
-                  <td>{n.os ? `${n.os} / ${n.arch}` : '—'}</td>
-                  <td>{n.agent_version || '—'}</td>
-                  <td title={n.last_seen_ms ? formatDate(n.last_seen_ms) : undefined}>
+                  <td data-label="OS / arch">{n.os ? `${n.os} / ${n.arch}` : '—'}</td>
+                  <td data-label="Agent">{n.agent_version || '—'}</td>
+                  <td data-label="Last seen" title={n.last_seen_ms ? formatDate(n.last_seen_ms) : undefined}>
                     {n.online ? 'now' : formatRelative(n.last_seen_ms, now)}
                   </td>
-                  <td>{formatDate(n.enrolled_at_ms)}</td>
+                  <td data-label="Enrolled">{formatDate(n.enrolled_at_ms)}</td>
                   <td className="row-actions">
                     <Button size="sm" variant="ghost" aria-label={`Rename ${n.name}`} title="Rename" onClick={() => setRenaming(n.id)}>
                       <Pencil size={14} aria-hidden="true" />

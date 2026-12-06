@@ -181,6 +181,27 @@
   }
 }
 
+/* Touch: phones and any coarse pointer. */
+@media (max-width: 767px), (pointer: coarse) {
+  .transfers-pill {
+    height: var(--touch-target);
+  }
+  .transfers .btn-sm {
+    height: var(--touch-target);
+  }
+  .transfer {
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  .transfer-icon {
+    margin-top: 12px;
+  }
+  .transfer-main {
+    padding: 6px 0;
+  }
+}
+
+/* A phone shows transfers as a sheet along the bottom edge. */
 @media (max-width: 767px) {
   .transfers {
     left: 0;
@@ -188,25 +209,25 @@
     bottom: 0;
     width: auto;
     border-width: 1px 0 0;
-    border-radius: 12px 12px 0 0;
-    padding-bottom: env(safe-area-inset-bottom);
+    border-radius: 16px 16px 0 0;
+    padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
   }
   .transfers.is-collapsed {
     left: auto;
-    right: 12px;
-    bottom: 12px;
+    right: max(12px, var(--safe-right));
+    bottom: max(12px, var(--safe-bottom));
     border-width: 1px;
     border-radius: 999px;
-    padding-bottom: 0;
+    padding: 0;
   }
-  .transfers-pill {
-    height: 44px;
+  .transfers-head {
+    padding-left: 16px;
   }
   .transfers-list {
-    max-height: 45dvh;
+    max-height: min(45dvh, 420px);
+    overscroll-behavior: contain;
   }
-  .transfers .icon-btn {
-    width: 40px;
-    height: 40px;
+  .transfer {
+    padding-left: 16px;
   }
 }

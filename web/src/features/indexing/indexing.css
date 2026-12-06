@@ -252,3 +252,49 @@
     padding: 12px;
   }
 }
+
+/* Long paths and mount points wrap inside their card instead of widening the page. */
+.index-section code,
+.index-card code {
+  overflow-wrap: anywhere;
+}
+.mount-name {
+  min-width: 0;
+}
+
+/* Touch: phones and any coarse pointer. */
+@media (max-width: 767px), (pointer: coarse) {
+  .switch {
+    min-height: var(--touch-target);
+  }
+  .switch input {
+    width: 20px;
+    height: 20px;
+  }
+  .index-help summary,
+  .index-details summary {
+    min-height: var(--touch-target);
+  }
+  .ignore-text {
+    font-size: 16px;
+  }
+}
+@media (max-width: 767px) {
+  .index-card-actions {
+    margin-left: 0;
+    flex: 1 1 100%;
+  }
+  .index-card-actions .btn {
+    width: 100%;
+  }
+  .ignore-actions .btn {
+    flex: 1 1 auto;
+  }
+  .ignore-state {
+    flex: 1 1 100%;
+    margin-left: 0;
+  }
+  .index-details code + code {
+    margin-left: 0;
+  }
+}

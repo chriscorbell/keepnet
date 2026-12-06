@@ -82,6 +82,18 @@ describe('opening and closing', () => {
     // userEvent's click sends mousedown on the backdrop itself.
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   })
+
+  it('has a close button for screens without an Escape key, outside the tab order', async () => {
+    mockHub()
+    const user = userEvent.setup()
+    renderApp()
+    await user.click(screen.getByRole('button', { name: /Search/ }))
+    await screen.findByRole('dialog', { name: 'Search' })
+    const close = screen.getByRole('button', { name: 'Close search' })
+    expect(close.getAttribute('tabindex')).toBe('-1')
+    await user.click(close)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
 })
 
 describe('results', () => {

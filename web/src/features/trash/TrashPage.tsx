@@ -245,13 +245,15 @@ export default function TrashPage() {
                 <span className="trash-size">Size</span>
               </li>
               <li className="lib-row is-head">
-                <input
-                  type="checkbox"
-                  aria-label={`Select all items on ${n.node}`}
-                  checked={allOn}
-                  disabled={busy || block !== null}
-                  onChange={(e) => toggleNode(n, e.target.checked)}
-                />
+                <label className="trash-check">
+                  <input
+                    type="checkbox"
+                    aria-label={`Select all items on ${n.node}`}
+                    checked={allOn}
+                    disabled={busy || block !== null}
+                    onChange={(e) => toggleNode(n, e.target.checked)}
+                  />
+                </label>
                 <span className="muted">Select all</span>
               </li>
               {n.items.map((item) => {
@@ -259,13 +261,15 @@ export default function TrashPage() {
                 const where = parentPath(item.original_path)
                 return (
                   <li key={item.id} className={`lib-row${on ? ' is-selected' : ''}`} data-testid="trash-item">
-                    <input
-                      type="checkbox"
-                      aria-label={`Select ${item.name}`}
-                      checked={on}
-                      disabled={busy || block !== null}
-                      onChange={() => toggle(n.node, item.id)}
-                    />
+                    <label className="trash-check">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${item.name}`}
+                        checked={on}
+                        disabled={busy || block !== null}
+                        onChange={() => toggle(n.node, item.id)}
+                      />
+                    </label>
                     <span className="trash-name" title={item.name}>
                       <CategoryIcon category={item.category} size={18} />
                       <span>{item.name}</span>

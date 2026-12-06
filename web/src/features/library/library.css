@@ -71,13 +71,36 @@
   color: var(--danger);
 }
 
-@media (max-width: 767px) {
+/* Touch: phones and any coarse pointer. */
+@media (max-width: 767px), (pointer: coarse) {
   .lib-row {
-    flex-wrap: wrap;
-    row-gap: 2px;
-    min-height: 52px;
+    min-height: 56px;
   }
+  .lib-main > a {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--touch-target);
+  }
+}
+@media (max-width: 767px) {
+  /* Name over location, the action (or time) stays on the right of the same row. */
   .lib-main {
-    flex-basis: 100%;
+    flex: 1 1 0;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 10px;
+    align-items: center;
+  }
+  .lib-main > a,
+  .lib-name {
+    min-width: 0;
+  }
+  .lib-sub {
+    grid-column: 2;
+    margin-top: -6px;
+    padding-bottom: 6px;
+  }
+  .lib-head h1 {
+    font-size: 20px;
   }
 }

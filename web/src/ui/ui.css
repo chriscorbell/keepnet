@@ -71,9 +71,27 @@
   color: var(--text-dim);
   transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
 }
-.icon-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text);
+@media (hover: hover) {
+  .icon-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .btn-md,
+  .btn-sm {
+    min-height: var(--touch-target);
+    min-width: var(--touch-target);
+  }
+  .btn-md,
+  .btn-sm {
+    height: var(--touch-target);
+  }
+  .icon-btn {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
 }
 
 /* Spinner */
@@ -133,14 +151,15 @@
   z-index: 100;
   display: grid;
   place-items: center;
-  padding: 16px;
+  padding: max(16px, var(--safe-top)) max(16px, var(--safe-right)) max(16px, var(--safe-bottom)) max(16px, var(--safe-left));
   background: var(--overlay);
   animation: fade-in var(--dur) var(--ease);
 }
 .dialog {
   width: min(520px, 100%);
-  max-height: 90dvh;
-  overflow: auto;
+  max-height: 100%;
+  overflow: hidden;
+  min-height: 0;
   border: 1px solid var(--border-strong);
   border-radius: 12px;
   background: var(--bg-raised);
@@ -154,10 +173,41 @@
 .dialog:focus {
   outline: none;
 }
+/* Long content scrolls inside the dialog; the title and the buttons stay in view. */
+.dialog-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .dialog-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
+}
+/* A phone shows a dialog as a sheet that rises from the bottom edge. */
+@media (max-width: 767px) {
+  .dialog-backdrop {
+    place-items: end stretch;
+    padding: var(--safe-top) var(--safe-right) 0 var(--safe-left);
+  }
+  .dialog {
+    width: 100%;
+    max-height: 100%;
+    border-radius: 16px 16px 0 0;
+    border-bottom-width: 0;
+    padding: 18px 16px calc(16px + var(--safe-bottom));
+    animation: sheet-in 220ms var(--ease);
+  }
+  .dialog-footer > .btn {
+    flex: 1 1 120px;
+  }
+}
+@keyframes sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
 }
 @keyframes fade-in {
   from {
@@ -237,6 +287,17 @@
 .menu-item.is-danger {
   color: var(--danger);
 }
+@media (max-width: 767px), (pointer: coarse) {
+  .menu-trigger {
+    height: var(--touch-target);
+  }
+  .menu-item {
+    height: var(--touch-target);
+  }
+  .menu-list {
+    max-width: calc(100vw - 16px);
+  }
+}
 
 /* Copy block */
 .copy-block {
@@ -254,4 +315,18 @@
   overflow-x: auto;
   white-space: nowrap;
   user-select: all;
+  -webkit-overflow-scrolling: touch;
+}
+/* A long command is a block of its own on a phone: it wraps instead of hiding behind a scrollbar. */
+@media (max-width: 767px) {
+  .copy-block {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .copy-block code {
+    overflow-x: visible;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
 }

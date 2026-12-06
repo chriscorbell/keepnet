@@ -87,11 +87,16 @@ button {
   color: var(--text-dim);
 }
 
+/* Centered, and scrollable when the content is taller than the screen (a phone in landscape). */
 .center-screen {
-  min-height: 100dvh;
-  display: grid;
-  place-items: center;
-  padding: 24px 16px;
+  height: 100dvh;
+  display: flex;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: max(24px, var(--safe-top)) max(16px, var(--safe-right)) max(24px, var(--safe-bottom)) max(16px, var(--safe-left));
+}
+.center-screen > * {
+  margin: auto;
 }
 
 /* Form fields */
@@ -123,9 +128,42 @@ select:focus-visible {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-bg-strong);
 }
+input[type='checkbox'],
+input[type='radio'] {
+  accent-color: var(--accent);
+}
 .form-error {
   color: var(--danger);
   font-size: 13px;
+}
+
+/* Touch: phones and any coarse pointer get 44px targets, and 16px text in fields (iOS zooms below that). */
+@media (max-width: 767px), (pointer: coarse) {
+  input:not([type='checkbox']):not([type='radio']):not([type='file']),
+  select {
+    height: var(--touch-target);
+    font-size: 16px;
+  }
+  summary {
+    min-height: var(--touch-target);
+    display: flex;
+    align-items: center;
+  }
+  input[type='checkbox'],
+  input[type='radio'] {
+    width: 20px;
+    height: 20px;
+  }
+  /* Taps should not flash the grey highlight or wait for a double-tap zoom. */
+  a,
+  button,
+  summary,
+  label,
+  input,
+  select {
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

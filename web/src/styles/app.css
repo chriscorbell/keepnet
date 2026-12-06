@@ -26,6 +26,12 @@
   gap: 18px;
 }
 
+.main {
+  overscroll-behavior: contain;
+  /* Anchor for absolutely placed helpers (visually hidden text), so they scroll with the page area. */
+  position: relative;
+}
+
 .pane-center {
   flex: 1;
   display: grid;
@@ -53,8 +59,15 @@
 .node-card a {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 8px;
+  min-height: 28px;
   color: var(--text);
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .node-card a {
+    min-height: var(--touch-target);
+  }
 }
 
 @media (max-width: 767px) {
@@ -66,8 +79,9 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    height: 52px;
-    padding: 0 8px;
+    box-sizing: content-box;
+    height: 56px;
+    padding: var(--safe-top) max(8px, var(--safe-right)) 0 max(8px, var(--safe-left));
     background: var(--bg-elev);
     border-bottom: 1px solid var(--border);
   }
@@ -89,6 +103,7 @@
     pointer-events: auto;
   }
   .page {
-    padding: 20px 16px 40px;
+    /* The bottom padding leaves room for the collapsed transfers pill. */
+    padding: 20px max(16px, var(--safe-right)) calc(72px + var(--safe-bottom)) max(16px, var(--safe-left));
   }
 }

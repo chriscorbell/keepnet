@@ -22,6 +22,7 @@
   max-width: 760px;
 }
 .table-wrap {
+  position: relative;
   overflow-x: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -79,4 +80,97 @@
 .rename-form input {
   height: 28px;
   width: 160px;
+}
+
+/* Touch: phones and any coarse pointer. */
+@media (max-width: 767px), (pointer: coarse) {
+  .rename-form input {
+    height: var(--touch-target);
+    width: min(220px, 100%);
+  }
+  .row-actions {
+    white-space: nowrap;
+  }
+}
+
+/* A phone shows each node as a card: label and value per line, actions along the bottom. */
+@media (max-width: 767px) {
+  .inline-form {
+    align-items: stretch;
+  }
+  .inline-form .field {
+    width: 100%;
+  }
+  .inline-form .btn {
+    width: 100%;
+  }
+  .table-wrap {
+    overflow: visible;
+    border: 0;
+    background: transparent;
+  }
+  .data-table,
+  .data-table tbody {
+    display: block;
+  }
+  .data-table thead {
+    display: none;
+  }
+  .data-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    margin-bottom: 10px;
+    padding: 6px 12px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elev);
+  }
+  .data-table tbody tr:hover {
+    background: var(--bg-elev);
+  }
+  .data-table tbody tr + tr td,
+  .data-table td {
+    border-top: 0;
+    padding: 4px 0;
+    white-space: normal;
+  }
+  .data-table td[data-label] {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .data-table td[data-label]::before {
+    content: attr(data-label);
+    flex: none;
+    font-size: 12px;
+    color: var(--text-faint);
+  }
+  .data-table td.cell-name {
+    font-size: 15px;
+    padding: 6px 0 2px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 2px;
+  }
+  .data-table td.cell-name::before {
+    display: none;
+  }
+  .data-table td.row-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 4px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+    margin-top: 4px;
+  }
+  .rename-form {
+    flex: 1;
+    flex-wrap: nowrap;
+  }
+  .rename-form input {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+  }
 }

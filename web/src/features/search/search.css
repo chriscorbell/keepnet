@@ -58,18 +58,21 @@
   flex: none;
   color: var(--text-faint);
 }
-.search-box input {
+/* Longer selector than the shared field style, so the box stays a bare line of text. */
+.search-dialog .search-box input[role='combobox'][type='text'] {
   flex: 1;
   min-width: 0;
   height: 54px;
+  padding: 0;
   border: 0;
+  border-radius: 0;
   outline: 0;
   background: transparent;
   color: var(--text);
   font-size: 16px;
 }
-.search-box input:focus,
-.search-box input:focus-visible {
+.search-dialog .search-box input[role='combobox'][type='text']:focus,
+.search-dialog .search-box input[role='combobox'][type='text']:focus-visible {
   outline: none;
   box-shadow: none;
 }
@@ -355,18 +358,76 @@
   font-size: 11px;
 }
 
+.search-close {
+  flex: none;
+  margin-right: -8px;
+}
+
+/* Touch: phones and any coarse pointer. */
+@media (max-width: 767px), (pointer: coarse) {
+  .chip,
+  .chip-clear {
+    height: var(--touch-target);
+    padding: 0 14px;
+  }
+  .chip-option {
+    min-height: var(--touch-target);
+  }
+  .chip-range input {
+    height: var(--touch-target);
+    font-size: 16px;
+  }
+  .search-dl,
+  .search-dl-spacer {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  .search-row {
+    min-height: 56px;
+  }
+  .search-dialog .search-box input[role='combobox'][type='text'] {
+    height: 56px;
+  }
+}
+
+/* A phone shows search as a full-screen sheet. */
 @media (max-width: 767px) {
   .search-backdrop {
-    padding: 8px;
+    padding: 0;
+    align-items: stretch;
   }
   .search-dialog {
-    max-height: 100%;
+    width: 100%;
     height: 100%;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    padding: var(--safe-top) var(--safe-right) 0 var(--safe-left);
+  }
+  .search-box {
+    padding: 0 8px 0 16px;
+  }
+  .search-filters {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .search-filters::-webkit-scrollbar {
+    display: none;
+  }
+  .search-body {
+    padding-bottom: calc(6px + var(--safe-bottom));
+    overscroll-behavior: contain;
   }
   .search-keys,
   .search-meta .search-node,
   .search-meta .search-when {
     display: none;
+  }
+  .search-foot {
+    padding-bottom: calc(8px + var(--safe-bottom));
   }
   .search-meta {
     gap: 6px;
@@ -374,18 +435,15 @@
   .search-size {
     min-width: 0;
   }
-  .search-row {
-    min-height: 52px;
-  }
-  .chip {
-    height: 34px;
-  }
-  .search-dl,
-  .search-dl-spacer {
-    width: 40px;
-    height: 40px;
-  }
+  /* The filter panel is a sheet at the bottom of the screen: a clipped dropdown would hide it. */
   .chip-panel {
-    max-width: calc(100vw - 32px);
+    position: fixed;
+    inset: auto 0 0 0;
+    z-index: 10;
+    min-width: 0;
+    max-height: 60dvh;
+    padding: 8px 8px calc(8px + var(--safe-bottom));
+    border-width: 1px 0 0;
+    border-radius: 16px 16px 0 0;
   }
 }

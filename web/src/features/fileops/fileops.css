@@ -56,6 +56,14 @@
     grid-template-columns: 1fr;
   }
 }
+@media (max-width: 767px), (pointer: coarse) {
+  .conflict-all {
+    min-height: var(--touch-target);
+  }
+  .conflict-all input {
+    flex: none;
+  }
+}
 
 /* Notices */
 .notice-stack {
@@ -103,8 +111,8 @@
   flex: none;
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -166,5 +174,23 @@
 @media (prefers-reduced-motion: reduce) {
   .drop-chip {
     animation: none;
+  }
+}
+
+/* Touch: the dismiss button is a full target; on a phone, notices sit at the top where the bottom sheets are not. */
+@media (max-width: 767px), (pointer: coarse) {
+  .notice-close {
+    width: var(--touch-target);
+    height: var(--touch-target);
+    margin: -8px -4px -8px 0;
+  }
+}
+@media (max-width: 767px) {
+  .notice-stack {
+    top: calc(var(--safe-top) + 64px);
+    bottom: auto;
+    left: max(8px, var(--safe-left));
+    right: max(8px, var(--safe-right));
+    width: auto;
   }
 }

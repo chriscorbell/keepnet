@@ -283,6 +283,63 @@
   white-space: nowrap;
 }
 
+/* Touch: phones and any coarse pointer. */
+@media (max-width: 767px), (pointer: coarse) {
+  .search-btn {
+    height: var(--touch-target);
+  }
+  .search-kbd {
+    display: none;
+  }
+  .node-item,
+  .side-link {
+    min-height: var(--touch-target);
+  }
+  .brand {
+    min-height: var(--touch-target);
+  }
+  .volume {
+    height: auto;
+    min-height: var(--touch-target);
+  }
+  .volume-list {
+    margin-bottom: 0;
+  }
+  .side-heading-link,
+  .side-more {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--touch-target);
+    padding: 0 8px;
+    margin: 0 -8px;
+  }
+  .side-heading {
+    margin: 10px 8px 2px;
+  }
+  .side-heading-row {
+    align-items: center;
+  }
+  .menu-trigger {
+    height: var(--touch-target);
+  }
+}
+/* A finger has no hover: the unpin button is always there. */
+@media (hover: none), (max-width: 767px) {
+  .pin-item .pin-x {
+    opacity: 1;
+    width: var(--touch-target);
+    height: var(--touch-target);
+    right: 0;
+    background: transparent;
+  }
+  .pin-item .side-link {
+    padding-right: var(--touch-target);
+  }
+  .pin-item .side-link-node {
+    visibility: hidden;
+  }
+}
+
 @media (max-width: 767px) {
   .sidebar {
     position: fixed;
@@ -290,38 +347,29 @@
     width: min(86vw, 320px);
     z-index: 40;
     transform: translateX(-102%);
-    transition: transform 200ms var(--ease);
+    /* Closed, the drawer is out of the tab order and the accessibility tree too. */
+    visibility: hidden;
+    transition: transform 200ms var(--ease), visibility 0s linear 200ms;
     box-shadow: var(--shadow);
+    padding: var(--safe-top) 0 0 var(--safe-left);
+    width: min(86vw, calc(320px + var(--safe-left)));
   }
   .app.drawer-open .sidebar {
     transform: none;
+    visibility: visible;
+    transition: transform 200ms var(--ease), visibility 0s;
   }
   .side-close {
     display: inline-grid;
   }
-  .search-btn {
-    height: 44px;
+  .side-scroll {
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
   }
-  .search-kbd {
-    display: none;
+  .side-foot {
+    padding-bottom: calc(8px + var(--safe-bottom));
   }
-  .node-item,
-  .side-link {
-    min-height: 44px;
-  }
-  .icon-btn {
-    width: 40px;
-    height: 40px;
-  }
-  .pin-item .pin-x {
-    opacity: 1;
-    width: 32px;
-    height: 32px;
-  }
-  .pin-item .side-link-node {
-    visibility: hidden;
-  }
-  .menu-trigger {
-    height: 40px;
+  .side-head {
+    padding-top: 6px;
   }
 }
