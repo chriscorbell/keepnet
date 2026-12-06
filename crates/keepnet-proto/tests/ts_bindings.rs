@@ -45,6 +45,14 @@ fn generate() -> String {
     decl::<api::AuditEntry>(&cfg, &mut out);
     decl::<api::UploadProbeResponse>(&cfg, &mut out);
     decl::<api::UploadProbeFile>(&cfg, &mut out);
+    decl::<api::PreviewKind>(&cfg, &mut out);
+    decl::<api::PreviewInfo>(&cfg, &mut out);
+    decl::<api::MediaInfo>(&cfg, &mut out);
+    decl::<api::HwAccel>(&cfg, &mut out);
+    decl::<api::PreviewFeature>(&cfg, &mut out);
+    decl::<api::ToolStatus>(&cfg, &mut out);
+    decl::<api::DisabledFeature>(&cfg, &mut out);
+    decl::<api::PreviewCapabilities>(&cfg, &mut out);
 
     // Constants.
     let consts: &[(&str, &str)] = &[
@@ -75,6 +83,12 @@ fn generate() -> String {
         ("adminNodeRevoke", routes::ADMIN_NODE_REVOKE),
         ("adminAudit", routes::ADMIN_AUDIT),
         ("devUploadProbe", routes::DEV_UPLOAD_PROBE),
+        ("previewCapabilities", routes::PREVIEW_CAPABILITIES),
+        ("nodePreviewInfo", routes::NODE_PREVIEW_INFO),
+        ("nodeThumb", routes::NODE_THUMB),
+        ("nodePreviewImage", routes::NODE_PREVIEW_IMAGE),
+        ("nodePreviewPdf", routes::NODE_PREVIEW_PDF),
+        ("nodePreviewStream", routes::NODE_PREVIEW_STREAM),
     ];
     out.push_str("/** API route templates; fill `{name}` and `{*path}` placeholders. */\n");
     out.push_str("export const ROUTES = {\n");

@@ -215,6 +215,93 @@ export type UploadProbeFile = {
  */
 relative_path: string, size: number, };
 
+export type PreviewKind = "image" | "converted_image" | "video" | "audio" | "pdf" | "office" | "markdown" | "text" | "none";
+
+export type PreviewInfo = { node: string, entry: FileEntry, kind: PreviewKind, 
+/**
+ * Set when this hub can't show the preview, in words for the UI: a
+ * missing tool ("Office previews need LibreOffice, which this hub
+ * doesn't have"), a file over a size limit, and so on. The UI then shows
+ * the metadata panel with this message.
+ */
+unavailable?: string, 
+/**
+ * The hub can make a thumbnail of this file.
+ */
+thumbnail: boolean, 
+/**
+ * Video and audio only.
+ */
+media?: MediaInfo, };
+
+export type MediaInfo = { duration_ms?: number, 
+/**
+ * ffprobe's container name, e.g. `matroska,webm` or `mov,mp4,m4a,3gp,3g2,mj2`.
+ */
+container?: string, 
+/**
+ * ffprobe codec names, e.g. `h264`, `hevc`, `vp9`, `aac`, `opus`.
+ */
+video_codec?: string, audio_codec?: string, width?: number, height?: number, 
+/**
+ * Browsers can very likely play the raw file, so the UI streams it
+ * from the raw endpoint (Range requests, native seeking). The UI still
+ * falls back to the transcode stream if the player reports an error.
+ */
+direct_play: boolean, 
+/**
+ * The hub can transcode it (ffmpeg is available).
+ */
+transcode: boolean, };
+
+export type HwAccel = "none" | "vaapi" | "qsv";
+
+export type PreviewFeature = "image_thumbnails" | "heic" | "raw" | "tiff" | "psd" | "video_thumbnails" | "video_transcode" | "pdf_thumbnails" | "office";
+
+export type ToolStatus = { 
+/**
+ * `ffmpeg`, `ffprobe`, `vips`, `magick`, `pdfium` or `libreoffice`.
+ */
+name: string, available: boolean, 
+/**
+ * Version string, when the tool reports one.
+ */
+version?: string, 
+/**
+ * Where it was found, or why it isn't usable.
+ */
+detail?: string, };
+
+export type DisabledFeature = { feature: PreviewFeature, reason: string, };
+
+export type PreviewCapabilities = { tools: Array<ToolStatus>, 
+/**
+ * Features that work on this hub.
+ */
+enabled: Array<PreviewFeature>, 
+/**
+ * Features turned off because a tool is missing.
+ */
+disabled: Array<DisabledFeature>, hw_accel: HwAccel, 
+/**
+ * Lower-case extensions without the dot that the hub can thumbnail
+ * right now. The UI asks for thumbnails of these only.
+ */
+thumbnail_extensions: Array<string>, 
+/**
+ * Longest edge of a thumbnail, in pixels.
+ */
+thumbnail_px: number, 
+/**
+ * Bytes the text viewer loads per chunk (Range requests on the raw
+ * endpoint).
+ */
+text_chunk_bytes: number, 
+/**
+ * Text files larger than this open read-only (quick edits are M4).
+ */
+text_edit_max_bytes: number, };
+
 export const CSRF_HEADER = "x-keepnet-csrf";
 export const CSRF_HEADER_VALUE = "1";
 export const SESSION_COOKIE = "keepnet_session";
@@ -237,4 +324,10 @@ export const ROUTES = {
   adminNodeRevoke: "/api/v1/admin/nodes/{id}/revoke",
   adminAudit: "/api/v1/admin/audit",
   devUploadProbe: "/api/v1/dev/upload-probe",
+  previewCapabilities: "/api/v1/previews/capabilities",
+  nodePreviewInfo: "/api/v1/nodes/{node}/preview/info",
+  nodeThumb: "/api/v1/nodes/{node}/thumb/{*path}",
+  nodePreviewImage: "/api/v1/nodes/{node}/preview/image/{*path}",
+  nodePreviewPdf: "/api/v1/nodes/{node}/preview/pdf/{*path}",
+  nodePreviewStream: "/api/v1/nodes/{node}/preview/stream/{*path}",
 } as const;

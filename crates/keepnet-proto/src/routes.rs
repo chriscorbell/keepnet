@@ -45,6 +45,32 @@ pub const NODE_RAW: &str = "/api/v1/nodes/{node}/raw/{*path}";
 /// Each `path` is a file or folder (folders are included recursively).
 pub const NODE_ZIP: &str = "/api/v1/nodes/{node}/zip";
 
+// --- Previews --------------------------------------------------------------
+
+/// GET -> `api::PreviewCapabilities`: detected tools and what they enable.
+pub const PREVIEW_CAPABILITIES: &str = "/api/v1/previews/capabilities";
+/// GET `?path=<wire path>` -> `api::PreviewInfo` (stats the file; probes
+/// video and audio with ffprobe).
+pub const NODE_PREVIEW_INFO: &str = "/api/v1/nodes/{node}/preview/info";
+/// GET `?v=<size>-<mtime_ms>` -> a thumbnail (`image/webp` or `image/jpeg`).
+/// `v` is the listing's size and mtime: with it, a cached thumbnail is served
+/// without asking the agent (so offline nodes keep their thumbnails), and the
+/// response is cacheable for a year. 501 `unsupported` when the hub can't
+/// thumbnail this type.
+pub const NODE_THUMB: &str = "/api/v1/nodes/{node}/thumb/{*path}";
+/// GET `?v=<size>-<mtime_ms>` -> the image converted to `image/webp` (HEIC,
+/// RAW, TIFF, PSD), EXIF orientation applied. Cached on the hub.
+pub const NODE_PREVIEW_IMAGE: &str = "/api/v1/nodes/{node}/preview/image/{*path}";
+/// GET `?v=<size>-<mtime_ms>` -> an Office/OpenDocument file converted to
+/// `application/pdf` by LibreOffice, with Range support. Cached on the hub.
+pub const NODE_PREVIEW_PDF: &str = "/api/v1/nodes/{node}/preview/pdf/{*path}";
+/// GET `?start=<seconds>` -> video or audio transcoded on the fly to
+/// H.264/AAC fragmented MP4 (`video/mp4`, or `audio/mp4` for audio), starting
+/// at `start`. Not seekable: seeking means a new request with a new `start`.
+/// 429 `rate_limited` when the hub is already running its maximum number of
+/// transcodes.
+pub const NODE_PREVIEW_STREAM: &str = "/api/v1/nodes/{node}/preview/stream/{*path}";
+
 /// POST `api::CreateJoinTokenRequest` -> `api::JoinTokenResponse`.
 pub const ADMIN_JOIN_TOKENS: &str = "/api/v1/admin/join-tokens";
 /// PATCH `api::RenameNodeRequest` -> `api::NodeSummary`; DELETE -> 204

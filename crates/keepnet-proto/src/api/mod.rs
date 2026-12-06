@@ -10,6 +10,7 @@ mod dev;
 mod enroll;
 mod files;
 mod nodes;
+mod preview;
 
 pub use admin::*;
 pub use auth::*;
@@ -17,6 +18,7 @@ pub use dev::*;
 pub use enroll::*;
 pub use files::*;
 pub use nodes::*;
+pub use preview::*;
 
 use crate::error::ErrorBody;
 use serde::{Deserialize, Serialize};
