@@ -20,7 +20,9 @@
 //! The journal is JSON lines, appended and fsynced for an addition, appended
 //! for a removal, and rewritten (temp file and rename) when the process
 //! starts and whenever the file has grown to more than twice its live size,
-//! so it stays small. A torn last line (a crash while appending) is ignored.
+//! so it stays small. A torn line (a crash while appending, even in the middle
+//! of a multi-byte character) is ignored on its own; a journal that can't be
+//! read at all is left exactly as it is, never rewritten from memory.
 //! Because only what the agent journaled is ever swept, **partials left by
 //! older agents (before this journal existed) stay where they are**: they
 //! can't be told from a user's own files with certainty, so they are never
@@ -217,6 +219,9 @@ struct Inner {
     /// Add lines this version can't read (a newer format), by path or, with
     /// no path, by the line itself. Rewritten as they are, never acted on.
     opaque: HashMap<String, String>,
+    /// Whether the file may be rewritten from what is in memory (not after a
+    /// read that failed: the file holds entries this process never saw).
+    rewrite: bool,
 }
 
 /// What a sweep did.
@@ -279,9 +284,19 @@ impl PartialJournal {
     pub fn open(path: &Path, grace: Duration) -> Self {
         let mut entries: HashMap<String, Entry> = HashMap::new();
         let mut opaque: HashMap<String, String> = HashMap::new();
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                for line in text.lines() {
+        // Lines are read as bytes: one that isn't valid UTF-8 (a torn write
+        // inside a multi-byte character) is skipped alone instead of making
+        // the whole file unreadable.
+        let mut readable = true;
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                for line in bytes.split(|b| *b == b'\n') {
+                    let Ok(line) = std::str::from_utf8(line) else {
+                        continue;
+                    };
+                    if line.trim().is_empty() {
+                        continue;
+                    }
                     match serde_json::from_str::<Line>(line) {
                         Ok(Line::Add(record)) => {
                             opaque.remove(&record.path);
@@ -304,7 +319,16 @@ impl PartialJournal {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!("cannot read the partial journal {}: {e}", path.display()),
+            Err(e) => {
+                // Not knowing what is in the file is not the same as it being
+                // empty: it is left exactly as it is (never rewritten from
+                // what this process knows), and new entries are appended.
+                tracing::warn!(
+                    "cannot read the partial journal {}: {e}; leaving the file as it is",
+                    path.display()
+                );
+                readable = false;
+            }
         }
         let inherited: Vec<Record> = entries
             .values()
@@ -321,8 +345,14 @@ impl PartialJournal {
             .inherited_held
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = held;
-        journal.lock().opaque = opaque;
-        journal.compact();
+        {
+            let mut inner = journal.lock();
+            inner.opaque = opaque;
+            inner.rewrite = readable;
+        }
+        if readable {
+            journal.compact();
+        }
         journal
     }
 
@@ -340,6 +370,7 @@ impl PartialJournal {
                 writer: None,
                 lines: 0,
                 opaque: HashMap::new(),
+                rewrite: true,
             }),
             inherited: Mutex::new(inherited),
             inherited_held: Mutex::new(Vec::new()),
@@ -531,7 +562,10 @@ impl PartialJournal {
     }
 
     fn compact_if_needed(&self, inner: &mut Inner) {
-        if self.file.is_some() && inner.lines > 2 * inner.entries.len() + 256 {
+        if self.file.is_some()
+            && inner.rewrite
+            && inner.lines > 2 * (inner.entries.len() + inner.opaque.len()) + 256
+        {
             self.compact_locked(inner);
         }
     }
@@ -539,7 +573,9 @@ impl PartialJournal {
     /// Rewrites the file with the live entries only.
     fn compact(&self) {
         let mut inner = self.lock();
-        self.compact_locked(&mut inner);
+        if inner.rewrite {
+            self.compact_locked(&mut inner);
+        }
     }
 
     fn compact_locked(&self, inner: &mut Inner) {
@@ -579,7 +615,12 @@ impl PartialJournal {
                 inner.lines = inner.entries.len() + inner.opaque.len();
                 inner.writer = open_append(path).ok();
             }
-            Err(e) => self.complain(format_args!("cannot rewrite {}: {e:#}", path.display())),
+            Err(e) => {
+                // Back off: without this the next removal would try the whole
+                // rewrite (and its fsync) again, and so would every one after.
+                inner.lines = inner.entries.len() + inner.opaque.len();
+                self.complain(format_args!("cannot rewrite {}: {e:#}", path.display()));
+            }
         }
     }
 
@@ -662,6 +703,14 @@ impl PartialJournal {
             self.forget(&staged);
         }
         counts
+    }
+
+    /// The entry for `path` as it is now, if it is still journaled.
+    fn current(&self, path: &str) -> Option<(Record, i64)> {
+        self.lock()
+            .entries
+            .get(path)
+            .map(|e| (e.record.clone(), e.touched))
     }
 
     fn candidates(&self) -> Vec<(Record, i64)> {
@@ -937,10 +986,10 @@ fn remove_journaled(path: &Path, record: &Record, guard: &WriteGuard, id: Option
     if guard.is_read_only_native(path) {
         return Removal::Kept;
     }
-    let removed = match record.shape {
-        Shape::Dir => remove_stage(path, &Work::new()).map_err(|e| io::Error::other(e.message)),
-        Shape::File | Shape::Link => std::fs::remove_file(path),
-    };
+    // The same removal for every shape: it never follows a link and, where a
+    // file carries the read-only attribute (a receive stage keeps its
+    // source's), clears it first.
+    let removed = remove_stage(path, &Work::new()).map_err(|e| io::Error::other(e.message));
     match removed {
         Ok(()) => Removal::Removed,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Removal::Gone,
@@ -949,6 +998,32 @@ fn remove_journaled(path: &Path, record: &Record, guard: &WriteGuard, id: Option
             Removal::Kept
         }
     }
+}
+
+/// What [`recheck`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Recheck {
+    /// No longer journaled: finished or removed meanwhile.
+    Gone,
+    /// Journaled again as something else (another owner or shape).
+    Changed,
+    /// Touched since the candidates were listed.
+    Fresh,
+    /// Still the same entry and still past the grace period.
+    Due,
+}
+
+fn recheck(journal: &PartialJournal, listed: &Record, grace_ms: i64, now_ms: i64) -> Recheck {
+    let Some((now, touched)) = journal.current(&listed.path) else {
+        return Recheck::Gone;
+    };
+    if now.kind != listed.kind || now.id != listed.id || now.shape != listed.shape {
+        return Recheck::Changed;
+    }
+    if now_ms.saturating_sub(touched) < grace_ms {
+        return Recheck::Fresh;
+    }
+    Recheck::Due
 }
 
 /// Removes the journaled upload and receive partials no job owns (see the
@@ -989,6 +1064,18 @@ pub fn sweep_blocking(
             counts.kept += 1;
             continue;
         };
+        // What was true when the candidates were listed may not be now: a
+        // request may have touched the partial, finished it or started it
+        // over while this sweep was waiting for its turn. Look again under
+        // the lock, and act only on what is still due.
+        match recheck(journal, &record, grace_ms, now_ms) {
+            Recheck::Gone => continue,
+            Recheck::Changed | Recheck::Fresh => {
+                counts.kept += 1;
+                continue;
+            }
+            Recheck::Due => {}
+        }
         match remove_journaled(&path, &record, &ctx.guard, Some(id)) {
             Removal::Removed => {
                 journal.forget(&path);
@@ -1069,5 +1156,7 @@ pub async fn handle(ctx: &Ctx, out: &Out, id: u64, req: PartialsRequest) {
 
 #[cfg(all(test, unix))]
 mod held_tests;
+#[cfg(all(test, unix))]
+mod journal_tests;
 #[cfg(all(test, unix))]
 mod tests;

@@ -152,11 +152,18 @@ pub async fn sweep_node(state: &AppState, node_id: &str) -> Result<Option<Swept>
     }
 }
 
-/// [`sweep_node`] for every node that is online, logging failures.
+/// [`sweep_node`] for every node that is online, logging failures. The nodes
+/// are swept at the same time: one that doesn't answer holds up only itself
+/// (until its frame timeout), not the nodes after it.
 pub async fn sweep_online(state: &AppState) {
-    for node_id in state.agents.online_ids() {
-        if let Err(e) = sweep_node(state, &node_id).await {
-            tracing::warn!(node = %node_id, "sweeping stale partial files failed: {e}");
-        }
-    }
+    let sweeps = state
+        .agents
+        .online_ids()
+        .into_iter()
+        .map(|node_id| async move {
+            if let Err(e) = sweep_node(state, &node_id).await {
+                tracing::warn!(node = %node_id, "sweeping stale partial files failed: {e}");
+            }
+        });
+    futures_util::future::join_all(sweeps).await;
 }

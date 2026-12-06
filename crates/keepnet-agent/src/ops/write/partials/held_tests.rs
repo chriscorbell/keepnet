@@ -321,10 +321,8 @@ fn journal_lines_from_a_newer_agent_are_kept_and_never_acted_on() {
         serde_json::to_string(theirs.to_str().unwrap()).unwrap()
     );
     let future_op = r#"{"op":"note","path":"/somewhere/else","text":"hi"}"#;
-    let removed_later = format!(
-        r#"{{"op":"add","path":"/gone/soon","kind":"quarantine","shape":"dir","at":2}}
-{{"op":"del","path":"/gone/soon"}}"#
-    );
+    let removed_later = r#"{"op":"add","path":"/gone/soon","kind":"quarantine","shape":"dir","at":2}
+{"op":"del","path":"/gone/soon"}"#;
     fs::write(
         &a.journal_file,
         format!("{future_add}\n{future_op}\n{removed_later}\n{{\"torn"),

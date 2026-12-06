@@ -12,7 +12,7 @@
 use super::conflict::{self, Target};
 use super::fsutil::{self, entry_for, rename_noreplace, set_mtime, sync_dir};
 use super::guard::{self, Checked};
-use super::partials::{Owner, Shape};
+use super::partials::{LocalPartial, Owner, Shape};
 use super::{Work, WriteCtx, blocking};
 use crate::endpoint::HubEndpoints;
 use crate::ops::{fs as opfs, io_error};
@@ -593,6 +593,39 @@ impl Drop for PartialFile {
     }
 }
 
+/// Holds the journal entry of a quick edit's partial across the awaits of
+/// [`write_file`]. Forgetting the entry appends to the journal file (and may
+/// rewrite it), which must not happen on an async worker: [`Self::release`]
+/// does it on the blocking pool, and a drop (the request was cancelled)
+/// hands it there too.
+#[derive(Default)]
+struct PartialSlot(Option<LocalPartial>);
+
+impl PartialSlot {
+    async fn release(&mut self) {
+        if let Some(entry) = self.0.take() {
+            let _ = blocking(move || {
+                drop(entry);
+                Ok(())
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for PartialSlot {
+    fn drop(&mut self) {
+        if let Some(entry) = self.0.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn_blocking(move || drop(entry));
+                }
+                Err(_) => drop(entry),
+            }
+        }
+    }
+}
+
 /// `WriteFile`: pulls `length` bytes into a partial next to the file, then
 /// replaces the file with one atomic rename.
 pub async fn write_file(
@@ -603,6 +636,35 @@ pub async fn write_file(
     length: u64,
     expect: Option<FileBaseline>,
     work: &Work,
+) -> Result<WriteResponse, ErrorBody> {
+    let mut slot = PartialSlot::default();
+    let result = write_file_inner(
+        ctx,
+        pull,
+        wire,
+        transfer_id,
+        length,
+        expect,
+        work,
+        &mut slot,
+    )
+    .await;
+    // The partial is renamed or removed by now (the inner function's own
+    // guard ran); only then is its journal entry dropped.
+    slot.release().await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_file_inner(
+    ctx: &Arc<WriteCtx>,
+    pull: &Puller<'_>,
+    wire: &str,
+    transfer_id: &str,
+    length: u64,
+    expect: Option<FileBaseline>,
+    work: &Work,
+    slot: &mut PartialSlot,
 ) -> Result<WriteResponse, ErrorBody> {
     work.check()?;
     let url = pull_url(pull.endpoints, transfer_id)?;
@@ -624,7 +686,7 @@ pub async fn write_file(
         .ok_or_else(|| invalid("the root can't be written"))?
         .to_path_buf();
     let partial_path = parent.join(fsutil::partial_name());
-    let (created, _journaled) = {
+    let (created, journaled) = {
         let (p, journal) = (partial_path.clone(), journal.clone());
         blocking(move || {
             // Journaled first; forgotten again once the partial is renamed
@@ -639,6 +701,7 @@ pub async fn write_file(
         })
         .await?
     };
+    slot.0 = Some(journaled);
     let mut partial = PartialFile {
         path: partial_path,
         armed: true,
