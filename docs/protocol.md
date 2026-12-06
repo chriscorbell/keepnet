@@ -438,11 +438,33 @@ the audit log. Batches take up to 1,000 paths and answer per item with `done`,
 | `/api/v1/nodes/<node>/trash`, `/delete` | `{paths}`: to the trash, or permanently. An item whose filesystem has no trash fails with `cannot_trash`. |
 | `GET /api/v1/trash` | Every node's trash (offline nodes listed without items). |
 | `/api/v1/nodes/<node>/trash/restore`, `/trash/purge`, `/trash/empty` | Restore or purge `{ids}`, or empty the node's trash. |
-| `POST /api/v1/nodes/<node>/uploads` | Start an upload: `{dir, relative_path, size, mtime_ms, conflict}`. `relative_path` may contain folders, which are created. |
-| `PUT /api/v1/uploads/<id>?offset=<n>` | One chunk (the body, with `Content-Length`; the UI sends 8 MiB). A wrong offset is `416`. |
-| `GET` / `DELETE /api/v1/uploads/<id>` | The confirmed offset (to resume after an error), or cancel (`204`). |
-| `POST /api/v1/uploads/<id>/finish` | Finish, optionally with a new conflict mode. |
+| `POST /api/v1/nodes/<node>/uploads` | Start an upload: `{dir, relative_path, size, mtime_ms, conflict}`. `relative_path` may contain folders, which are created. Answers `{status, session, existing}` (below); the id for the other routes is `session.id`. |
+| `PUT /api/v1/uploads/<id>?offset=<n>` | One chunk (the body, with `Content-Length`; the UI sends 8 MiB). Answers the session with its new `offset`. A wrong offset is `416`. |
+| `GET` / `DELETE /api/v1/uploads/<id>` | The session with the confirmed offset (to resume after an error), or cancel (`204`). |
+| `POST /api/v1/uploads/<id>/finish` | Finish, optionally with a new conflict mode: `{conflict}`. Answers one batch item, `{source, status, entry, existing, error}`, whose `source` is the session's `path`. `conflict` (mode `ask`, and the name was taken since the upload started) leaves the session open, so the client can ask and finish again with a mode; `done` and `skipped` close it. |
 | `PUT /api/v1/nodes/<node>/text?path=..&base_size=..&base_mtime_ms=..` | Save a quick text edit (the body is the new text, at most 2 MiB). `base_size` and `base_mtime_ms` are required unless `force=true`; a file that changed since it was opened is refused with `412 stale`. |
+
+The start answer's `status` is `ready` (with `session`: send the bytes),
+`conflict` (the name is taken and the mode was `ask`; `existing` is the entry
+there, and nothing was created) or `skipped` (the name is taken and the mode was
+`skip`). A session is:
+
+```json
+{
+  "status": "ready",
+  "session": {
+    "id": "<upload id>",
+    "node": "<node id>",
+    "path": "/srv/data/photos/2024/a.jpg",
+    "size": 52428800,
+    "offset": 0
+  }
+}
+```
+
+`path` is the wire path the file will have (before any `keep_both` renaming at
+finish), and `offset` is how many bytes the agent holds (fsynced). The chunk,
+status and finish routes take `session.id`.
 
 Upload sessions are kept for 7 days without activity, so an interrupted upload
 resumes from the last confirmed byte instead of starting over.
