@@ -31,6 +31,11 @@ export interface ViewerProps {
    * keeps its text and stays editable; Save is disabled and shows this plain sentence.
    */
   saveBlockedReason?: string | null
+  /**
+   * Put the caret in the editor as soon as it is ready (a file that was just created, so the
+   * person can type at once). Markdown opens on its source for the same reason.
+   */
+  autoFocusEditor?: boolean
   /** Called with true while the viewer holds edits that aren't saved, and false otherwise. */
   onDirtyChange?: (dirty: boolean) => void
 }

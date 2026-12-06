@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { entryMenuItems, folderMenuItems, selectionMenuItems } from './entryMenu'
+import { entryMenuItems, folderMenuItems, newMenuItems, NO_FOLDER_REASON, selectionMenuItems, viewOptionsItems } from './entryMenu'
 import { forcesDownload } from './mime'
 
 const free = { download: null, change: null, copy: null }
@@ -46,11 +46,51 @@ describe('selectionMenuItems', () => {
 })
 
 describe('folderMenuItems', () => {
-  it('offers New folder and Upload, and Paste only when something was cut or copied', () => {
-    expect(folderMenuItems({ write: null, paste: null }, false).map((i) => i.label)).toEqual(['New folder', 'Upload files…', 'Upload folder…'])
+  it('offers New folder, New file and Upload, and Paste only when something was cut or copied', () => {
+    expect(folderMenuItems({ write: null, paste: null }, false).map((i) => i.label)).toEqual([
+      'New folder',
+      'New file',
+      'Upload files…',
+      'Upload folder…',
+    ])
     const items = folderMenuItems({ write: 'read-only', paste: 'read-only' }, true)
-    expect(items.map((i) => i.label)).toEqual(['New folder', 'Upload files…', 'Upload folder…', 'Paste'])
+    expect(items.map((i) => i.label)).toEqual(['New folder', 'New file', 'Upload files…', 'Upload folder…', 'Paste'])
     expect(items.every((i) => i.reason === 'read-only')).toBe(true)
+  })
+
+  it('ends with Set as start folder, or Reset start folder when this is the start folder already', () => {
+    const none = { write: null, paste: null }
+    expect(folderMenuItems(none, false, 'set').at(-1)).toMatchObject({ action: 'setStartFolder', label: 'Set as start folder', reason: null })
+    expect(folderMenuItems(none, false, 'reset').at(-1)).toMatchObject({ action: 'resetStartFolder', label: 'Reset start folder', reason: null })
+    expect(folderMenuItems(none, true, 'set').map((i) => i.action)).toEqual(['newFolder', 'newFile', 'uploadFiles', 'uploadFolder', 'paste', 'setStartFolder'])
+  })
+})
+
+describe('newMenuItems', () => {
+  it('has the four creations, all off with the same reason', () => {
+    expect(newMenuItems(null).map((i) => i.label)).toEqual(['New folder', 'New file', 'Upload files…', 'Upload folder…'])
+    expect(newMenuItems(null).every((i) => i.reason === null)).toBe(true)
+    expect(newMenuItems(NO_FOLDER_REASON).every((i) => i.reason === 'Open a folder first')).toBe(true)
+    expect(newMenuItems(null)[0]?.testId).toBe('new-folder')
+  })
+})
+
+describe('viewOptionsItems', () => {
+  const base = { showHidden: false, defaultView: 'auto' as const, hiddenShortcut: 'Ctrl+Shift+.', goToShortcut: 'Ctrl+Shift+G', startFolder: null }
+  it('has the hidden-files switch, the default view radios and Go to folder', () => {
+    const items = viewOptionsItems(base)
+    expect(items.map((i) => i.label)).toEqual(['Show hidden files', 'Automatic', 'List', 'Grid', 'Go to folder…'])
+    expect(items[0]).toMatchObject({ role: 'checkbox', checked: false, shortcut: 'Ctrl+Shift+.' })
+    expect(items.filter((i) => i.role === 'radio').map((i) => i.checked)).toEqual([true, false, false])
+    expect(items[1]?.heading).toBe('Default view')
+  })
+
+  it('reflects the settings and offers the start folder', () => {
+    const items = viewOptionsItems({ ...base, showHidden: true, defaultView: 'grid', startFolder: 'reset' })
+    expect(items[0]?.checked).toBe(true)
+    expect(items.filter((i) => i.role === 'radio').map((i) => i.checked)).toEqual([false, false, true])
+    expect(items.at(-1)).toMatchObject({ action: 'resetStartFolder' })
+    expect(viewOptionsItems({ ...base, startFolder: 'set' }).at(-1)).toMatchObject({ action: 'setStartFolder' })
   })
 })
 

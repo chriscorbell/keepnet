@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FileEntry, NodeSummary } from '../../proto/generated'
+import { resetPrefsForTest, setFolderView } from '../../app/prefs'
 import { testNode } from '../fileops/testNodes'
 import { NodesProvider } from '../nodes/nodes'
 import { BrowserPage } from './BrowserPage'
@@ -92,6 +93,7 @@ function setPhone(phone: boolean) {
 
 beforeEach(() => {
   window.localStorage.clear()
+  resetPrefsForTest()
   window.history.replaceState(null, '', '/n/node-a/data')
   nodes = [nodeA, nodeB, nodeC]
   folders = {
@@ -385,7 +387,7 @@ describe('select mode', () => {
   })
 
   it('the same in the grid', async () => {
-    window.localStorage.setItem('keepnet:view:node-a:/data', 'grid')
+    setFolderView('id-a', '/data', 'grid')
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     mount()
     const tiles = await screen.findAllByTestId('file-tile')
@@ -708,7 +710,7 @@ describe('clicks with a mouse', () => {
   })
 
   it('the same in the grid: a click on a name selects, a double-click opens', async () => {
-    window.localStorage.setItem('keepnet:view:node-a:/data', 'grid')
+    setFolderView('id-a', '/data', 'grid')
     const dl = spyDownloads()
     mount()
     const tiles = await screen.findAllByTestId('file-tile')
@@ -826,7 +828,7 @@ describe('the right-click menu', () => {
     await screen.findAllByTestId('file-row')
     rightClick(screen.getByTestId('file-list'))
     let menu = await screen.findByRole('menu', { name: 'Actions for this folder' })
-    expect(labels(menu)).toEqual(['New folder', 'Upload files…', 'Upload folder…'])
+    expect(labels(menu)).toEqual(['New folder', 'New file', 'Upload files…', 'Upload folder…', 'Set as start folder'])
     fireEvent.click(item(menu, 'New folder'))
     await waitFor(() => expect(h.ops.mkdir).toHaveBeenCalledWith('node-a', '/data', expect.any(String)))
 
@@ -911,7 +913,7 @@ describe('the right-click menu', () => {
   })
 
   it('the same in the grid', async () => {
-    window.localStorage.setItem('keepnet:view:node-a:/data', 'grid')
+    setFolderView('id-a', '/data', 'grid')
     mount()
     const tiles = await screen.findAllByTestId('file-tile')
     rightClick(tiles.find((t) => t.getAttribute('data-path') === '/data/b.txt')!.querySelector('.tile-meta')!)

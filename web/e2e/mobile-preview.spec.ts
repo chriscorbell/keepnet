@@ -7,7 +7,8 @@ import { expect, test, type Locator, type Page, type TestInfo } from "@playwrigh
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
-import { NODE_A_DIR, browseUrl, signedIn } from "./helpers";
+import { NODE_A_DIR, browseUrl, resetPrefs, signedIn } from "./helpers";
+import { setFolderViewPref } from "./folder-helpers";
 
 const SHOTS = path.resolve(process.env.KEEPNET_SHOTS_DIR ?? "test-results/mobile-shots");
 const MIN = 44;
@@ -88,6 +89,11 @@ test.beforeAll(() => {
 
 test.beforeEach(async ({ page }) => {
   await signedIn(page);
+  await resetPrefs(page.request);
+});
+
+test.afterEach(async ({ page }) => {
+  await resetPrefs(page.request);
 });
 
 interface Size {
@@ -119,6 +125,8 @@ const ql = (page: Page) => page.getByTestId("quicklook");
 const quickName = (page: Page) => page.getByTestId("quicklook-name");
 
 async function openFolder(page: Page, dir: string): Promise<void> {
+  // These folders are mostly pictures and video, which would open as a grid; the tests tap list rows.
+  await setFolderViewPref(page.request, "node-a", dir, "list");
   await page.goto(browseUrl("node-a", dir));
   await expect(page.getByTestId("file-list")).toBeVisible();
 }

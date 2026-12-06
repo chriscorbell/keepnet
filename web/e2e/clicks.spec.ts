@@ -6,7 +6,7 @@
 // opens the same actions menu as the row's "⋯" button.
 import { expect, test, type Page } from "@playwright/test";
 import { E2E_HUB_URL } from "../playwright.config";
-import { NODE_A_DIR, browseUrl, rawUrl, signedIn } from "./helpers";
+import { NODE_A_DIR, browseUrl, rawUrl, resetPrefs, signedIn } from "./helpers";
 
 const DOCS = `${NODE_A_DIR}/docs`;
 const ABOUT = `${DOCS}/about.txt`;
@@ -34,8 +34,14 @@ const selectedText = (page: Page) => page.evaluate(() => window.getSelection()?.
 
 const docsUrl = () => new RegExp(`${browseUrl("node-a", DOCS)}$`);
 
+// The view a folder was switched to is remembered on the hub, which every spec shares.
 test.beforeEach(async ({ page }) => {
   await signedIn(page);
+  await resetPrefs(page.request);
+});
+
+test.afterEach(async ({ page }) => {
+  await resetPrefs(page.request);
 });
 
 test("a click on a name selects it, without a download or navigation, and the link stays intact", async ({ page }) => {
@@ -250,7 +256,7 @@ test.describe("the right-click menu", () => {
     await expect(row(page, `${REPORTS}/2024`)).toBeVisible();
     await page.getByTestId("file-list").click({ button: "right", position: { x: 200, y: 300 } });
     await expect(menu(page, "this folder")).toBeVisible();
-    expect(await labels(page, "this folder")).toEqual(["New folder", "Upload files…", "Upload folder…"]);
+    expect(await labels(page, "this folder")).toEqual(["New folder", "New file", "Upload files…", "Upload folder…", "Set as start folder"]);
     // A click outside closes it, and nothing was created.
     await page.mouse.click(5, 5);
     await expect(menu(page, "this folder")).toHaveCount(0);

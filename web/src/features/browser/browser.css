@@ -1029,3 +1029,161 @@
     display: none;
   }
 }
+
+/* Menu rows: switches, radio choices, headings, shortcuts */
+.entry-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+.entry-menu-heading {
+  padding: 6px 10px 2px;
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.entry-menu-check {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  color: var(--accent);
+}
+.entry-menu-shortcut {
+  flex: 1;
+  min-width: 0;
+  padding-left: 16px;
+  color: var(--text-faint);
+  font: inherit;
+  font-size: 12px;
+  text-align: right;
+  white-space: nowrap;
+}
+.entry-menu-item[role='menuitemcheckbox'][aria-checked='true'] {
+  color: var(--accent);
+}
+.entry-menu.is-sheet .entry-menu-shortcut {
+  display: none;
+}
+
+/* The "+ New" button: a pill in the sidebar, a plain button in the toolbar */
+.new-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+.new-btn svg {
+  color: var(--accent);
+}
+.new-btn:hover,
+.new-btn[aria-expanded='true'] {
+  background: var(--bg-hover);
+}
+.new-btn.is-toolbar {
+  height: 32px;
+  padding: 0 12px 0 10px;
+  border-radius: var(--radius-sm);
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-dim);
+}
+.new-btn.is-toolbar:hover,
+.new-btn.is-toolbar[aria-expanded='true'] {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.new-btn.is-sidebar {
+  height: 44px;
+  padding: 0 20px 0 14px;
+  border-radius: 22px;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);
+}
+.new-btn.is-sidebar:hover,
+.new-btn.is-sidebar[aria-expanded='true'] {
+  box-shadow: 0 3px 8px rgb(0 0 0 / 0.3);
+}
+@media (pointer: coarse), (max-width: 767px) {
+  .new-btn.is-toolbar {
+    height: var(--touch-target, 44px);
+    padding: 0 12px;
+  }
+}
+
+/* The New file and Go to folder dialogs */
+.name-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.name-label {
+  color: var(--text-dim);
+  font-size: 13px;
+}
+.name-input {
+  width: 100%;
+  min-width: 0;
+}
+.name-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.goto-list {
+  margin: 4px 0 0;
+  padding: 4px;
+  max-height: min(240px, 36dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+}
+.goto-list[hidden] {
+  display: none;
+}
+.goto-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.goto-option svg {
+  flex: none;
+  color: var(--c-folder);
+}
+.goto-option span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.goto-option:hover,
+.goto-option.is-active {
+  background: var(--bg-hover);
+}
+.goto-option.is-active {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+@media (pointer: coarse), (max-width: 767px) {
+  .goto-option {
+    min-height: var(--touch-target, 44px);
+  }
+  .name-input {
+    font-size: 16px;
+  }
+}

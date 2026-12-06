@@ -281,3 +281,36 @@ describe('read-only states say why', () => {
     expect(screen.queryByTestId('text-readonly-note')).toBeNull()
   })
 })
+
+describe('an empty file', () => {
+  beforeEach(() => {
+    // The hub answers a Range request on a 0-byte file with 416.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 416, headers: { 'content-range': 'bytes */0' } })))
+    body = ''
+  })
+
+  it('is an empty page to type on when it can be saved, with the caret in it on request', async () => {
+    const { view } = await open({ autoFocusEditor: true })
+    await screen.findByTestId('text-savebar')
+    expect(screen.queryByText('This file is empty.')).toBeNull()
+    await waitFor(() => expect(view.contentDOM.getAttribute('contenteditable')).toBe('true'))
+    expect(document.activeElement).toBe(view.contentDOM)
+    type(view, 'hello')
+    await screen.findByText('Unsaved changes')
+    onSave.mockResolvedValue({ size: 5, mtime_ms: 2000 })
+    fireEvent.keyDown(view.contentDOM, { key: 's', ctrlKey: true })
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith('hello', { size: 0, mtime_ms: 1000 }, { force: false }))
+    await screen.findByText('No changes')
+  })
+
+  it('leaves the focus alone unless asked', async () => {
+    const { view } = await open()
+    await screen.findByTestId('text-savebar')
+    expect(document.activeElement).not.toBe(view.contentDOM)
+  })
+
+  it('stays "empty" when it cannot be saved', async () => {
+    render(<TextViewer {...props({ onSave: undefined })} />)
+    expect(await screen.findByText('This file is empty.')).toBeTruthy()
+  })
+})

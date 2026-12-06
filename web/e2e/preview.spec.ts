@@ -7,7 +7,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
-import { NODE_A_DIR, VIDEO, browseUrl, encodeWirePath, signedIn } from "./helpers";
+import { NODE_A_DIR, VIDEO, browseUrl, encodeWirePath, resetPrefs, signedIn } from "./helpers";
+import { setFolderViewPref } from "./folder-helpers";
 
 const DIR = path.join(NODE_A_DIR, "preview-e2e");
 const PNG = path.join(DIR, "a-pic.png");
@@ -78,6 +79,10 @@ test.beforeAll(() => {
 
 test.beforeEach(async ({ page }) => {
   await signedIn(page);
+  await resetPrefs(page.request);
+});
+test.afterEach(async ({ page }) => {
+  await resetPrefs(page.request);
 });
 
 interface Caps {
@@ -182,7 +187,7 @@ test("a Word file shows the hub's reason when Office previews are off", async ({
 test("grid thumbnails: shown when the hub can make them, an icon (and a stated reason) when it can't", async ({ page }) => {
   const caps = await capabilities(page);
   const canThumbPng = caps.thumbnail_extensions.includes("png");
-  await page.addInitScript((key) => window.localStorage.setItem(key, "grid"), `keepnet:view:node-a:${DIR}`);
+  await setFolderViewPref(page.request, "node-a", DIR, "grid");
   const thumbRequests: string[] = [];
   page.on("request", (r) => {
     if (r.url().includes("/thumb/")) thumbRequests.push(r.url());

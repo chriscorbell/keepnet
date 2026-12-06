@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { useSyncExternalStore } from 'react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../../api/client'
+import { resetPrefsForTest } from '../../app/prefs'
 import type { FileEntry, NodeSummary } from '../../proto/generated'
 import type { ClipboardState } from '../fileops/clipboard'
 import { notifyFolderChanged } from '../fileops/changes'
@@ -173,10 +174,21 @@ const mount = () =>
 const press = (key: string, init: KeyboardEventInit = {}) => act(() => void fireEvent.keyDown(document.body, { key, ...init }))
 const rows = () => screen.getAllByTestId('file-row')
 const rowPaths = () => rows().map((r) => r.getAttribute('data-path'))
+/** Opens the toolbar's New menu and returns one of its items. */
+const newMenuItem = (testId: string) => {
+  if (!screen.queryByRole('menu', { name: 'New' })) fireEvent.click(screen.getByTestId('new-button-toolbar'))
+  return screen.getByTestId(testId)
+}
+const closeNewMenu = () => {
+  const menu = screen.queryByRole('menu', { name: 'New' })
+  if (menu) fireEvent.keyDown(menu, { key: 'Escape' })
+}
+
 const renameInput = () => screen.queryByRole('textbox', { name: /New name for/ }) as HTMLInputElement | null
 
 beforeEach(() => {
   window.localStorage.clear()
+  resetPrefsForTest()
   window.history.replaceState(null, '', '/n/node-a/data')
   h.clipStore.set(null)
   h.uploadProps.length = 0
@@ -529,12 +541,16 @@ describe('blocked writes', () => {
 })
 
 describe('toolbar', () => {
-  it('has upload, new folder and pin with nothing selected, and gives upload the write reason', async () => {
+  it('has upload, the New menu and pin with nothing selected, and gives upload the write reason', async () => {
     mockHub()
     mount()
     await screen.findAllByTestId('file-row')
     expect(screen.getByTestId('upload')).toBeTruthy()
-    expect(screen.getByTestId('new-folder').getAttribute('aria-disabled')).toBeNull()
+    expect(screen.queryByTestId('new-folder')).toBeNull()
+    for (const id of ['new-folder', 'new-file', 'new-upload-files', 'new-upload-folder']) {
+      expect(newMenuItem(id).getAttribute('aria-disabled')).toBeNull()
+    }
+    closeNewMenu()
     expect(screen.getByTestId('pin-folder')).toBeTruthy()
     expect(screen.queryByTestId('rename')).toBeNull()
     expect(screen.queryByTestId('trash')).toBeNull()
@@ -587,12 +603,17 @@ describe('toolbar', () => {
     fireEvent.click(list[2]!)
     act(() => h.clipStore.set({ mode: 'copy', node: 'node-a', sourceDir: '/other', items: [entry('x', {}, '/other')] }))
     const writeReason = 'node-a is offline.'
-    for (const id of ['new-folder', 'paste']) {
-      const el = screen.getByTestId(id)
+    const paste = screen.getByTestId('paste')
+    expect(paste.getAttribute('aria-disabled')).toBe('true')
+    expect(paste.getAttribute('title')).toBe(writeReason)
+    expect(paste.getAttribute('aria-description')).toBe(writeReason)
+    for (const id of ['new-folder', 'new-file', 'new-upload-files', 'new-upload-folder']) {
+      const el = newMenuItem(id)
       expect(el.getAttribute('aria-disabled')).toBe('true')
-      expect(el.getAttribute('title')).toBe(writeReason)
       expect(el.getAttribute('aria-description')).toBe(writeReason)
     }
+    fireEvent.click(newMenuItem('new-folder'))
+    closeNewMenu()
     for (const id of ['rename', 'cut', 'trash']) {
       expect(screen.getByTestId(id).getAttribute('aria-disabled')).toBe('true')
       expect(screen.getByTestId(id).getAttribute('title')).toBe(writeReason)
@@ -600,7 +621,6 @@ describe('toolbar', () => {
     expect(screen.getByTestId('copy').getAttribute('title')).toBe('node-a is offline. Changes need the node online.')
     expect(h.uploadProps.at(-1)?.disabledReason).toBe(writeReason)
     fireEvent.click(screen.getByTestId('trash'))
-    fireEvent.click(screen.getByTestId('new-folder'))
     expect(h.ops.trash).not.toHaveBeenCalled()
     expect(h.ops.mkdir).not.toHaveBeenCalled()
   })
@@ -610,7 +630,8 @@ describe('toolbar', () => {
     mount()
     const list = await screen.findAllByTestId('file-row')
     // The folder itself is writable, so new folder is on; the read-only entry can't be trashed.
-    expect(screen.getByTestId('new-folder').getAttribute('aria-disabled')).toBeNull()
+    expect(newMenuItem('new-folder').getAttribute('aria-disabled')).toBeNull()
+    closeNewMenu()
     fireEvent.click(list[0]!) // docs
     expect(screen.getByTestId('trash').getAttribute('title')).toBe('/data/docs is read-only.')
     fireEvent.click(list[1]!) // a.png
@@ -658,11 +679,11 @@ describe('new folder', () => {
     ])
   })
 
-  it('the toolbar button does the same', async () => {
+  it('the New menu in the toolbar does the same', async () => {
     mockHub()
     mount()
     await screen.findAllByTestId('file-row')
-    fireEvent.click(screen.getByTestId('new-folder'))
+    fireEvent.click(newMenuItem('new-folder'))
     await waitFor(() => expect(h.ops.mkdir).toHaveBeenCalledWith('node-a', '/data', 'New folder'))
   })
 
@@ -671,7 +692,7 @@ describe('new folder', () => {
     h.ops.mkdir.mockRejectedValueOnce(new ApiError('permission_denied', 403, 'no'))
     mount()
     await screen.findAllByTestId('file-row')
-    fireEvent.click(screen.getByTestId('new-folder'))
+    fireEvent.click(newMenuItem('new-folder'))
     await waitFor(() => expect(h.notices.error).toHaveBeenCalledWith(expect.stringMatching(/Permission denied/)))
     expect(renameInput()).toBeNull()
   })

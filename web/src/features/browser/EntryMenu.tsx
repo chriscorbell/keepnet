@@ -1,20 +1,28 @@
 import {
   ArrowRightLeft,
+  Check,
   CheckSquare,
   ClipboardPaste,
   Copy,
   Download,
   Eye,
+  EyeOff,
   ExternalLink,
+  FilePlus,
   FileUp,
   FolderOpen,
   FolderPlus,
+  FolderSearch,
   FolderUp,
+  Home,
+  LayoutGrid,
+  List,
   Pencil,
+  Sparkles,
   Trash2,
   type LucideIcon,
 } from 'lucide-react'
-import { useEffect, useLayoutEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useMediaQuery, usePhone } from '../../ui/hooks'
 import type { EntryAction, EntryMenuItem } from './entryMenu'
@@ -30,9 +38,23 @@ const ICONS: Record<EntryAction, LucideIcon> = {
   moveTo: ArrowRightLeft,
   trash: Trash2,
   newFolder: FolderPlus,
+  newFile: FilePlus,
   uploadFiles: FileUp,
   uploadFolder: FolderUp,
   paste: ClipboardPaste,
+  setStartFolder: Home,
+  resetStartFolder: Home,
+  toggleHidden: Eye,
+  defaultViewAuto: Sparkles,
+  defaultViewList: List,
+  defaultViewGrid: LayoutGrid,
+  goToFolder: FolderSearch,
+}
+
+/** "Ctrl+Shift+." or "⌘⇧." as the `aria-keyshortcuts` value ("Control+Shift+Period"). */
+function shortcutKeys(label: string): string {
+  const keys = label.startsWith('⌘') ? ['Meta', 'Shift', label.slice(2)] : label.split('+').map((k) => (k === 'Ctrl' ? 'Control' : k))
+  return keys.map((k) => (k === '.' ? 'Period' : k)).join('+')
 }
 
 /** A point in the window (client coordinates). */
@@ -51,6 +73,8 @@ export function useSheetMenus(): boolean {
 interface Props {
   /** The entry's name, shown on the sheet and in the menu's accessible name. */
   name: string
+  /** The menu's accessible name when "Actions for {name}" doesn't fit (the New menu, the view options). */
+  label?: string
   /** The button that opened the menu: the popover sits under it. */
   anchor: HTMLElement | null
   /** Where a right-click (or the keyboard's menu key) opened it: the popover sits there, never as a sheet. */
@@ -66,7 +90,7 @@ interface Props {
  * outside the (virtualized, scrolling) list so rows can come and go under it. On a phone it is a
  * bottom sheet with 44 px rows; with a mouse it is a popover next to the button or the pointer.
  */
-export function EntryMenu({ name, anchor, at = null, items, onSelect, onClose }: Props) {
+export function EntryMenu({ name, label, anchor, at = null, items, onSelect, onClose }: Props) {
   const sheet = useSheetMenus() && !at
   const id = useId()
   const list = useRef<HTMLDivElement>(null)
@@ -100,7 +124,7 @@ export function EntryMenu({ name, anchor, at = null, items, onSelect, onClose }:
 
   // Focus goes into the menu: the first usable item, or the panel itself so keys (Escape) still land here.
   useEffect(() => {
-    const first = list.current?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')
+    const first = list.current?.querySelector<HTMLElement>('[role^="menuitem"]:not([aria-disabled="true"])')
     ;(first ?? panel.current)?.focus({ preventScroll: true })
   }, [])
 
@@ -113,7 +137,7 @@ export function EntryMenu({ name, anchor, at = null, items, onSelect, onClose }:
   }
 
   const onKeyDown = (e: KeyboardEvent) => {
-    const nodes = [...(list.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])]
+    const nodes = [...(list.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])]
     const at = nodes.indexOf(document.activeElement as HTMLElement)
     if (e.key === 'Escape') {
       e.stopPropagation()
@@ -145,29 +169,52 @@ export function EntryMenu({ name, anchor, at = null, items, onSelect, onClose }:
             {name}
           </div>
         )}
-        <div ref={list} role="menu" aria-label={`Actions for ${name}`}>
+        <div ref={list} role="menu" aria-label={label ?? `Actions for ${name}`}>
           {items.map((item) => {
             // A file's Open goes to a browser tab; a folder's Open goes into the folder.
-            const Glyph = item.action === 'open' && items.some((i) => i.action === 'quickLook') ? ExternalLink : ICONS[item.action]
+            const Glyph =
+              item.action === 'open' && items.some((i) => i.action === 'quickLook')
+                ? ExternalLink
+                : item.action === 'toggleHidden' && item.checked
+                  ? EyeOff
+                  : ICONS[item.action]
+            const role = item.role === 'checkbox' ? 'menuitemcheckbox' : item.role === 'radio' ? 'menuitemradio' : 'menuitem'
             return (
-              <button
-                key={item.action}
-                type="button"
-                role="menuitem"
-                className={`entry-menu-item${item.danger ? ' is-danger' : ''}${item.reason ? ' is-disabled' : ''}`}
-                aria-label={item.label}
-                aria-disabled={item.reason ? true : undefined}
-                aria-description={item.reason ?? undefined}
-                onClick={() => {
-                  if (item.reason) return
-                  close()
-                  onSelect(item.action)
-                }}
-              >
-                <Glyph size={18} aria-hidden="true" />
-                <span className="entry-menu-label">{item.label}</span>
-                {item.reason && <span className="entry-menu-reason">{item.reason}</span>}
-              </button>
+              <Fragment key={item.action}>
+                {item.separatorBefore && <div className="entry-menu-sep" role="separator" />}
+                {item.heading && (
+                  <div className="entry-menu-heading" role="presentation">
+                    {item.heading}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  role={role}
+                  className={`entry-menu-item${item.danger ? ' is-danger' : ''}${item.reason ? ' is-disabled' : ''}`}
+                  aria-label={item.label}
+                  aria-checked={item.role ? (item.checked ?? false) : undefined}
+                  aria-disabled={item.reason ? true : undefined}
+                  aria-description={item.reason ?? undefined}
+                  aria-keyshortcuts={item.shortcut ? shortcutKeys(item.shortcut) : undefined}
+                  data-testid={item.testId}
+                  onClick={() => {
+                    if (item.reason) return
+                    close()
+                    onSelect(item.action)
+                  }}
+                >
+                  {item.role === 'radio' ? (
+                    <span className="entry-menu-check" aria-hidden="true">
+                      {item.checked && <Check size={16} />}
+                    </span>
+                  ) : (
+                    <Glyph size={18} aria-hidden="true" />
+                  )}
+                  <span className="entry-menu-label">{item.label}</span>
+                  {item.reason && <span className="entry-menu-reason">{item.reason}</span>}
+                  {item.shortcut && !item.reason && <kbd className="entry-menu-shortcut">{item.shortcut}</kbd>}
+                </button>
+              </Fragment>
             )
           })}
         </div>

@@ -12,7 +12,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { FILES, NODE_A_DIR, browseUrl, signedIn } from "./helpers";
+import { FILES, NODE_A_DIR, browseUrl, resetPrefs, signedIn } from "./helpers";
 
 const NODE_B_DIR = path.join(FILES, "node-b");
 const created: string[] = [];
@@ -29,12 +29,15 @@ function newScratch(root: string): string {
   return dir;
 }
 
-test.afterEach(() => {
+test.afterEach(async ({ page }) => {
   for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
+  // The view a folder was switched to is remembered on the hub, which every spec shares.
+  await resetPrefs(page.request);
 });
 
 test.beforeEach(async ({ page }) => {
   await signedIn(page);
+  await resetPrefs(page.request);
 });
 
 const rowFor = (page: Page, p: string) => page.locator(`[data-testid="file-row"][data-path="${p}"]`);

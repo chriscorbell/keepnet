@@ -3,7 +3,7 @@
 // double-click and keyboard behavior in detail.)
 import { expect, test } from "@playwright/test";
 import { E2E_HUB_URL } from "../playwright.config";
-import { NODE_A_DIR, PASSWORD, USER, browseUrl, rawUrl, waitForNodes } from "./helpers";
+import { NODE_A_DIR, PASSWORD, USER, browseUrl, rawUrl, resetPrefs, waitForNodes } from "./helpers";
 
 test("sign in, browse, navigate and download", async ({ page }) => {
   await page.goto(browseUrl("node-a", `${NODE_A_DIR}/docs`));
@@ -90,11 +90,19 @@ test("grid view is remembered per folder", async ({ page }) => {
     data: { username: USER, password: PASSWORD },
   });
   await waitForNodes(page.request);
-  await page.goto(browseUrl("node-a", `${NODE_A_DIR}/docs`));
-  await page.getByRole("button", { name: "Grid view" }).click();
-  await expect(page.getByTestId("file-grid")).toBeVisible();
-  await page.goto(browseUrl("node-a", `${NODE_A_DIR}/media`));
-  await expect(page.getByTestId("file-list")).toBeVisible();
-  await page.goto(browseUrl("node-a", `${NODE_A_DIR}/docs`));
-  await expect(page.getByTestId("file-grid")).toBeVisible();
+  await resetPrefs(page.request);
+  try {
+    await page.goto(browseUrl("node-a", `${NODE_A_DIR}/docs`));
+    // The choice goes to the hub in the background: let it land before leaving the page.
+    const saved = page.waitForResponse((r) => r.url().endsWith("/api/v1/prefs") && r.request().method() === "PATCH");
+    await page.getByRole("button", { name: "Grid view" }).click();
+    await expect(page.getByTestId("file-grid")).toBeVisible();
+    await saved;
+    await page.goto(browseUrl("node-a", `${NODE_A_DIR}/media`));
+    await expect(page.getByTestId("file-list")).toBeVisible();
+    await page.goto(browseUrl("node-a", `${NODE_A_DIR}/docs`));
+    await expect(page.getByTestId("file-grid")).toBeVisible();
+  } finally {
+    await resetPrefs(page.request);
+  }
 });

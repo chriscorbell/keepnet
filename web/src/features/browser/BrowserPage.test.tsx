@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { getPrefs, resetPrefsForTest } from '../../app/prefs'
 import type { FileEntry, NodeSummary } from '../../proto/generated'
 import { NodesProvider } from '../nodes/nodes'
 import { BrowserPage } from './BrowserPage'
@@ -89,6 +90,7 @@ const selectedPaths = () =>
 
 beforeEach(() => {
   window.localStorage.clear()
+  resetPrefsForTest()
   window.history.replaceState(null, '', '/n/node-a/data')
 })
 afterEach(() => {
@@ -228,7 +230,7 @@ describe('BrowserPage', () => {
     await screen.findAllByTestId('file-row')
     fireEvent.click(screen.getByRole('button', { name: 'Grid view' }))
     expect(screen.getByTestId('file-grid')).toBeTruthy()
-    expect(window.localStorage.getItem('keepnet:view:node-a:/data')).toBe('grid')
+    expect(getPrefs().folder_views).toEqual([{ node_id: 'id-a', path: '/data', view: 'grid' }])
     cleanup()
     mockHub()
     mount()
@@ -244,7 +246,7 @@ describe('BrowserPage', () => {
     expect(rowPaths()).toEqual(['/data/docs', '/data/a.png', '/data/b.txt'])
     fireEvent.click(screen.getByRole('button', { name: /^Size/ }))
     expect(rowPaths()).toEqual(['/data/docs', '/data/b.txt', '/data/a.png'])
-    expect(JSON.parse(window.localStorage.getItem('keepnet:sort')!)).toEqual({ key: 'size', dir: 'desc' })
+    expect(getPrefs().sort).toEqual({ key: 'size', dir: 'desc' })
   })
 
   it('shows the cached index of an offline node with a banner', async () => {

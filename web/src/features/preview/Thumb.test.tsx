@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_PREFS, resetPrefsForTest } from '../../app/prefs'
 import { entry } from '../browser/testData'
 import { resetCapabilities } from './capabilities'
 import { json, mockHub, mount, installLayoutBox } from './testHub'
@@ -22,6 +23,7 @@ installLayoutBox()
 
 beforeEach(() => {
   window.localStorage.clear()
+  resetPrefsForTest()
   window.history.replaceState(null, '', '/n/node-a/data')
   resetCapabilities()
   thumbQueue.clear()
@@ -103,7 +105,7 @@ describe('grid thumbnails', () => {
         return base(u, i)
       }),
     )
-    window.localStorage.setItem('keepnet:view:node-a:/data', 'grid')
+    resetPrefsForTest({ ...DEFAULT_PREFS, folder_views: [{ node_id: 'id-a', path: '/data', view: 'grid' }] })
     mount()
     await screen.findByTestId('file-grid')
     await waitFor(() => expect(hub.other).toHaveLength(1))

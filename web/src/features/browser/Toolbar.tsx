@@ -1,11 +1,10 @@
-import { useMemo, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import {
   ArrowUp,
   ClipboardPaste,
   Copy,
   Download,
   FileArchive,
-  FolderPlus,
   LayoutGrid,
   List,
   ListChecks,
@@ -14,6 +13,7 @@ import {
   PinOff,
   RefreshCw,
   Scissors,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-react'
 import { describeError } from '../../api/client'
@@ -27,7 +27,10 @@ import { useNotices } from '../fileops/FileOpsProvider'
 import { recordRecent } from '../library/api'
 import { usePins } from '../library/pins'
 import { UploadButton } from '../upload/UploadButton'
-import { modLabel } from './shortcuts'
+import { viewOptionsItems, type DefaultView, type EntryAction, type StartFolderItem } from './entryMenu'
+import { EntryMenu } from './EntryMenu'
+import { NewButton } from './NewMenu'
+import { modLabel, shortcutLabel } from './shortcuts'
 import type { SortKey, SortState } from './sort'
 import type { ViewMode } from './viewPrefs'
 import { offlineTitle } from './viewTypes'
@@ -43,7 +46,6 @@ export interface FileActions {
   copyReason: string | null
   clip: ClipboardState | null
   paste: PasteDecision
-  onNewFolder: () => void
   onRename: () => void
   onCut: () => void
   onCopy: () => void
@@ -51,10 +53,21 @@ export interface FileActions {
   onPaste: () => void
 }
 
+/** What the view options menu shows and where its choices go. */
+export interface ViewOptionsState {
+  showHidden: boolean
+  defaultView: DefaultView
+  startFolder: StartFolderItem
+  onAction: (action: EntryAction) => void
+}
+
 interface Props {
   node: string
   path: string
+  /** How many entries are listed (hidden ones left out unless they are shown). */
   total: number
+  /** How many entries the folder holds, hidden ones included: only when every one of them is selected does the folder zip as a whole. */
+  zipTotal: number
   selection: FileEntry[]
   view: ViewMode
   onView: (mode: ViewMode) => void
@@ -67,6 +80,7 @@ interface Props {
   /** Select mode is on: the selection bar has the bulk actions, so the toolbar leaves them out. */
   selectMode: boolean
   onToggleSelect: () => void
+  viewOptions: ViewOptionsState
 }
 
 /**
@@ -136,13 +150,50 @@ function PinToggle({ node, path }: { node: string; path: string }) {
   )
 }
 
-export function Toolbar({ node, path, total, selection, view, onView, sort, onSortKey, onSortDir, onReload, disabled, actions, selectMode, onToggleSelect }: Props) {
+/** The "View options" button and its menu: hidden files, the default view, Go to folder, the start folder. */
+function ViewOptionsButton({ options }: { options: ViewOptionsState }) {
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null)
+  return (
+    <>
+      <button
+        type="button"
+        className="tool-btn"
+        data-testid="view-options"
+        aria-label="View options"
+        aria-haspopup="menu"
+        aria-expanded={anchor !== null}
+        title="View options"
+        onClick={(e) => setAnchor(e.currentTarget)}
+      >
+        <SlidersHorizontal size={16} aria-hidden="true" />
+      </button>
+      {anchor && (
+        <EntryMenu
+          name="View options"
+          label="View options"
+          anchor={anchor}
+          items={viewOptionsItems({
+            showHidden: options.showHidden,
+            defaultView: options.defaultView,
+            hiddenShortcut: shortcutLabel('toggleHidden'),
+            goToShortcut: shortcutLabel('goToFolder'),
+            startFolder: options.startFolder,
+          })}
+          onSelect={options.onAction}
+          onClose={() => setAnchor(null)}
+        />
+      )}
+    </>
+  )
+}
+
+export function Toolbar({ node, path, total, zipTotal, selection, view, onView, sort, onSortKey, onSortDir, onReload, disabled, actions, selectMode, onToggleSelect, viewOptions }: Props) {
   const only = selection.length === 1 ? selection[0] : undefined
   const asZip = selection.length > 1 || only?.kind === 'dir'
   // Rebuilding a multi-thousand-path URL on every render is wasteful, so keep it until the selection changes.
   const zip = useMemo(
-    () => (asZip ? planZip(node, selection, { path, total }) : null),
-    [asZip, node, selection, path, total],
+    () => (asZip ? planZip(node, selection, { path, total: zipTotal }) : null),
+    [asZip, node, selection, path, zipTotal],
   )
   const count =
     selection.length > 0 ? `${selection.length} of ${total} selected` : `${total.toLocaleString()} ${total === 1 ? 'item' : 'items'}`
@@ -207,16 +258,9 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
 
       <div className="toolbar-sep" />
       <UploadButton node={node} dir={path} disabledReason={actions.writeReason} />
-      <ActionButton
-        testId="new-folder"
-        icon={<FolderPlus size={16} aria-hidden="true" />}
-        label="New folder"
-        title={`New folder (${mod}Shift+N)`}
-        reason={actions.writeReason}
-        onClick={actions.onNewFolder}
-        wideLabel
-      />
+      <NewButton variant="toolbar" />
       <PinToggle node={node} path={path} />
+      <ViewOptionsButton options={viewOptions} />
 
       {selection.length > 0 && !selectMode && (
         <div className="toolbar-group selection-tools">

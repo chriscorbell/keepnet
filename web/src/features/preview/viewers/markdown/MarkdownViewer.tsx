@@ -19,7 +19,7 @@ type Load =
 /** Rendered Markdown (sanitized, no remote content) with a Source view. */
 export default function MarkdownViewer(props: ViewerProps) {
   const { node, entry, src } = props
-  const [mode, setMode] = useState<'rendered' | 'source'>('rendered')
+  const [mode, setMode] = useState<'rendered' | 'source'>(props.autoFocusEditor ? 'source' : 'rendered')
   const [attempt, setAttempt] = useState(0)
   // A result belongs to the src and attempt it was fetched for; anything else is "loading".
   const key = `${src}#${attempt}`

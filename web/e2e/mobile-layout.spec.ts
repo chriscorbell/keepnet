@@ -6,7 +6,8 @@ import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { CSRF, FILES, NODE_A_DIR, browseUrl, signedIn } from "./helpers";
+import { CSRF, FILES, NODE_A_DIR, browseUrl, resetPrefs, signedIn } from "./helpers";
+import { setFolderViewPref } from "./folder-helpers";
 
 // Playwright empties test-results/ at the start of a run; KEEPNET_SHOTS_DIR keeps screenshots across runs.
 const SHOTS = path.resolve(process.env.KEEPNET_SHOTS_DIR ?? "test-results/mobile-shots");
@@ -159,8 +160,13 @@ test.describe("signed out", () => {
 });
 
 test.describe("signed in", () => {
+  test.afterEach(async ({ page }) => {
+    await resetPrefs(page.request);
+  });
+
   test.beforeEach(async ({ page }) => {
     await signedIn(page);
+    await resetPrefs(page.request);
   });
 
   test("home: every node offline lists the node cards", async ({ page }, testInfo) => {
@@ -188,12 +194,7 @@ test.describe("signed in", () => {
   // The file browser itself is builder A2's; the shell around it (mobile bar, upload button) is checked here.
   for (const view of ["list", "grid"] as const) {
     test(`browse root of node-a in ${view} view`, async ({ page }, testInfo) => {
-      await page.addInitScript(
-        ([key, mode]) => {
-          localStorage.setItem(key!, mode!);
-        },
-        [`keepnet:view:node-a:${NODE_A_DIR}`, view],
-      );
+      await setFolderViewPref(page.request, "node-a", NODE_A_DIR, view);
       await page.goto(browseUrl("node-a", NODE_A_DIR));
       await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toBeVisible();
       await expect(page.getByTestId("file-row").or(page.getByTestId("file-tile")).first()).toBeVisible();

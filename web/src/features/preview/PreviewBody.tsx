@@ -45,10 +45,12 @@ interface Props {
   /** Unsaved edits are open: keep the viewer mounted even when the node drops, and say why saving is off. */
   saveBlockedReason?: string | null
   keepViewer?: boolean
+  /** A file that was just created: the editor takes the keyboard when it opens. */
+  autoFocusEditor?: boolean
 }
 
 /** Picks and renders the viewer for a file. Folders, special files and failures get the metadata panel. */
-export function PreviewBody({ node, entry, info, capabilities, offline, onSave, readOnlyReason, onDirtyChange, saveBlockedReason, keepViewer = false }: Props) {
+export function PreviewBody({ node, entry, info, capabilities, offline, onSave, readOnlyReason, onDirtyChange, saveBlockedReason, keepViewer = false, autoFocusEditor = false }: Props) {
   if (entry.kind === 'dir') return <MetadataPanel node={node} entry={entry} offline={offline} />
   if (entry.kind === 'other') {
     return <MetadataPanel node={node} entry={entry} message="This isn’t a regular file, so there’s nothing to preview." offline={offline} />
@@ -67,7 +69,10 @@ export function PreviewBody({ node, entry, info, capabilities, offline, onSave, 
     return <MetadataPanel node={node} entry={entry} tone="error" message={describeError(info.error)} />
   }
 
-  const { info: data } = info
+  // The hub can't tell what an empty file with an unknown name is for (it has no bytes to look
+  // at), but one that can be saved is a file to type into.
+  const emptyNewFile = info.info.kind === 'none' && !info.info.unavailable && entry.size === 0 && onSave !== undefined
+  const data = emptyNewFile ? { ...info.info, kind: 'text' as const } : info.info
   const caps = capabilities.status === 'ready' ? capabilities.caps : undefined
   const viewer = chooseViewer(data)
   if (viewer === 'metadata') {
@@ -79,7 +84,7 @@ export function PreviewBody({ node, entry, info, capabilities, offline, onSave, 
     return <MetadataPanel node={node} entry={entry} tone="error" message="Couldn’t load this hub’s preview settings." />
   }
 
-  const props: ViewerProps = { node, entry, info: data, capabilities: caps, src: viewerSrc(node, entry, data), onSave, readOnlyReason, onDirtyChange, saveBlockedReason }
+  const props: ViewerProps = { node, entry, info: data, capabilities: caps, src: viewerSrc(node, entry, data), onSave, readOnlyReason, onDirtyChange, saveBlockedReason, autoFocusEditor }
   const reason = viewer === 'pdf' && data.kind === 'office' ? disabledReason(caps, 'office') : null
   if (reason) return <MetadataPanel node={node} entry={entry} message={reason} />
   const fallback = <MetadataPanel node={node} entry={entry} tone="error" message="Couldn’t load the viewer. Reload the page and try again." />

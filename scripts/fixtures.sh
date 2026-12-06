@@ -8,6 +8,9 @@
 #                          files, names with spaces and non-ASCII characters,
 #                          a 30 s test video (WebM/VP9 and MP4/H.264) when
 #                          ffmpeg is available
+#                          hidden items (a dotfile and a dot folder) for the
+#                          hidden-files proofs, and node-a/photos: five small pictures and one text file, so
+#                          the folder opens as a grid
 #   <dir>/node-a/previews/ preview samples: a copy of the committed test files in
 #                          crates/keepnet-hub/tests/fixtures/previews (images,
 #                          documents, media; whatever exists), plus generated
@@ -39,6 +42,25 @@ if [ ! -f "$a/docs/about.txt" ]; then
   printf '# Notes\n\nCafé, naïve, 日本語.\n' > "$a/docs/Café notes.md"
   head -c 1048576 /dev/urandom > "$a/docs/random-1mib.bin"
   for i in $(seq 1 25); do printf 'file %s\n' "$i" > "$a/docs/item-$i.txt"; done
+fi
+
+# Hidden items: shown only with "Show hidden files".
+if [ ! -f "$a/.hidden-note.txt" ]; then
+  printf 'A dotfile for the hidden-files proofs.\n' > "$a/.hidden-note.txt"
+fi
+if [ ! -f "$a/.config/settings.json" ]; then
+  mkdir -p "$a/.config"
+  printf '{ "theme": "dark" }\n' > "$a/.config/settings.json"
+fi
+
+# A folder of pictures with one text file: most of it is images, so it opens as a grid.
+if [ ! -f "$a/photos/captions.txt" ]; then
+  for name in sunrise harbor orchard lantern meadow; do
+    base64 -d > "$a/photos/$name.png" <<'B64'
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==
+B64
+  done
+  printf 'Five small pictures.\n' > "$a/photos/captions.txt"
 fi
 
 if command -v ffmpeg >/dev/null 2>&1; then

@@ -75,7 +75,7 @@ function message(e: unknown): string {
  * last saw; when the file changed on disk the hub refuses (`stale`) and the user chooses between
  * overwriting, reloading and copying their text. Line endings and a byte order mark are kept.
  */
-export default function TextViewer({ node, entry, src, capabilities, onSave, readOnlyReason, saveBlockedReason, onDirtyChange }: ViewerProps) {
+export default function TextViewer({ node, entry, src, capabilities, onSave, readOnlyReason, saveBlockedReason, onDirtyChange, autoFocusEditor = false }: ViewerProps) {
   const hostRef = useRef<HTMLDivElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView | null>(null)
@@ -110,8 +110,9 @@ export default function TextViewer({ node, entry, src, capabilities, onSave, rea
   const editable = canEdit(editInputs)
 
   // Latest values the loader needs without re-running it.
-  const live = useRef({ wrap, dark: theme === 'dark', editable, language })
-  live.current = { wrap, dark: theme === 'dark', editable, language }
+  const hasSave = onSave !== undefined
+  const live = useRef({ wrap, dark: theme === 'dark', editable, language, hasSave })
+  live.current = { wrap, dark: theme === 'dark', editable, language, hasSave }
 
   useEffect(() => {
     const ac = new AbortController()
@@ -248,7 +249,9 @@ export default function TextViewer({ node, entry, src, capabilities, onSave, rea
         const first = await fetchChunk(src, 0, chunkBytes, ac.signal)
         if (ac.signal.aborted) return
         if (first.bytes.length === 0) {
-          setPhase({ kind: 'empty' })
+          // Nothing to read, but a file that can be saved is an empty page to type on.
+          if (live.current.hasSave) begin({ ...first, done: true })
+          else setPhase({ kind: 'empty' })
           return
         }
         if (looksBinary(first.bytes)) {
@@ -271,6 +274,13 @@ export default function TextViewer({ node, entry, src, capabilities, onSave, rea
       cleanDoc.current = null
     }
   }, [src, chunkBytes, attempt])
+
+  // A file that was just created: the caret goes into the editor as soon as it is on screen, ready
+  // to type (it is hidden until the file has loaded, and a hidden element can't take focus).
+  const isReady = phase.kind === 'ready'
+  useEffect(() => {
+    if (isReady && autoFocusEditor) viewRef.current?.focus()
+  }, [isReady, autoFocusEditor])
 
   // Settings that change while the viewer stays open.
   useEffect(() => {

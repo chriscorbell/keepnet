@@ -45,6 +45,8 @@ interface Props {
    * the file list's own ways of leaving the file (arrow keys, clicks, Escape and Space there).
    */
   guardRef?: { current: ((action: () => void) => void) | null }
+  /** The file was just created: its editor takes the keyboard when it opens. */
+  autoFocusEditor?: boolean
 }
 
 /**
@@ -96,7 +98,7 @@ function useVisibleViewport(ref: { current: HTMLElement | null }, active: boolea
   }, [ref, active])
 }
 
-export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: step, onClose: close, guardRef }: Props) {
+export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: step, onClose: close, guardRef, autoFocusEditor = false }: Props) {
   const phone = useMediaQuery(OVERLAY_QUERY)
   const { nodes } = useNodes()
   const confirm = useConfirm()
@@ -290,6 +292,7 @@ export function QuickLook({ node, entry, disabled, canPrev, canNext, onStep: ste
             saveBlockedReason={dirty ? blocked : null}
             keepViewer={dirty}
             onDirtyChange={onDirtyChange}
+            autoFocusEditor={autoFocusEditor}
           />
         ) : (
           <div className="ql-center muted">Select a file to preview it.</div>

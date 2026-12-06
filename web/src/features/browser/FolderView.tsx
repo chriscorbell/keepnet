@@ -1,5 +1,7 @@
 import { FolderOpen } from 'lucide-react'
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -13,37 +15,47 @@ import {
 import { describeError } from '../../api/client'
 import { browseHref, rawHref } from '../../api/urls'
 import { navigate } from '../../app/location'
-import { parentPath } from '../../app/paths'
+import { baseName, parentPath } from '../../app/paths'
+import { setStartFolder, updatePrefs, usePrefs } from '../../app/prefs'
 import { confirmDiscardEdits, editWithin } from '../../app/unsaved'
 import type { FileEntry, NodeSummary } from '../../proto/generated'
+import { Button } from '../../ui/Button'
 import { EmptyState } from '../../ui/EmptyState'
 import { useMediaQuery, usePhone, useTapOpens } from '../../ui/hooks'
 import { pasteDecision, useClipboard } from '../fileops/clipboard'
 import { endInternalDrag, startInternalDrag } from '../fileops/dnd'
-import { useFolderChanged } from '../fileops/changes'
+import { notifyFolderChanged, useFolderChanged } from '../fileops/changes'
 import { useNotices } from '../fileops/FileOpsProvider'
 import { entryBlockReason, writeBlockReason } from '../fileops/permissions'
 import { useFileOps } from '../fileops/useFileOps'
 import { recordRecent } from '../library/api'
 import { useNodeList } from '../nodes/nodes'
+import { startPathOf } from '../nodes/startFolder'
 import { QuickLook } from '../preview/QuickLook'
 import { pickUpload } from '../upload/pick'
 import { triggerDownload } from './download'
 import { applyDragPayload, buildDragPayload } from './dragOut'
 import { DestinationPicker } from './DestinationPicker'
-import { entryMenuItems, folderMenuItems, selectionMenuItems, type EntryAction } from './entryMenu'
+import { entryMenuItems, folderMenuItems, selectionMenuItems, type EntryAction, type StartFolderItem } from './entryMenu'
 import { EntryMenu, type MenuPoint } from './EntryMenu'
 import { FileGrid } from './FileGrid'
 import { FileList } from './FileList'
+import { setFolderActionTarget, type FolderAction } from './folderActions'
+import { isHidden, visibleEntries } from './hidden'
 import { newFolderName, validateName } from './newFolder'
 import { clickMode, emptySelection, NAV_KEYS, nextIndex, reduceSelection, type NavKey, type SelectionAction } from './selection'
 import { SelectionBar } from './SelectionBar'
-import { fileShortcut, isApplePlatform, type FileShortcut } from './shortcuts'
+import { browserShortcut, fileShortcut, isApplePlatform, shortcutLabel, type FileShortcut } from './shortcuts'
 import { sortEntries, toggleSort, type SortKey, type SortState } from './sort'
 import { Toolbar } from './Toolbar'
-import { getViewMode, loadSort, saveSort, setViewMode, type ViewMode } from './viewPrefs'
+import { isTyping, isTypeKey, typeAhead, type TypeState } from './typeToSelect'
+import { automaticView, chooseDefaultView, chooseFolderView, resolveView, saveSort, sortOf, type ViewMode } from './viewPrefs'
 import { focusFiles, offlineTitle, type RenameState, type ViewHandle } from './viewTypes'
 import { planZip, ZIP_TOO_LARGE_TITLE } from './zipPlan'
+
+// Dialogs that few visits need: loaded the first time they open.
+const NewFileDialog = lazy(() => import('./NewFileDialog'))
+const GoToDialog = lazy(() => import('./GoToDialog'))
 
 export const ROW_HEIGHT = 36
 export const ROW_HEIGHT_PHONE = 48
@@ -86,8 +98,13 @@ interface Props {
 
 /** A loaded folder: sorting, selection, keyboard, drag-out and the list/grid views. */
 export function FolderView({ node, path, summary, entries, disabled, cached = false, banner, onReload }: Props) {
-  const [sort, setSort] = useState<SortState>(loadSort)
-  const [view, setView] = useState<ViewMode>(() => getViewMode(node, path))
+  // The owner's preferences, live: a change on another device or from the toggle shows here at once.
+  const prefs = usePrefs()
+  const sort: SortState = sortOf(prefs)
+  // The automatic view is decided once per visit, so uploading pictures into a folder doesn't flip it under the user.
+  const [autoView] = useState<ViewMode>(() => automaticView(entries))
+  const view = resolveView(prefs, summary.id, path, autoView)
+  const showHidden = prefs.show_hidden
   const [sel, setSel] = useState(emptySelection)
   const [quickLook, setQuickLook] = useState(false)
   /** Select mode: the touch way to pick several entries. Taps toggle, checkboxes show, the selection bar has the actions. */
@@ -95,6 +112,13 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   /** The actions menu that is open, if any. */
   const [menu, setMenu] = useState<MenuState | null>(null)
   const [picker, setPicker] = useState<{ op: 'copy' | 'move'; entries: readonly FileEntry[] } | null>(null)
+  const [newFileOpen, setNewFileOpen] = useState(false)
+  const [goToOpen, setGoToOpen] = useState(false)
+  /** A file just made here: once it is listed it is selected and opened in quick look, its editor ready to type. */
+  const pendingOpen = useRef<string | null>(null)
+  const [focusEditorPath, setFocusEditorPath] = useState<string | null>(null)
+  /** The letters typed so far in the list (type-to-select). */
+  const typing = useRef<TypeState | null>(null)
   const phone = usePhone()
   const tapOpens = useTapOpens()
   /** A touch screen: a long press keeps the browser's own behavior, so right-click menus are for a mouse. */
@@ -110,7 +134,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const nodeList = useNodeList()
   const notices = useNotices()
 
-  const sorted = useMemo(() => sortEntries(entries, sort), [entries, sort])
+  const visible = useMemo(() => visibleEntries(entries, showHidden), [entries, showHidden])
+  const sorted = useMemo(() => sortEntries(visible, sort), [visible, sort])
   const order = useMemo(() => sorted.map((e) => e.path), [sorted])
   const focusIndex = useMemo(() => (sel.focus === null ? -1 : order.indexOf(sel.focus)), [order, sel.focus])
   const selection = useMemo(() => sorted.filter((e) => sel.selected.has(e.path)), [sorted, sel.selected])
@@ -136,6 +161,9 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     [selection, writeReason, entryReason],
   )
   const decision = pasteDecision(clipboard.clip, { node, dir: path }, nodeList)
+  // "Set as start folder" in the folder's menu, or "Reset" when this is the folder the owner chose.
+  const startFolder: StartFolderItem =
+    prefs.start_folders[summary.id] === path ? 'reset' : startPathOf(summary, prefs) === path ? null : 'set'
 
   // Reload when uploads, moves, trash or restore touch this folder. The old listing stays up (and
   // with it the selection and scroll position) until the new one arrives.
@@ -236,6 +264,17 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     } catch (e) {
       notices.error(describeError(e))
     }
+  }
+
+  const newFile = () => {
+    if (writeReason) notices.error(writeReason)
+    else setNewFileOpen(true)
+  }
+
+  /** The file the dialog made: reload, then select it and open it in quick look (see the effect below). */
+  const onFileCreated = (made: FileEntry) => {
+    pendingOpen.current = made.path
+    notifyFolderChanged(node, path)
   }
 
   // A second press of the same action while one is still running (a held key, a double click)
@@ -366,10 +405,47 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   /** The folder's own right-click menu. */
   const runFolderAction = (action: EntryAction) => {
     if (action === 'newFolder') void newFolder()
+    else if (action === 'newFile') newFile()
     else if (action === 'uploadFiles') pickUpload('files')
     else if (action === 'uploadFolder') pickUpload('folder')
     else if (action === 'paste') paste()
+    else runViewOption(action)
   }
+
+  /** The view options menu (hidden files, the default view, Go to folder) and the start folder, which the folder's own menu has too. */
+  const runViewOption = (action: EntryAction) => {
+    if (action === 'setStartFolder') {
+      setStartFolder(summary.id, path)
+      notices.info(`${node} now opens at ${baseName(path) || '/'}`)
+    } else if (action === 'resetStartFolder') {
+      setStartFolder(summary.id, null)
+      notices.info(`${node} opens at its default folder again`)
+    } else if (action === 'toggleHidden') updatePrefs({ show_hidden: !showHidden })
+    else if (action === 'defaultViewAuto') chooseDefaultView(null)
+    else if (action === 'defaultViewList') chooseDefaultView('list')
+    else if (action === 'defaultViewGrid') chooseDefaultView('grid')
+    else if (action === 'goToFolder') setGoToOpen(true)
+  }
+
+  /** What the New menu (the sidebar's, the toolbar's) asks of this folder. */
+  const runNewAction = (action: FolderAction) => {
+    if (writeReason) {
+      notices.error(writeReason)
+      return
+    }
+    if (action === 'newFolder') void newFolder()
+    else if (action === 'newFile') newFile()
+    else pickUpload(action === 'uploadFiles' ? 'files' : 'folder')
+  }
+  const runNewActionRef = useRef(runNewAction)
+  useEffect(() => {
+    runNewActionRef.current = runNewAction
+  })
+  // The folder on screen takes the "+ New" menu's actions.
+  useEffect(
+    () => setFolderActionTarget({ node, path, writeReason, run: (action) => runNewActionRef.current(action) }),
+    [node, path, writeReason],
+  )
 
   /**
    * Opens the right-click menu for `entry` (or the folder, when there is none) at `at`, the way
@@ -469,6 +545,24 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     [quickLook],
   )
 
+  // A new file shows up in the listing: select it and open it in quick look with the editor ready.
+  useEffect(() => {
+    const wanted = pendingOpen.current
+    if (wanted === null) return
+    const made = entries.find((e) => e.path === wanted)
+    if (!made) return
+    pendingOpen.current = null
+    if (isHidden(made) && !showHidden) {
+      notices.info(`Created ${made.name}. Hidden files are off, so it isn't listed. Press ${shortcutLabel('toggleHidden')} to show them.`)
+      return
+    }
+    guarded(() => {
+      reveal(made.path)
+      setFocusEditorPath(made.path)
+      setQuickLook(true)
+    })
+  })
+
   /**
    * Double-click and Enter: a folder opens, a file opens in quick look (Cmd/Ctrl+Enter, the
    * toolbar, the actions menu and quick look's header download it).
@@ -491,6 +585,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
 
   const closeQuickLook = useCallback(() => {
     setQuickLook(false)
+    setFocusEditorPath(null)
     // The close button (or the overlay) held focus; the list is where the arrow keys should land.
     focusFiles()
   }, [])
@@ -535,13 +630,13 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         node,
         dragged: entry,
         selected: selection,
-        folder: { path, total: sorted.length },
+        folder: { path, total: entries.length },
       })
       // Too big for one zip: there's nothing to drag out to the desktop, but moving inside Keepnet still works.
       if (!payload.tooLarge) applyDragPayload(e.dataTransfer, payload)
       startInternalDrag(e.dataTransfer, node, path, sel.selected.has(entry.path) ? selection : [entry])
     },
-    [disabled, node, path, sorted.length, selection, sel.selected],
+    [disabled, node, path, entries.length, selection, sel.selected],
   )
 
   const onKey = useEffectEvent((e: KeyboardEvent) => {
@@ -560,6 +655,39 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     if (isEditable(target) || target?.closest('[role="dialog"], [role="menu"]')) return
     const inScope = target === null || target === document.body || target.closest('[data-focus-scope="files"]') !== null
     const plain = !e.ctrlKey && !e.metaKey && !e.altKey
+
+    // Hidden files and Go to folder work wherever the keyboard is in the folder view.
+    const browserAction = browserShortcut(e, isApplePlatform())
+    if (browserAction) {
+      e.preventDefault()
+      if (!e.repeat) runViewOption(browserAction === 'toggleHidden' ? 'toggleHidden' : 'goToFolder')
+      return
+    }
+
+    // Type-to-select: letters jump to the first entry that starts with them.
+    const now = Date.now()
+    if (inScope && !e.repeat && isTypeKey(e, typing.current, now)) {
+      e.preventDefault()
+      const result = typeAhead(typing.current, e.key, now, sorted.map((x) => x.name), focusIndex)
+      typing.current = result.state
+      const index = result.index
+      if (index !== null) {
+        const scope = target?.closest<HTMLElement>('[data-focus-scope="files"]')
+        if (scope && document.activeElement !== scope) scope.focus({ preventScroll: true })
+        guarded(() => {
+          dispatch({ type: 'moveTo', index, extend: false })
+          handle.current?.scrollToIndex(index)
+        })
+      }
+      return
+    }
+    // A mistyped letter is taken back with Backspace instead of leaving for the parent folder.
+    if (inScope && plain && e.key === 'Backspace' && isTyping(typing.current, now)) {
+      e.preventDefault()
+      const prefix = [...typing.current.prefix].slice(0, -1).join('')
+      typing.current = prefix === '' ? null : { prefix, at: now }
+      return
+    }
 
     if (inScope && (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey && plain))) {
       e.preventDefault()
@@ -669,14 +797,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     [],
   )
 
-  const changeView = (mode: ViewMode) => {
-    setView(mode)
-    setViewMode(node, path, mode)
-  }
-  const changeSort = (next: SortState) => {
-    setSort(next)
-    saveSort(next)
-  }
+  const changeView = (mode: ViewMode) => chooseFolderView(summary.id, path, mode)
+  const changeSort = (next: SortState) => saveSort(next)
 
   const shared = {
     node,
@@ -702,7 +824,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       <Toolbar
         node={node}
         path={path}
-        total={entries.length}
+        total={visible.length}
+        zipTotal={entries.length}
         selection={selection}
         view={view}
         onView={changeView}
@@ -713,13 +836,13 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         disabled={disabled}
         selectMode={selectMode}
         onToggleSelect={() => (selectMode ? exitSelectMode() : setSelectMode(true))}
+        viewOptions={{ showHidden, defaultView: prefs.default_view ?? 'auto', startFolder, onAction: runViewOption }}
         actions={{
           writeReason,
           selectionReason,
           copyReason: offlineReason,
           clip: clipboard.clip,
           paste: decision,
-          onNewFolder: () => void newFolder(),
           onRename: () => selection[0] && startRename(selection[0]),
           onCut: cut,
           onCopy: copy,
@@ -731,6 +854,10 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       <div className="folder-body">
         {entries.length === 0 ? (
           <EmptyState icon={FolderOpen} title="This folder is empty" testId="empty-folder" />
+        ) : visible.length === 0 ? (
+          <EmptyState icon={FolderOpen} title="This folder only has hidden items" testId="hidden-only-folder">
+            <Button onClick={() => updatePrefs({ show_hidden: true })}>Show hidden files</Button>
+          </EmptyState>
         ) : view === 'list' ? (
           <FileList
             {...shared}
@@ -742,7 +869,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         ) : (
           <FileGrid {...shared} onColumns={setColumns} />
         )}
-        {quickLook && entries.length > 0 && (
+        {quickLook && visible.length > 0 && (
           <QuickLook
             node={node}
             entry={quickEntry}
@@ -752,6 +879,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
             onStep={stepQuickLook}
             onClose={closeQuickLook}
             guardRef={quickLookGuard}
+            autoFocusEditor={focusEditorPath !== null && focusEditorPath === quickEntry?.path}
           />
         )}
       </div>
@@ -813,10 +941,39 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
           items={folderMenuItems(
             { write: writeReason, paste: clipboard.clip ? (writeReason ?? (decision.ok ? null : decision.reason)) : null },
             clipboard.clip !== null,
+            startFolder,
           )}
           onSelect={runFolderAction}
           onClose={() => setMenu(null)}
         />
+      )}
+      {newFileOpen && (
+        <Suspense fallback={null}>
+          <NewFileDialog
+            node={node}
+            dir={path}
+            existing={entries.map((e) => e.name)}
+            onCreated={onFileCreated}
+            onClose={() => {
+              setNewFileOpen(false)
+              focusFiles()
+            }}
+          />
+        </Suspense>
+      )}
+      {goToOpen && (
+        <Suspense fallback={null}>
+          <GoToDialog
+            node={node}
+            path={path}
+            home={summary.home_path}
+            showHidden={showHidden}
+            onClose={() => {
+              setGoToOpen(false)
+              focusFiles()
+            }}
+          />
+        </Suspense>
       )}
       {picker && (
         <DestinationPicker

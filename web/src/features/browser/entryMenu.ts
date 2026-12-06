@@ -15,9 +15,18 @@ export type EntryAction =
   | 'moveTo'
   | 'trash'
   | 'newFolder'
+  | 'newFile'
   | 'uploadFiles'
   | 'uploadFolder'
   | 'paste'
+  | 'setStartFolder'
+  | 'resetStartFolder'
+  // The view options menu:
+  | 'toggleHidden'
+  | 'defaultViewAuto'
+  | 'defaultViewList'
+  | 'defaultViewGrid'
+  | 'goToFolder'
 
 export interface EntryMenuItem {
   action: EntryAction
@@ -25,6 +34,16 @@ export interface EntryMenuItem {
   /** Why the item can't be used right now; null when it can. Shown under the label. */
   reason: string | null
   danger?: boolean
+  /** An id for tests and for code that has to find the item. */
+  testId?: string
+  /** The item is a switch (`checkbox`) or one of a set (`radio`); `checked` says whether it is on. */
+  role?: 'checkbox' | 'radio'
+  checked?: boolean
+  /** The keyboard shortcut, shown at the end of the row. */
+  shortcut?: string
+  /** A rule above the item, and a heading naming the group that starts here. */
+  separatorBefore?: boolean
+  heading?: string
 }
 
 /** Why each kind of action is unavailable at the moment (the node is offline, a path is read-only). */
@@ -43,11 +62,12 @@ export interface EntryMenuReasons {
  * A file the hub never shows in a tab (HTML, SVG and other types that can run script are always
  * sent as a download) has no Open: it would only open an empty tab; Download says what happens.
  */
-const item = (action: EntryAction, label: string, reason: string | null, danger = false): EntryMenuItem => ({
+const item = (action: EntryAction, label: string, reason: string | null, danger = false, extra: Partial<EntryMenuItem> = {}): EntryMenuItem => ({
   action,
   label,
   reason,
   ...(danger ? { danger } : {}),
+  ...extra,
 })
 
 export function entryMenuItems(kind: EntryKind, reasons: EntryMenuReasons, name = ''): EntryMenuItem[] {
@@ -85,15 +105,70 @@ export function selectionMenuItems(reasons: EntryMenuReasons): EntryMenuItem[] {
   ]
 }
 
+/** Whether the folder on screen is the one its machine opens at, for the "Set as start folder" item. */
+export type StartFolderItem = 'set' | 'reset' | null
+
 /**
  * The menu a right-click on empty space in a folder opens: the folder's own actions. Paste is
- * there only when something was cut or copied.
+ * there only when something was cut or copied; the last item makes this folder the one its
+ * machine opens at, or (when it already is) puts the default back.
  */
-export function folderMenuItems(reasons: { write: string | null; paste: string | null }, canPaste: boolean): EntryMenuItem[] {
+export function folderMenuItems(
+  reasons: { write: string | null; paste: string | null },
+  canPaste: boolean,
+  startFolder: StartFolderItem = null,
+): EntryMenuItem[] {
   return [
     item('newFolder', 'New folder', reasons.write),
+    item('newFile', 'New file', reasons.write),
     item('uploadFiles', 'Upload files…', reasons.write),
     item('uploadFolder', 'Upload folder…', reasons.write),
     ...(canPaste ? [item('paste', 'Paste', reasons.paste)] : []),
+    ...(startFolder === 'set' ? [item('setStartFolder', 'Set as start folder', null, false, { separatorBefore: true })] : []),
+    ...(startFolder === 'reset' ? [item('resetStartFolder', 'Reset start folder', null, false, { separatorBefore: true })] : []),
+  ]
+}
+
+/** Why the "+ New" menu has nothing to offer when no folder is on screen. */
+export const NO_FOLDER_REASON = 'Open a folder first'
+
+/** The "+ New" menu: the same four creations the folder menu has, each off with the reason the folder gives (or `NO_FOLDER_REASON`). */
+export function newMenuItems(reason: string | null): EntryMenuItem[] {
+  return [
+    item('newFolder', 'New folder', reason, false, { testId: 'new-folder' }),
+    item('newFile', 'New file', reason, false, { testId: 'new-file' }),
+    item('uploadFiles', 'Upload files…', reason, false, { testId: 'new-upload-files' }),
+    item('uploadFolder', 'Upload folder…', reason, false, { testId: 'new-upload-folder' }),
+  ]
+}
+
+export type DefaultView = 'auto' | 'list' | 'grid'
+
+/** The view options menu: hidden files, the default view of folders, Go to folder and the start folder. */
+export function viewOptionsItems(o: {
+  showHidden: boolean
+  defaultView: DefaultView
+  hiddenShortcut: string
+  goToShortcut: string
+  startFolder: StartFolderItem
+}): EntryMenuItem[] {
+  const radio = (action: EntryAction, label: string, value: DefaultView, extra: Partial<EntryMenuItem> = {}) =>
+    item(action, label, null, false, { role: 'radio', checked: o.defaultView === value, testId: `view-option-${value}`, ...extra })
+  return [
+    item('toggleHidden', 'Show hidden files', null, false, {
+      role: 'checkbox',
+      checked: o.showHidden,
+      shortcut: o.hiddenShortcut,
+      testId: 'view-option-hidden',
+    }),
+    radio('defaultViewAuto', 'Automatic', 'auto', { separatorBefore: true, heading: 'Default view' }),
+    radio('defaultViewList', 'List', 'list'),
+    radio('defaultViewGrid', 'Grid', 'grid'),
+    item('goToFolder', 'Go to folder…', null, false, { separatorBefore: true, shortcut: o.goToShortcut, testId: 'view-option-goto' }),
+    ...(o.startFolder === 'set'
+      ? [item('setStartFolder', 'Set as start folder', null, false, { testId: 'view-option-start' })]
+      : o.startFolder === 'reset'
+        ? [item('resetStartFolder', 'Reset start folder', null, false, { testId: 'view-option-start' })]
+        : []),
   ]
 }
