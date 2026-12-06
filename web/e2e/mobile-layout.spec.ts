@@ -417,8 +417,11 @@ test.describe("signed in", () => {
       await page.screenshot({ path: path.join(SHOTS, `${testInfo.project.name}-safe-area-transfers.png`) });
 
       await page.getByRole("button", { name: "Search" }).first().click();
-      const box = (await page.getByRole("combobox", { name: "Search files and folders" }).boundingBox())!;
-      expect(box.y, "search field starts below the notch").toBeGreaterThanOrEqual(inset.top);
+      const field = page.getByRole("combobox", { name: "Search files and folders" });
+      // The sheet slides in; measure once it has settled.
+      await expect
+        .poll(async () => (await field.boundingBox())?.y ?? -1, { message: "search field starts below the notch" })
+        .toBeGreaterThanOrEqual(inset.top);
       await page.screenshot({ path: path.join(SHOTS, `${testInfo.project.name}-safe-area-search.png`) });
     } finally {
       await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, bottom: 0, left: 0, right: 0 } });
