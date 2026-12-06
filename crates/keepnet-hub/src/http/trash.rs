@@ -7,7 +7,6 @@ use crate::error::{ApiErr, ApiResult};
 use crate::fileops::{audit_file, location, node_writable, write_request};
 use crate::nodes::{self, NodeRow};
 use crate::state::{AppState, Shared};
-use crate::util::now_ms;
 use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -263,7 +262,6 @@ pub async fn purge_expired_now(state: &AppState) -> u64 {
     if days == 0 {
         return 0;
     }
-    let cutoff = now_ms() - i64::from(days) * DAY_MS;
     let rows = match state.db.call(|c| nodes::all(c)).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -276,8 +274,9 @@ pub async fn purge_expired_now(state: &AppState) -> u64 {
         if require_writable(state, &row).is_err() {
             continue;
         }
+        // An age, not a cutoff: the agent compares it with its own clock, which stamped the items.
         let request = WriteRequest::PurgeExpired {
-            older_than_ms: cutoff,
+            max_age_ms: i64::from(days) * DAY_MS,
         };
         match write_request(state, &row.id, request).await {
             Ok(WriteResponse::Purged { count }) if count > 0 => {

@@ -350,7 +350,12 @@ async fn run(ctx: &Ctx, write: &Arc<WriteCtx>, work: &Work, req: WriteRequest) -
                     .map(|()| WriteResponse::Ack));
             Finished::of(r, |_| Vec::new())
         }
-        WriteRequest::PurgeExpired { older_than_ms } => {
+        WriteRequest::PurgeExpired { max_age_ms } => {
+            // The cutoff comes from this machine's clock, the same one that stamped the items.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+            let older_than_ms = now.saturating_sub(max_age_ms.max(0));
             let r =
                 on_pool!(
                     move |w: &WriteCtx, k: &Work| trash::purge_expired(w, older_than_ms, k)

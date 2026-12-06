@@ -162,9 +162,10 @@ pub enum WriteRequest {
     Restore { id: String },
     /// Delete one trashed item permanently. [`WriteResponse::Ack`].
     Purge { id: String },
-    /// Delete every trashed item deleted before `older_than_ms` (Unix ms).
-    /// [`WriteResponse::Purged`].
-    PurgeExpired { older_than_ms: i64 },
+    /// Delete every trashed item deleted more than `max_age_ms` ago, by the
+    /// agent's own clock (the hub's clock may differ). Items stamped in the
+    /// future (the clock went back) are kept. [`WriteResponse::Purged`].
+    PurgeExpired { max_age_ms: i64 },
     /// Delete everything in every trash folder. [`WriteResponse::Purged`].
     EmptyTrash,
 }
