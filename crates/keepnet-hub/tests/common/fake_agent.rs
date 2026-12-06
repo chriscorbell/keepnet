@@ -67,6 +67,14 @@ impl FakeOpts {
         self
     }
 
+    /// Advertises `fs.details`: the fake then answers `Details` with a made-up
+    /// owner, a mode by kind and, for a folder, its real item count.
+    pub fn with_details(mut self) -> Self {
+        self.capabilities
+            .push(keepnet_proto::agent::CAP_DETAILS.to_string());
+        self
+    }
+
     /// Advertises the `index` capability.
     pub fn with_index(mut self) -> Self {
         self.capabilities.push(CAP_INDEX.to_string());
@@ -587,9 +595,21 @@ impl Ctx {
                 self.reply(
                     id,
                     false,
-                    self.entry(&path).map(|entry| AgentResponse::Details {
-                        entry,
-                        details: Default::default(),
+                    self.entry(&path).map(|entry| {
+                        let dir = entry.kind == EntryKind::Dir;
+                        let details = keepnet_proto::fs::EntryDetails {
+                            created_ms: entry.mtime_ms,
+                            owner: Some("alice".into()),
+                            group: Some("staff".into()),
+                            mode: Some(if dir { 0o755 } else { 0o644 }),
+                            read_only: Some(false),
+                            item_count: dir.then(|| {
+                                std::fs::read_dir(self.native(&path))
+                                    .map(|r| r.count() as u64)
+                                    .unwrap_or(0)
+                            }),
+                        };
+                        AgentResponse::Details { entry, details }
                     }),
                 );
             }

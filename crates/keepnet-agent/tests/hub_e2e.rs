@@ -3,6 +3,7 @@
 mod support;
 
 use keepnet_agent::{AgentConfig, JoinOptions, Timings};
+use keepnet_proto::agent::CAP_DETAILS;
 use keepnet_proto::agent::hash::CAP_HASH;
 use keepnet_proto::agent::partials::CAP_PARTIALS;
 use keepnet_proto::agent::write::CAP_FS_WRITE;
@@ -217,7 +218,14 @@ async fn hello_and_liveness() {
     assert_eq!(conn.hello.protocol_version, PROTOCOL_VERSION);
     assert_eq!(
         conn.hello.capabilities,
-        [CAP_FS_READ, CAP_INDEX, CAP_FS_WRITE, CAP_HASH, CAP_PARTIALS]
+        [
+            CAP_FS_READ,
+            CAP_INDEX,
+            CAP_FS_WRITE,
+            CAP_HASH,
+            CAP_PARTIALS,
+            CAP_DETAILS
+        ]
     );
     assert_eq!(conn.hello.os, std::env::consts::OS);
     assert_eq!(conn.hello.arch, std::env::consts::ARCH);

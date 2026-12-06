@@ -9,7 +9,7 @@ use crate::util::now_ms;
 use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Json, Router};
-use keepnet_proto::api::{ListResponse, NodeList, StatResponse};
+use keepnet_proto::api::{DetailsResponse, ListResponse, NodeList, StatResponse};
 use keepnet_proto::{ErrorCode, path};
 use serde::Deserialize;
 
@@ -18,6 +18,7 @@ pub fn routes() -> Router<Shared> {
         .route(keepnet_proto::routes::NODES, get(list_nodes))
         .route(keepnet_proto::routes::NODE_LIST, get(list_dir))
         .route(keepnet_proto::routes::NODE_STAT, get(stat))
+        .route(keepnet_proto::routes::NODE_DETAILS, get(details))
 }
 
 /// Looks a node up by its URL name.
@@ -116,6 +117,35 @@ async fn stat(
     Ok(Json(StatResponse {
         node: row.name,
         entry,
+    }))
+}
+
+/// The Details pane's data: the entry and, from an agent that can say, its
+/// creation time, owner, permissions and a folder's item count. Offline nodes
+/// answer from the index without details.
+async fn details(
+    State(state): State<Shared>,
+    Path(node): Path<String>,
+    ApiQuery(q): ApiQuery<PathQuery>,
+) -> ApiResult<Json<DetailsResponse>> {
+    let row = resolve_node(&state, &node).await?;
+    let wire = normalize_query_path(q.path.as_deref())?;
+    if !state.agents.is_online(&row.id)
+        && let Some(entry) = index::browse::stat(&state.index, &row.id, &wire).await
+    {
+        return Ok(Json(DetailsResponse {
+            node: row.name,
+            entry,
+            details: None,
+            cached: true,
+        }));
+    }
+    let (entry, details) = state.agents.details(&row.id, &wire).await?;
+    Ok(Json(DetailsResponse {
+        node: row.name,
+        entry,
+        details,
+        cached: false,
     }))
 }
 

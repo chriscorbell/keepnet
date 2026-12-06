@@ -15,8 +15,8 @@ use keepnet_proto::agent::hash::CAP_HASH;
 use keepnet_proto::agent::partials::CAP_PARTIALS;
 use keepnet_proto::agent::write::CAP_FS_WRITE;
 use keepnet_proto::agent::{
-    AgentEvent, AgentMessage, CAP_FS_READ, CLOSE_INCOMPATIBLE, CLOSE_REPLACED, CLOSE_REVOKED,
-    Hello, HubMessage, IDLE_TIMEOUT_SECS, Welcome,
+    AgentEvent, AgentMessage, CAP_DETAILS, CAP_FS_READ, CLOSE_INCOMPATIBLE, CLOSE_REPLACED,
+    CLOSE_REVOKED, Hello, HubMessage, IDLE_TIMEOUT_SECS, Welcome,
 };
 use keepnet_proto::{ErrorBody, ErrorCode, PROTOCOL_VERSION};
 use std::path::Path;
@@ -450,6 +450,7 @@ fn hello(config: &AgentConfig, places: crate::places::PlacesReport) -> Hello {
             CAP_FS_WRITE.to_string(),
             CAP_HASH.to_string(),
             CAP_PARTIALS.to_string(),
+            CAP_DETAILS.to_string(),
         ],
         read_only_paths: ops::write::WriteCtx::read_only_wire_paths(config),
         home_path: places.home_path,
@@ -750,6 +751,22 @@ mod tests {
         config.places.clear();
         let h = hello(&config, crate::places::report(&config));
         assert!(h.start_path.is_none() && h.places.is_empty());
+    }
+
+    #[test]
+    fn hello_advertises_details() {
+        let config: AgentConfig = toml::from_str(
+            r#"
+            hub_url = "https://hub.example.lan"
+            node_id = "id"
+            node_name = "node-a"
+            credential = "kac_id.s"
+            "#,
+        )
+        .unwrap();
+        let h = hello(&config, crate::places::report(&config));
+        assert!(h.capabilities.iter().any(|c| c == "fs.details"));
+        assert!(h.capabilities.iter().any(|c| c == CAP_DETAILS));
     }
 
     #[test]

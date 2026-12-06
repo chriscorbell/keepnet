@@ -22,6 +22,11 @@ async fn list(
     {
         return Err(ApiErr::invalid("result must be \"ok\" or \"error\""));
     }
+    let mut q = q;
+    if let Some(raw) = q.target.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        let (node, path) = audit::parse_target(raw).map_err(ApiErr::invalid)?;
+        q.target = Some(crate::fileops::location(&node, &path));
+    }
     let entries = state.db.call(move |c| audit::list_filtered(c, &q)).await?;
     Ok(Json(AuditList { entries }))
 }

@@ -184,10 +184,56 @@ mod imp {
             return name.to_str().ok().map(str::to_owned);
         }
     }
+
+    /// The group name of `gid`, if it has an entry.
+    pub fn name_of_gid(gid: u32) -> Option<String> {
+        let mut buf = vec![0u8; 1024];
+        loop {
+            // SAFETY: an all-zero `group` is a valid out-parameter (plain
+            // integers and null pointers).
+            let mut grp: libc::group = unsafe { std::mem::zeroed() };
+            let mut found: *mut libc::group = std::ptr::null_mut();
+            // SAFETY: `grp`, `buf` and `found` outlive the call, and the
+            // length passed is the buffer's.
+            let rc = unsafe {
+                libc::getgrgid_r(
+                    gid as libc::gid_t,
+                    &mut grp,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut found,
+                )
+            };
+            if rc == libc::ERANGE && buf.len() < (1 << 20) {
+                let bigger = buf.len() * 2;
+                buf.resize(bigger, 0);
+                continue;
+            }
+            if rc != 0 || found.is_null() || grp.gr_name.is_null() {
+                return None;
+            }
+            // SAFETY: on success `gr_name` points to a NUL-terminated string
+            // inside `buf`, which is still alive.
+            let name = unsafe { std::ffi::CStr::from_ptr(grp.gr_name) };
+            return name.to_str().ok().map(str::to_owned);
+        }
+    }
 }
 
-#[cfg(all(unix, test))]
+#[cfg(unix)]
 use imp::name_of_uid;
+
+/// The passwd name of `uid`, if the system has an entry for it.
+#[cfg(unix)]
+pub fn uid_name(uid: u32) -> Option<String> {
+    name_of_uid(uid)
+}
+
+/// The group database name of `gid`, if the system has an entry for it.
+#[cfg(unix)]
+pub fn gid_name(gid: u32) -> Option<String> {
+    imp::name_of_gid(gid)
+}
 
 #[cfg(windows)]
 mod imp {

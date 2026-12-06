@@ -5,7 +5,7 @@ mod common;
 mod env;
 
 use common::agent::{AgentSetup, RealAgent};
-use env::Env;
+use env::{Env, copy_body};
 use keepnet_proto::api::AuditEntry;
 use keepnet_proto::routes;
 use serde_json::json;
@@ -135,5 +135,81 @@ async fn filters_over_real_operations() {
     assert!(!env.audit(&[("action", "node.")]).await.is_empty());
 
     agent_b.stop().await;
+    env.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_target_filter_follows_renames_and_moves() {
+    let env = Env::start_with(AgentSetup::default(), |_| {}).await;
+    env.write("docs/a.txt", "a");
+    env.write("docs/keep.txt", "k");
+    env.write("docs2/other.txt", "o");
+    std::fs::create_dir_all(env.disk("archive")).unwrap();
+    let loc = |rel: &str| format!("node-a:{}", env.p(rel));
+
+    let (s, _) = env
+        .post(
+            routes::NODE_RENAME,
+            json!({"path": env.p("docs/a.txt"), "new_name": "b.txt"}),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let moved = env
+        .batch(
+            routes::NODE_MOVE,
+            copy_body(&[env.p("docs/b.txt")], &env.p("archive"), None),
+        )
+        .await;
+    assert_eq!(moved.results.len(), 1);
+    let (s, _) = env
+        .post(
+            routes::NODE_RENAME,
+            json!({"path": env.p("docs2/other.txt"), "new_name": "x.txt"}),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    // The file under its first name, then under its second (the rename's
+    // destination), then under its last (the move's destination).
+    let rows = env.audit(&[("target", &loc("docs/a.txt"))]).await;
+    assert_eq!(actions(&rows), ["file.rename"]);
+    let rows = env.audit(&[("target", &loc("docs/b.txt"))]).await;
+    assert_eq!(actions(&rows), ["file.move", "file.rename"]);
+    let rows = env.audit(&[("target", &loc("archive/b.txt"))]).await;
+    assert_eq!(actions(&rows), ["file.move"]);
+
+    // A folder: what was changed inside it, and what landed in it.
+    let rows = env.audit(&[("target", &loc("docs"))]).await;
+    assert_eq!(actions(&rows), ["file.move", "file.rename"]);
+    let rows = env.audit(&[("target", &loc("archive"))]).await;
+    assert_eq!(actions(&rows), ["file.move"]);
+    // `docs` is not `docs2`.
+    let rows = env.audit(&[("target", &loc("docs2"))]).await;
+    assert_eq!(actions(&rows), ["file.rename"]);
+    assert!(rows[0].target.ends_with("docs2/other.txt"));
+
+    // It combines with the other filters, and a sloppy spelling is the same
+    // location.
+    let rows = env
+        .audit(&[("target", &loc("docs")), ("action", "file.rename")])
+        .await;
+    assert_eq!(actions(&rows), ["file.rename"]);
+    let sloppy = format!("node-a:{}//", env.p("archive"));
+    assert_eq!(
+        actions(&env.audit(&[("target", &sloppy)]).await),
+        ["file.move"]
+    );
+
+    // A location that doesn't parse is a bad request.
+    for bad in ["node-a", "node-a:relative", "node-a:/a/../b", ":/x"] {
+        let resp = env
+            .hub
+            .req(reqwest::Method::GET, routes::AUDIT, Some(&env.cookie))
+            .query(&[("target", bad)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{bad}");
+    }
     env.stop().await;
 }

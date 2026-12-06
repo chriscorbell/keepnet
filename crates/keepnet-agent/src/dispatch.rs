@@ -124,10 +124,12 @@ pub async fn handle(ctx: Arc<Ctx>, out: Out, id: u64, request: AgentRequest) {
         AgentRequest::Partials(request) => {
             ops::write::partials::handle(&ctx, &out, id, request).await
         }
-        // Not advertised yet (no `fs.details` in the hello), so the hub doesn't ask.
-        AgentRequest::Details { .. } => {
-            let err = ErrorBody::new(ErrorCode::Unsupported, "details aren't supported yet");
-            respond(&out, id, false, Err(err)).await;
+        AgentRequest::Details { path } => {
+            let what = format!("looking up {path}");
+            let result = with_timeout(OP_TIMEOUT, &what, ops::details::details(path))
+                .await
+                .map(|(entry, details)| AgentResponse::Details { entry, details });
+            respond(&out, id, false, result).await;
         }
     }
 }

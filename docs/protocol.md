@@ -44,8 +44,9 @@ The hub pings every 20 s; 60 s of silence means the connection is dead.
 
 Operations in protocol version 1 (`fs.read` capability): `list_dir`, `stat`,
 `volumes`, `read_range`. Agents with the `index` capability also take `index`
-requests and send index events, and agents with `fs.write` take `write` requests
-(sections below). The hello also lists the agent's `read_only_paths`, so the UI can
+requests and send index events, agents with `fs.write` take `write` requests
+(sections below), and agents with `fs.details` take `details` requests
+([Details](#details-fsdetails-capability)). The hello also lists the agent's `read_only_paths`, so the UI can
 disable writes there up front; the agent enforces them either way.
 
 The hello may also carry where the UI should send people on that machine, all
@@ -395,6 +396,27 @@ for, besides the general ones: `400 invalid_request` for a bad parameter or body
 | `POST /api/v1/login` | `{username, password}`. `428 setup_required` before setup, `401 unauthorized` for a wrong pair, `429 rate_limited` with `retry_after_ms` after repeated failures. |
 | `POST /api/v1/logout`, `/logout-all` | End this session, or every session of the owner. `204`. |
 
+### Details (`fs.details` capability)
+
+`{"op":"details","path":"/home/alice/report.txt"}` answers
+`{"kind":"details","entry":{...},"details":{...}}`: `entry` is exactly what `stat`
+reports for the path (links followed, the same path checks, errors and timeout as
+`stat`), and `details` is what the Details pane shows beyond it. Every field of
+`details` is optional and left out when the OS or filesystem doesn't say:
+
+| Field | Meaning |
+| --- | --- |
+| `created_ms` | Creation (birth) time in Unix milliseconds, where the filesystem keeps one. |
+| `owner`, `group` | Unix: the names for the uid and gid, or the number as a string when it has no name. Not set on Windows. |
+| `mode` | Unix permission bits (`mode & 0o7777`, so `0o644` is `420`). Not set on Windows. |
+| `read_only` | Windows: the read-only attribute. Unix: no write bit for anyone. |
+| `item_count` | Folders only: the entries directly inside, hidden ones included, counted without looking at each entry (Keepnet's own `.keepnet-trash` and partial files and names that aren't UTF-8 are left out, as in a listing). Left out when the agent may not open the folder, or when counting takes more than about 2 seconds. |
+
+For a link, `details` describes the target, like `entry`. A path macOS privacy
+protection keeps the agent out of (no Full Disk Access) fails the way `stat` and
+`list_dir` do, with `permission_denied`, and a protected folder is never opened to
+count it.
+
 ### Nodes and bytes
 
 | Route | Purpose |
@@ -402,6 +424,7 @@ for, besides the general ones: `400 invalid_request` for a bad parameter or body
 | `GET /api/v1/nodes` | Every node with its online state, last-seen time, operating system, agent version, revoked flag and volumes. Also, from the agent's last hello and kept while it is offline: `home_path` (or `null`), `start_path` (or `null`) and `places` (`[{name, path, kind}]`, empty when there are none). The UI opens a node at the owner's start folder for it ([preferences](#preferences)), else `start_path`, else `home_path`, else `/`. |
 | `GET /api/v1/nodes/{node}/list?path=` | A folder's entries. While the node is offline the listing comes from the index with `cached: true`; a folder the index doesn't hold is `503 node_offline`. At most 2,000,000 entries. |
 | `GET /api/v1/nodes/{node}/stat?path=` | One entry. `404 not_found` if it doesn't exist. |
+| `GET /api/v1/nodes/{node}/details?path=` | `{node, entry, details, cached}` for the Details pane: the entry as `stat` gives it and the agent's [details](#details-fsdetails-capability). Online with an agent that has `fs.details`: `details` is filled, `cached` is `false`. Online with an older agent: the entry from `stat` and `details: null`. Offline: the entry from the index, `details: null` and `cached: true`; a path the index doesn't hold is `503 node_offline`. Errors are `stat`'s (`404 not_found`, `400 invalid_request`, `404 node_not_found`). |
 | `GET /api/v1/nodes/{node}/raw/{*path}` | The file's bytes, with `Range` support (`206`, or `416 range_not_satisfiable`). Served inline; `?download=1` forces `Content-Disposition: attachment`, and types that could run script are always attachments. A folder is `400 is_a_directory`. |
 | `GET /api/v1/nodes/{node}/zip?path=<p>&path=<p>&name=<zip name>` | Files and folders (recursive) as a zip streamed on the fly. At most 10,000 `path` values. Files that couldn't be added are listed in a `KEEPNET-ERRORS.txt` entry. |
 
@@ -500,7 +523,7 @@ resumes from the last confirmed byte instead of starting over.
 | `GET /api/v1/recent?limit=` | Recent files, newest first; `limit` 1 to 200, default 50. |
 | `POST /api/v1/recent` | Record one: `{node, path, action}` with `opened`, `previewed` or `downloaded` (`204`). |
 | `DELETE /api/v1/recent` | Clear the list (`204`). |
-| `GET /api/v1/audit?action=file.&node=..&result=error&q=..&limit=..&before=..` | The audit log, newest first, with filters (`result` is `ok` or `error`). `limit` is 1 to 500 (default 100); `before` is an entry id, for the next page. The Activity page uses this one. |
+| `GET /api/v1/audit?action=file.&node=..&result=error&q=..&limit=..&before=..` | The audit log, newest first, with filters (`result` is `ok` or `error`). `limit` is 1 to 500 (default 100); `before` is an entry id, for the next page. The Activity page uses this one. `target=node:/wire/path` (the Details pane's Activity tab) keeps the rows about one location: those whose `target` is that path or anything inside it, plus successful moves and copies whose destination (the `to node:/path (...)` in the detail) is that path or inside it, and successful renames whose new name makes that path. Paths are normalized like other endpoints' (`400 invalid_request` when it doesn't look like `node:/path`); `%`, `_` and `/a/b` versus `/a/bc` are matched literally and exactly. It combines with the other filters and with `limit` and `before`. |
 
 ### Preferences
 

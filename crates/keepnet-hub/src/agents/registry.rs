@@ -7,6 +7,7 @@
 use keepnet_proto::agent::{
     AgentRequest, AgentResponse, Hello, HubMessage, RequestFrame, ResponseFrame,
 };
+use keepnet_proto::fs::EntryDetails;
 use keepnet_proto::{ErrorBody, ErrorCode, FileEntry};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -444,6 +445,35 @@ impl AgentRegistry {
             other => Err(ErrorBody::new(
                 ErrorCode::Internal,
                 format!("unexpected response to stat: {other:?}"),
+            )),
+        }
+    }
+
+    /// A node's [`Details`](AgentRequest::Details) for one path: the entry
+    /// and what the agent knows beyond it. An agent without `fs.details`
+    /// answers with a plain stat and no details.
+    pub async fn details(
+        &self,
+        node_id: &str,
+        path: &str,
+    ) -> Result<(FileEntry, Option<EntryDetails>), ErrorBody> {
+        let agent = self.get(node_id).ok_or_else(offline)?;
+        let supported = agent
+            .hello
+            .capabilities
+            .iter()
+            .any(|c| c == keepnet_proto::agent::CAP_DETAILS);
+        if !supported {
+            return Ok((self.stat(node_id, path).await?, None));
+        }
+        let request = AgentRequest::Details {
+            path: path.to_string(),
+        };
+        match agent.request_stream(request)?.single().await? {
+            AgentResponse::Details { entry, details } => Ok((entry, Some(details))),
+            other => Err(ErrorBody::new(
+                ErrorCode::Internal,
+                format!("unexpected response to details: {other:?}"),
             )),
         }
     }
