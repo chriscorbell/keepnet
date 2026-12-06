@@ -1010,6 +1010,8 @@ async fn read_tail(mut err: tokio::process::ChildStderr) -> String {
 #[derive(Default)]
 struct HwHealth {
     consecutive_failures: u32,
+    /// First-fragment timeouts since the last success (see [`hw_timed_out`]).
+    slow_starts: u32,
     given_up: bool,
     last_failure: Option<Instant>,
 }
@@ -1060,19 +1062,24 @@ fn hw_ready_after(key: &str, quiet: Duration) -> bool {
 
 /// Stderr of an ffmpeg that died before its first fragment: whether the
 /// hardware encoder is to blame (as opposed to the source or the seek, which
-/// would fail in software too). Hardware and driver messages count; so does
-/// silence or anything unrecognized; a source or seek problem doesn't.
+/// would fail in software too). Hardware and driver messages count, and so
+/// does something unrecognized; a source or seek problem doesn't, and neither
+/// does silence (a process killed for its memory leaves none, and says
+/// nothing about the encoder). URLs are left out before looking: the source
+/// URL carries a random token that could spell anything.
 pub(super) fn hw_fault_in(stderr: &str) -> bool {
     const HARDWARE: &[&str] = &[
+        "libva",
         "vaapi",
         "qsv",
         "mfx",
-        "libva",
-        "va_",
-        "/dev/dri",
+        "vpl",
         "hwupload",
         "hwaccel",
+        "hw_device",
         "hw device",
+        "device creation failed",
+        "/dev/dri",
         "hardware",
     ];
     const SOURCE: &[&str] = &[
@@ -1084,6 +1091,11 @@ pub(super) fn hw_fault_in(stderr: &str) -> bool {
         "nothing was encoded",
         "no such file",
         "connection refused",
+        "connection reset",
+        "input/output error",
+        "i/o error",
+        "timed out",
+        "premature",
         "moov atom not found",
         "could not find codec parameters",
         "matches no streams",
@@ -1091,8 +1103,32 @@ pub(super) fn hw_fault_in(stderr: &str) -> bool {
         "protocol not found",
         "demuxer",
     ];
-    let lower = stderr.to_ascii_lowercase();
-    HARDWARE.iter().any(|w| lower.contains(w)) || !SOURCE.iter().any(|w| lower.contains(w))
+    let text = stderr
+        .split_whitespace()
+        .filter(|word| !word.contains("://"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if text.is_empty() {
+        return false;
+    }
+    HARDWARE.iter().any(|w| text.contains(w)) || !SOURCE.iter().any(|w| text.contains(w))
+}
+
+/// A hardware encoder that wrote nothing within its first-fragment limit. A
+/// slow source or a busy machine looks the same as a hung driver, so only the
+/// second one in a row (no success in between) counts as a failure: returns
+/// whether this one does, and the caller then calls [`hw_failed`].
+pub(super) fn hw_timed_out(key: &str) -> bool {
+    let mut map = HW_HEALTH.lock().expect("hardware health poisoned");
+    let h = map.entry(key.to_string()).or_default();
+    h.slow_starts += 1;
+    if h.slow_starts >= 2 {
+        h.slow_starts = 0;
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn hw_succeeded(key: &str) {
@@ -1102,6 +1138,7 @@ pub(super) fn hw_succeeded(key: &str) {
         .get_mut(key)
     {
         h.consecutive_failures = 0;
+        h.slow_starts = 0;
     }
 }
 
@@ -1533,7 +1570,8 @@ mod tests {
             "[h264_qsv @ 0x1] Error initializing an MFX session",
             "Cannot open /dev/dri/renderD128: Permission denied",
             "Impossible to convert between the formats supported by the filter 'hwupload'",
-            "",
+            "[AVHWDeviceContext @ 0x1] Device creation failed: -22.",
+            "Error creating a MFX/VPL session",
             "Something nobody has seen before",
         ] {
             assert!(hw_fault_in(hw), "{hw:?}");
@@ -1544,9 +1582,36 @@ mod tests {
             "Output file is empty, nothing was encoded",
             "moov atom not found",
             "Stream map '0:7' matches no streams.",
+            "Connection reset by peer",
+            "Error during demuxing: Input/output error",
+            "Error reading packet: I/O error",
+            "Connection timed out",
+            "Premature end of stream",
+            // Silence: an OOM kill or a SIGKILL, not the encoder.
+            "",
+            "  \n ",
+            // The source URL's token isn't a message about hardware.
+            "http://127.0.0.1:4000/lease/va-qsv-vaapi-libva-mfx: Connection reset by peer",
+            "[http @ 0x1] https://x/hwupload/dev/dri?t=vaapi\nI/O error",
         ] {
             assert!(!hw_fault_in(source), "{source:?}");
         }
+        // A message from the encoder next to a URL still counts.
+        assert!(hw_fault_in(
+            "http://127.0.0.1/x opened\nFailed to initialise VAAPI connection"
+        ));
+    }
+
+    #[test]
+    fn one_slow_start_isnt_a_hardware_failure() {
+        let key = "unit-test-ffmpeg|/dev/dri/renderD997";
+        assert!(!hw_timed_out(key), "the first could be a slow source");
+        assert!(hw_timed_out(key), "the second in a row isn't an accident");
+        // The count starts over, and a success in between clears it.
+        assert!(!hw_timed_out(key));
+        hw_succeeded(key);
+        assert!(!hw_timed_out(key));
+        assert!(hw_timed_out(key));
     }
 
     #[test]

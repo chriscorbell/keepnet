@@ -2760,8 +2760,8 @@ async fn a_parked_hls_run_gives_its_slot_to_another_file_and_to_a_progressive_st
     assert_eq!(state.previews.transcode_slots.available_permits(), 0);
 
     // Another file doesn't wait out the 20 s slot wait for a 429: it takes
-    // the slot of the run that is only parked, once that has been quiet for a
-    // few seconds.
+    // the slot of the run that is only parked (it has made what was asked
+    // for and the next couple of segments, and waits for the player).
     let started = Instant::now();
     fetch_part(&env, &two, &pl_two.segments[0], "video/mp4").await;
     let waited = started.elapsed();
@@ -2793,5 +2793,145 @@ async fn a_parked_hls_run_gives_its_slot_to_another_file_and_to_a_progressive_st
     })
     .await;
 
+    env.finish().await;
+}
+
+/// Whether the cache holds `part` of the file.
+async fn cached(env: &Env, entry: &FileEntry, variant: Variant) -> bool {
+    matches!(
+        env.hub
+            .hub
+            .state()
+            .previews
+            .cache
+            .get(&hls_key(env, entry, variant))
+            .await,
+        Lookup::Hit(_)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_a_request_that_arrives_while_a_run_starts_is_not_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    // Every transcode takes a second and a half to get going, so the run
+    // is still starting when the second request comes in.
+    let Some(real) = on_path("ffmpeg") else {
+        skip("ffmpeg");
+        return;
+    };
+    let wrapper = write_script(
+        dir.path(),
+        "ffmpeg-wrapper",
+        &format!(
+            "echo \"$$ $*\" >> '{log}'\ncase \"$*\" in *pipe:1*) sleep 1.5 ;; esac\nexec '{real}' \"$@\"",
+            log = log.display(),
+            real = real.display()
+        ),
+    );
+    let env = setup_with(|c| {
+        c.previews.ffmpeg = wrapper.to_str().unwrap().into();
+        c.previews.hw_accel = "none".into();
+    })
+    .await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    // Segments 0..=6. Segment 3 starts a run; segment 6 (three past it, the
+    // furthest a run takes) is asked for while it starts, and has to be made
+    // by that run: the run must not be held back at 5 by a record of what
+    // was asked that the start wiped.
+    let rel = make_video(&env, &tools, "starting.mkv", 40, true);
+    let pl = fetch_playlist(&env, &rel).await;
+    assert_eq!(pl.segments.len(), 7);
+    let started = Instant::now();
+    let (first, second) = tokio::join!(env.get("preview/hls", &rel, &pl.segments[3]), async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        env.get("preview/hls", &rel, &pl.segments[6]).await
+    });
+    assert_eq!(first.status(), 200);
+    assert_eq!(second.status(), 200);
+    assert!(second.bytes().await.unwrap().len() > 100);
+    assert!(
+        started.elapsed() < Duration::from_secs(40),
+        "waited {:?}: the run was throttled short of the segment",
+        started.elapsed()
+    );
+    let lines = transcode_lines(&log);
+    assert_eq!(lines.len(), 1, "one run served both: {lines:?}");
+    env.finish().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_cached_segments_far_from_a_parked_run_leave_it_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ffmpeg.log");
+    let Some(wrapper) = logging_ffmpeg(dir.path(), &log) else {
+        skip("ffmpeg");
+        return;
+    };
+    let env = setup_with(|c| {
+        c.previews.ffmpeg = wrapper.to_str().unwrap().into();
+        c.previews.hw_accel = "none".into();
+    })
+    .await;
+    let Some(tools) = video_tools(&env).await else {
+        return;
+    };
+    let state = env.hub.hub.state();
+    state.previews.hls.set_run_idle(Duration::from_secs(3));
+    let rel = make_video(&env, &tools, "far.mkv", 70, false);
+    let pl = fetch_playlist(&env, &rel).await;
+    assert_eq!(pl.segments.len(), 11);
+    let entry = env.entry(&rel).await;
+    let segment = |n: u32| Variant::HlsSegment(HlsProfile::Software, n);
+    let wait_for = |n: u32| {
+        let (env, entry) = (&env, &entry);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !cached(env, entry, segment(n)).await {
+                assert!(Instant::now() < deadline, "segment {n} was never made");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+
+    // The end of the file is made (and cached) by a run that then finishes.
+    fetch_part(&env, &rel, &pl.segments[8], "video/mp4").await;
+    wait_for(10).await;
+    // The start of the file is made by another, which parks making segment 3
+    // (the player has asked for 0).
+    fetch_part(&env, &rel, &pl.segments[0], "video/mp4").await;
+    wait_for(2).await;
+    let parked = last_logged_pid(&log);
+    assert!(running(parked));
+    assert_eq!(transcode_lines(&log).len(), 2);
+
+    // The player plays what is cached at the end for a while. None of that
+    // is the parked run's to make again: it doesn't get going (re-encoding
+    // 3..10 and overwriting what is cached), and it isn't kept alive by it.
+    for _ in 0..8 {
+        for n in [8, 9, 10] {
+            fetch_part(&env, &rel, &pl.segments[n], "video/mp4").await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    for n in [4, 5, 6, 7] {
+        assert!(
+            !cached(&env, &entry, segment(n)).await,
+            "segment {n}: the parked run was set going"
+        );
+    }
+    assert_eq!(transcode_lines(&log).len(), 2, "no other run either");
+    common::eventually(10, "the parked run to be stopped for idling", || {
+        !running(parked)
+    })
+    .await;
+    common::eventually(5, "its slot and lease to be freed", || {
+        state.previews.transcode_slots.available_permits() == state.previews.config.max_transcodes
+            && state.previews.source.lease_count() == 0
+    })
+    .await;
     env.finish().await;
 }

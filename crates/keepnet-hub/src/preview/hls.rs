@@ -70,10 +70,13 @@ const SW_FIRST_FRAGMENT: Duration = Duration::from_secs(60);
 /// Files longer than this aren't converted: a bogus duration would make a
 /// huge playlist.
 const MAX_DURATION_SECS: f64 = 48.0 * 3600.0;
-/// A parked run (nobody has asked it for anything) may be stopped to free its
-/// transcode slot for another stream once it has been idle this long (or half
-/// the run idle time, if that is shorter).
-const RELEASE_AFTER: Duration = Duration::from_secs(3);
+/// A run is stopped to free its transcode slot for another stream when it is
+/// parked (it has made everything the player asked for plus [`AHEAD`] more,
+/// so the player has a buffer to play from) or when it has gone this long
+/// without a request (or half the run idle time, if that is shorter). A
+/// segment is 6.4 s of media, so a shorter limit would have two viewers take
+/// each other's runs again and again.
+const RELEASE_IDLE: Duration = Duration::from_secs(10);
 /// How long a request waits for a transcode slot. Players don't handle a 429
 /// for a segment well, so this is longer than the progressive stream's.
 const SLOT_WAIT: Duration = Duration::from_secs(20);
@@ -966,13 +969,9 @@ impl Run {
         }
     }
 
-    async fn wait(
-        &self,
-        part: Part,
-        deadline: tokio::time::Instant,
-        activity: &Activity,
-    ) -> Waited {
-        let _waiting = Waiting::new(&self.inner, activity);
+    /// Waits for `part`. `_waiting` was made while the session's run lock was
+    /// held (see [`Waiting`]) and ends when the wait does.
+    async fn wait(&self, part: Part, deadline: tokio::time::Instant, _waiting: Waiting) -> Waited {
         let mut rx = self.inner.progress.subscribe();
         loop {
             let p = rx.borrow_and_update().clone();
@@ -1018,21 +1017,22 @@ impl Drop for Run {
 
 /// A request waiting on a run. While it lives the run can't go idle, and when
 /// it ends the idle clock starts from there (a wait can be longer than the
-/// idle time).
-struct Waiting<'a> {
-    inner: &'a RunInner,
-    activity: &'a Activity,
+/// idle time). It is made while the session's run lock is held, so nobody can
+/// take the run away between finding it and waiting on it.
+struct Waiting {
+    inner: Arc<RunInner>,
+    activity: Arc<Activity>,
 }
 
-impl<'a> Waiting<'a> {
-    fn new(inner: &'a RunInner, activity: &'a Activity) -> Waiting<'a> {
+impl Waiting {
+    fn new(inner: Arc<RunInner>, activity: Arc<Activity>) -> Waiting {
         inner.waiters.fetch_add(1, Ordering::Relaxed);
         activity.touch();
         Waiting { inner, activity }
     }
 }
 
-impl Drop for Waiting<'_> {
+impl Drop for Waiting {
     fn drop(&mut self) {
         self.inner.waiters.fetch_sub(1, Ordering::Relaxed);
         self.activity.touch();
@@ -1063,29 +1063,86 @@ fn run_expired(idle: Duration, run_idle: Duration, waiters: u32) -> bool {
 
 /// What a session shares with its run: when somebody last asked, and the
 /// highest segment asked for (which sets how far the run may get ahead).
+///
+/// There are two clocks: the run's, which a request the run can serve keeps
+/// alive, and the session's, which any request moves. A player working
+/// through cached segments the run can't reach (the run is parked somewhere
+/// else) keeps its session but not a useless ffmpeg.
 struct Activity {
     base: Instant,
     last_ms: AtomicU64,
+    session_ms: AtomicU64,
     highest: watch::Sender<i64>,
 }
 
 impl Activity {
+    fn now_ms(&self) -> u64 {
+        self.base.elapsed().as_millis() as u64
+    }
+
+    /// Something asked for the run (or waited on it).
     fn touch(&self) {
-        self.last_ms
-            .store(self.base.elapsed().as_millis() as u64, Ordering::Relaxed);
+        let now = self.now_ms();
+        self.last_ms.store(now, Ordering::Relaxed);
+        self.session_ms.store(now, Ordering::Relaxed);
     }
 
+    /// Something asked for the session, but not for the run.
+    fn touch_session(&self) {
+        self.session_ms.store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    /// How long the run has gone without a request it could serve.
     fn idle(&self) -> Duration {
-        let now = self.base.elapsed().as_millis() as u64;
-        Duration::from_millis(now.saturating_sub(self.last_ms.load(Ordering::Relaxed)))
+        Duration::from_millis(
+            self.now_ms()
+                .saturating_sub(self.last_ms.load(Ordering::Relaxed)),
+        )
     }
 
-    fn ask(&self, part: Part) {
-        self.touch();
-        if let Part::Segment(n) = part {
-            self.highest.send_modify(|h| *h = (*h).max(i64::from(n)));
-        }
+    /// How long the session has gone without any request.
+    fn session_idle(&self) -> Duration {
+        Duration::from_millis(
+            self.now_ms()
+                .saturating_sub(self.session_ms.load(Ordering::Relaxed)),
+        )
     }
+
+    /// A request for `part`. `window` is the first and last segment the live
+    /// run could take (`None` without one). A segment inside it raises the
+    /// highest segment asked for, which lets the run get ahead, and counts as
+    /// activity for the run. One outside it is for something else (a cached
+    /// segment far from where the run is parked): raising the mark would set
+    /// the parked run off re-encoding what is already cached, and counting it
+    /// would keep that run alive for nothing.
+    fn ask(&self, part: Part, window: Option<(u32, u32)>) {
+        let Part::Segment(n) = part else {
+            self.touch();
+            return;
+        };
+        if window.is_some_and(|(first, last)| n < first || n > last) {
+            self.touch_session();
+            return;
+        }
+        self.touch();
+        let n = i64::from(n);
+        self.highest.send_if_modified(|h| {
+            let raise = n > *h;
+            if raise {
+                *h = n;
+            }
+            raise
+        });
+    }
+}
+
+/// The segments `run` could take: from its start to [`AHEAD`] + 1 past the
+/// one it is making (the same reach as [`Run::accepts`]), or `None` if it
+/// has ended.
+fn run_window(run: Option<&Arc<Run>>) -> Option<(u32, u32)> {
+    let run = run.filter(|r| r.alive())?;
+    let producing = run.inner.progress.borrow().producing;
+    Some((run.inner.start, producing.saturating_add(AHEAD + 1)))
 }
 
 struct Session {
@@ -1116,10 +1173,24 @@ impl Default for HlsSessions {
     }
 }
 
+/// Whether `run` (the session's) may be stopped for its transcode slot.
+fn can_release(session: &Session, run: Option<&Arc<Run>>, threshold: Duration) -> bool {
+    let Some(run) = run.filter(|r| r.alive() && r.inner.waiters() == 0) else {
+        return false;
+    };
+    // Parked: making a segment further past what was asked for than it may
+    // go, so it waits for the player (see `Task::throttle`).
+    let producing = i64::from(run.inner.progress.borrow().producing);
+    let parked = producing > *session.shared.highest.borrow() + i64::from(AHEAD);
+    parked || session.shared.idle() >= threshold
+}
+
 /// Outcome of looking for a run for a request.
 enum Step {
     Done(CachedFile),
-    Wait(Arc<Run>),
+    /// A run will make the part. The request is registered as waiting on it
+    /// already (see [`Waiting`]).
+    Wait(Arc<Run>, Waiting),
 }
 
 fn stopped(why: &str) -> ApiErr {
@@ -1151,8 +1222,8 @@ impl HlsSessions {
     }
 
     /// A part was served from the cache: counts as a request for the session
-    /// (its run, if any, stays alive and may get ahead) without creating a
-    /// session or a run.
+    /// without creating a session or a run. Its run, if there is one, stays
+    /// alive and may get ahead only if the part is one the run can reach.
     pub fn note(
         &self,
         node_id: &str,
@@ -1178,17 +1249,22 @@ impl HlsSessions {
             .sessions
             .get(&key)
             .cloned();
-        if let Some(session) = session {
-            session.shared.ask(part);
+        let Some(session) = session else { return };
+        // The run's reach is only known while nobody is starting or replacing
+        // it (that holds the lock, and resets what was asked for anyway).
+        match session.run.try_lock() {
+            Ok(slot) => session.shared.ask(part, run_window(slot.as_ref())),
+            Err(_) => session.shared.touch_session(),
         }
     }
 
-    /// Stops the run that has gone longest without a request, if one has
-    /// gone a few seconds (and nobody is waiting on it), so its transcode
-    /// slot can go to someone else: a parked run holds it for up to a
-    /// minute. Returns whether a run was stopped.
+    /// Stops a run so its transcode slot can go to someone else: one that is
+    /// parked (it has made what the player asked for and [`AHEAD`] more, so
+    /// the player has something to play) or has gone a while without a
+    /// request, and nobody is waiting on it; the one idle longest if there
+    /// are several. Returns whether a run was stopped.
     pub async fn release_idle_slot(&self) -> bool {
-        let threshold = RELEASE_AFTER.min(self.run_idle() / 2);
+        let threshold = RELEASE_IDLE.min(self.run_idle() / 2);
         let sessions: Vec<Arc<Session>> = self
             .registry
             .lock()
@@ -1202,10 +1278,7 @@ impl HlsSessions {
             let Ok(slot) = session.run.try_lock() else {
                 return false;
             };
-            session.shared.idle() >= threshold
-                && slot
-                    .as_ref()
-                    .is_some_and(|r| r.alive() && r.inner.waiters() == 0)
+            can_release(session, slot.as_ref(), threshold)
         };
         let Some(chosen) = sessions
             .into_iter()
@@ -1219,9 +1292,7 @@ impl HlsSessions {
                 return false;
             };
             // Asked again in the meantime: leave it.
-            if chosen.shared.idle() < threshold
-                || slot.as_ref().is_none_or(|r| r.inner.waiters() > 0)
-            {
+            if !can_release(&chosen, slot.as_ref(), threshold) {
                 return false;
             }
             slot.take()
@@ -1244,7 +1315,7 @@ impl HlsSessions {
         reg.swept = Instant::now();
         reg.plans.retain(|_, (_, at)| at.elapsed() < SESSION_FORGET);
         reg.sessions.retain(|_, s| {
-            if s.shared.idle() < SESSION_FORGET {
+            if s.shared.session_idle() < SESSION_FORGET {
                 return true;
             }
             match s.run.try_lock() {
@@ -1364,6 +1435,7 @@ impl HlsSessions {
                     shared: Arc::new(Activity {
                         base: Instant::now(),
                         last_ms: AtomicU64::new(0),
+                        session_ms: AtomicU64::new(0),
                         highest: watch::Sender::new(-1),
                     }),
                     run: tokio::sync::Mutex::new(None),
@@ -1402,12 +1474,14 @@ impl HlsSessions {
         let session = self.session(node_id, entry, profile, plan);
         let mut why = String::new();
         for attempt in 0..3 {
-            session.shared.ask(part);
-            let run = match self.run_for(state, tools, &session, part, deadline).await? {
+            // (What is asked for is recorded in `run_for`, under the lock that
+            // decides about the run: starting one resets it.)
+            session.shared.touch();
+            let (run, waiting) = match self.run_for(state, tools, &session, part, deadline).await? {
                 Step::Done(file) => return read(&file).await,
-                Step::Wait(run) => run,
+                Step::Wait(run, waiting) => (run, waiting),
             };
-            match run.wait(part, deadline, &session.shared).await {
+            match run.wait(part, deadline, waiting).await {
                 Waited::Ready(file) => return read(&file).await,
                 Waited::Timeout => {
                     return Err(ApiErr::new(
@@ -1460,15 +1534,20 @@ impl HlsSessions {
             && let Some(run) = slot.as_ref()
             && let Some(file) = run.inner.lookup(part)
         {
+            session.shared.ask(part, run_window(slot.as_ref()));
             return Ok(Step::Done(file));
         }
         if let Lookup::Hit(file) = state.previews.cache.get(&part_key(session, part)).await {
+            session.shared.ask(part, run_window(slot.as_ref()));
             return Ok(Step::Done(file));
         }
+        let window = run_window(slot.as_ref());
         if let Some(run) = slot.as_ref()
             && run.accepts(part)
         {
-            return Ok(Step::Wait(run.clone()));
+            session.shared.ask(part, window);
+            let waiting = Waiting::new(run.inner.clone(), session.shared.clone());
+            return Ok(Step::Wait(run.clone(), waiting));
         }
         let start = match part {
             Part::Segment(n) => n,
@@ -1483,8 +1562,12 @@ impl HlsSessions {
             self.start_run(state, tools, session, start, deadline)
                 .await?,
         );
+        // The new run starts the record afresh (see `start_run`); this
+        // request, and the ones queued on the lock behind it, add to it.
+        session.shared.ask(part, run_window(Some(&run)));
+        let waiting = Waiting::new(run.inner.clone(), session.shared.clone());
         *slot = Some(run.clone());
-        Ok(Step::Wait(run))
+        Ok(Step::Wait(run, waiting))
     }
 
     async fn start_run(
@@ -1569,7 +1652,9 @@ impl HlsSessions {
                     profile.as_str(),
                     after.as_secs()
                 );
-                return Err(failed_start(true, &health_key));
+                // A slow source or a busy machine looks like a hung driver:
+                // only a second timeout in a row counts against hardware.
+                return Err(failed_start(video::hw_timed_out(&health_key), &health_key));
             }
             Err(AttemptError::Timeout(after)) => {
                 return Err(super::process::ToolError::Timeout {
@@ -1582,6 +1667,8 @@ impl HlsSessions {
         };
 
         // Everything asked for before this run was for the one it replaces.
+        // (Requests that arrive while it starts wait for the session's run
+        // lock, which is held, and record what they ask for after it.)
         session.shared.highest.send_replace(i64::from(start));
         session.shared.touch();
         let inner = Arc::new(RunInner::new(start));
@@ -1873,7 +1960,7 @@ impl Task {
         }
         self.inner
             .progress
-            .send_modify(|p| p.done_upto = p.done_upto.max(open.index + 1));
+            .send_modify(|p| p.done_upto = p.done_upto.max(open.index.saturating_add(1)));
         Ok(())
     }
 }
@@ -2521,7 +2608,7 @@ mod tests {
         let run = test_run(0);
         std::thread::sleep(Duration::from_millis(40));
         assert!(session.shared.idle() >= Duration::from_millis(40));
-        let waiting = Waiting::new(&run.inner, &session.shared);
+        let waiting = Waiting::new(run.inner.clone(), session.shared.clone());
         assert_eq!(run.inner.waiters(), 1);
         assert!(session.shared.idle() < Duration::from_millis(30));
         std::thread::sleep(Duration::from_millis(40));
@@ -2536,8 +2623,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
         let run2 = run.clone();
         let shared = session.shared.clone();
-        let waiter =
-            tokio::spawn(async move { run2.wait(Part::Segment(0), deadline, &shared).await });
+        let waiter = tokio::spawn(async move {
+            let waiting = Waiting::new(run2.inner.clone(), shared);
+            run2.wait(Part::Segment(0), deadline, waiting).await
+        });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(run.inner.waiters(), 1);
         assert!(matches!(waiter.await.unwrap(), Waited::Timeout));
@@ -2553,7 +2642,10 @@ mod tests {
             run.inner.progress.send_modify(|p| p.ended = Some(end));
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let shared = session.shared.clone();
-            async move { run.wait(part, deadline, &shared).await }
+            async move {
+                let waiting = Waiting::new(run.inner.clone(), shared);
+                run.wait(part, deadline, waiting).await
+            }
         };
         let seg = Part::Segment(1);
         assert!(matches!(ended(End::Killed, seg).await, Waited::Gone(_)));
@@ -2610,7 +2702,8 @@ mod tests {
         });
         assert!(task.await.unwrap_err().is_panic());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let waited = run.wait(Part::Segment(0), deadline, &session.shared).await;
+        let waiting = Waiting::new(run.inner.clone(), session.shared.clone());
+        let waited = run.wait(Part::Segment(0), deadline, waiting).await;
         assert!(
             matches!(waited, Waited::Failed(_)),
             "ended at once, not at the deadline"
@@ -2687,6 +2780,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cached_part_out_of_the_runs_reach_leaves_the_run_alone() {
+        let hls = HlsSessions::new();
+        let session = test_session(&hls, "r.mkv");
+        let run = test_run(5);
+        *session.run.lock().await = Some(run.clone());
+        session.shared.highest.send_replace(5);
+        let note = |n: u32| {
+            hls.note(
+                "node",
+                "/r.mkv",
+                10,
+                -1,
+                HlsProfile::Software,
+                Part::Segment(n),
+            )
+        };
+        std::thread::sleep(Duration::from_millis(60));
+
+        // Cached segments far past the parked run (producing 5, so up to 8 is
+        // its to make) are the player's business: the run isn't released to
+        // re-encode 5..34, and it isn't kept alive by them either. The
+        // session is.
+        for n in [9, 30, 31, 32] {
+            note(n);
+        }
+        assert_eq!(*session.shared.highest.borrow(), 5);
+        assert!(session.shared.idle() >= Duration::from_millis(50));
+        assert!(session.shared.session_idle() < Duration::from_millis(30));
+        // Nor is what is behind it (cached, from an earlier run).
+        note(2);
+        assert_eq!(*session.shared.highest.borrow(), 5);
+        assert!(session.shared.idle() >= Duration::from_millis(50));
+
+        // What the run can reach counts as before.
+        note(7);
+        assert_eq!(*session.shared.highest.borrow(), 7);
+        assert!(session.shared.idle() < Duration::from_millis(30));
+        note(8);
+        assert_eq!(*session.shared.highest.borrow(), 8);
+        note(9);
+        assert_eq!(*session.shared.highest.borrow(), 8);
+
+        // A run that has ended, or none at all, bounds nothing.
+        run.inner.progress.send_modify(|p| p.ended = Some(End::Eof));
+        note(30);
+        assert_eq!(*session.shared.highest.borrow(), 30);
+
+        // While a run is being started, the session lock is held: only the
+        // session is touched (the start resets what was asked for anyway).
+        let session = test_session(&hls, "s.mkv");
+        let guard = session.run.lock().await;
+        std::thread::sleep(Duration::from_millis(60));
+        hls.note(
+            "node",
+            "/s.mkv",
+            10,
+            -1,
+            HlsProfile::Software,
+            Part::Segment(4),
+        );
+        assert_eq!(*session.shared.highest.borrow(), -1);
+        assert!(session.shared.idle() >= Duration::from_millis(50));
+        assert!(session.shared.session_idle() < Duration::from_millis(30));
+        drop(guard);
+    }
+
+    #[test]
+    fn what_is_asked_after_a_run_starts_lets_it_reach_the_segment() {
+        // A waiter for start + 3 is taken by the run (`accepts`) and the
+        // throttle must let the run make that segment: the record of what was
+        // asked has to hold it, whatever was asked before the start.
+        let hls = HlsSessions::new();
+        let session = test_session(&hls, "q.mkv");
+        let start = 4;
+        let run = test_run(start);
+        // Before: a request from the old run's time, far off.
+        session.shared.ask(Part::Segment(20), None);
+        // What `start_run` does, then what the requests queued behind it do.
+        session.shared.highest.send_replace(i64::from(start));
+        let part = Part::Segment(start + AHEAD + 1);
+        assert!(run.accepts(part));
+        session.shared.ask(part, run_window(Some(&run)));
+        let highest = *session.shared.highest.borrow();
+        assert_eq!(highest, i64::from(start + AHEAD + 1));
+        // The run, making `start + 3`, isn't held back by the throttle.
+        progress(&run, start, start + AHEAD + 1);
+        assert!(i64::from(run.inner.progress.borrow().producing) <= highest + i64::from(AHEAD));
+    }
+
+    #[tokio::test]
+    async fn a_parked_run_is_released_for_its_slot_without_waiting_for_idle() {
+        let hls = HlsSessions::new();
+        // The idle limit is long: only being parked can release.
+        hls.set_run_idle(Duration::from_secs(600));
+        let session = test_session(&hls, "k.mkv");
+        let run = test_run(5);
+        *session.run.lock().await = Some(run.clone());
+        session.shared.highest.send_replace(5);
+        // Making 7 with 5 asked for: the player has what it needs.
+        progress(&run, 7, 7);
+        assert!(!hls.release_idle_slot().await, "7 is within reach of 5");
+        // Making 8: it waits for the player, holding a slot for nothing.
+        progress(&run, 8, 8);
+        let waiting = Waiting::new(run.inner.clone(), session.shared.clone());
+        assert!(!hls.release_idle_slot().await, "somebody waits on it");
+        drop(waiting);
+        // A request that moves the mark lets it make more: not parked.
+        session.shared.ask(Part::Segment(6), None);
+        assert!(!hls.release_idle_slot().await);
+        session.shared.highest.send_replace(5);
+        assert!(hls.release_idle_slot().await);
+        assert!(run.inner.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn a_run_isnt_released_for_being_quiet_for_less_than_a_segment() {
+        // A player asks for a segment every 6.4 s: a stricter limit than that
+        // would have two viewers take each other's runs.
+        assert!(RELEASE_IDLE >= Duration::from_secs(10));
+        assert!(RELEASE_IDLE > Duration::from_secs_f64(SEGMENT_SECS));
+    }
+
+    #[tokio::test]
     async fn a_parked_run_gives_up_its_slot_but_a_busy_one_does_not() {
         let hls = HlsSessions::new();
         // (Half of this is the threshold: 10 ms.)
@@ -2702,7 +2918,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         // B is waited on, A is the one that isn't.
-        let waiting = Waiting::new(&run_b.inner, &b.shared);
+        let waiting = Waiting::new(run_b.inner.clone(), b.shared.clone());
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(hls.release_idle_slot().await);
         assert!(a.run.lock().await.is_none());
@@ -2729,7 +2945,7 @@ mod tests {
         *old.run.lock().await = Some(run_old.clone());
         *new.run.lock().await = Some(run_new.clone());
         tokio::time::sleep(Duration::from_millis(30)).await;
-        new.shared.ask(Part::Segment(0));
+        new.shared.ask(Part::Segment(0), None);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(hls.release_idle_slot().await);
         assert!(run_old.inner.cancel.is_cancelled());
