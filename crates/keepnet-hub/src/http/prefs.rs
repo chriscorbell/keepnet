@@ -165,23 +165,36 @@ fn check(mut patch: PrefsPatch) -> ApiResult<PrefsPatch> {
 /// Applies a checked patch: a present field replaces the stored one (and
 /// `null` resets `theme`, `sort` and `default_view`); absent fields stay.
 fn merge(prefs: &mut Prefs, patch: PrefsPatch) {
-    if let Some(v) = patch.show_hidden {
+    // Destructured, so a new field can't be forgotten here.
+    let PrefsPatch {
+        show_hidden,
+        theme,
+        sort,
+        default_view,
+        folder_views,
+        start_folders,
+        details_open,
+    } = patch;
+    if let Some(v) = show_hidden {
         prefs.show_hidden = v;
     }
-    if let Some(v) = patch.theme {
+    if let Some(v) = theme {
         prefs.theme = v;
     }
-    if let Some(v) = patch.sort {
+    if let Some(v) = sort {
         prefs.sort = v;
     }
-    if let Some(v) = patch.default_view {
+    if let Some(v) = default_view {
         prefs.default_view = v;
     }
-    if let Some(v) = patch.folder_views {
+    if let Some(v) = folder_views {
         prefs.folder_views = v;
     }
-    if let Some(v) = patch.start_folders {
+    if let Some(v) = start_folders {
         prefs.start_folders = v;
+    }
+    if let Some(v) = details_open {
+        prefs.details_open = v;
     }
 }
 

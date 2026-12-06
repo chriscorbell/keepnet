@@ -7,7 +7,7 @@ use super::hash::{HashRequest, HashResponse, TreeEntry};
 use super::index::{IndexRequest, IndexResponse};
 use super::partials::{PartialsRequest, PartialsResponse};
 use super::write::{WriteRequest, WriteResponse};
-use crate::fs::{FileEntry, Volume};
+use crate::fs::{EntryDetails, FileEntry, Volume};
 use serde::{Deserialize, Serialize};
 
 /// A request from hub to agent. Paths are canonical wire paths.
@@ -23,6 +23,10 @@ pub enum AgentRequest {
     Stat { path: String },
     /// Report mounted volumes. Answered with [`AgentResponse::Volumes`].
     Volumes,
+    /// Stat one path like [`AgentRequest::Stat`], plus what the Details pane
+    /// shows (creation time, owner, permissions, a folder's item count).
+    /// Answered with [`AgentResponse::Details`]. Needs [`super::CAP_DETAILS`].
+    Details { path: String },
     /// Read `length` bytes (to EOF when `None`) from `offset` of a regular
     /// file. The agent answers [`AgentResponse::ReadStarted`] once the file is
     /// open, then POSTs exactly the bytes to the transfer URL for
@@ -77,6 +81,7 @@ impl AgentRequest {
             AgentRequest::Write(_) => super::write::CAP_FS_WRITE,
             AgentRequest::Hash(_) | AgentRequest::Tree { .. } => super::hash::CAP_HASH,
             AgentRequest::Partials(_) => super::partials::CAP_PARTIALS,
+            AgentRequest::Details { .. } => super::CAP_DETAILS,
         }
     }
 }
@@ -117,6 +122,11 @@ pub enum AgentResponse {
     },
     /// An answer to [`AgentRequest::Partials`].
     Partials(PartialsResponse),
+    /// An answer to [`AgentRequest::Details`].
+    Details {
+        entry: FileEntry,
+        details: EntryDetails,
+    },
 }
 
 /// Max entries per [`AgentResponse::DirChunk`] frame.

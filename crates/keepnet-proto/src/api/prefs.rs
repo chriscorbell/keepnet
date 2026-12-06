@@ -90,6 +90,9 @@ pub struct Prefs {
     /// `start_path`, else its home folder, else `/`.
     #[serde(default)]
     pub start_folders: BTreeMap<String, String>,
+    /// The Details pane beside the folder view is open.
+    #[serde(default)]
+    pub details_open: bool,
 }
 
 /// `PATCH /api/v1/prefs`. Each field present replaces the stored value (a
@@ -128,6 +131,9 @@ pub struct PrefsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub start_folders: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub details_open: Option<bool>,
 }
 
 /// A field that is present (even as `null`) is `Some`; absent ones stay

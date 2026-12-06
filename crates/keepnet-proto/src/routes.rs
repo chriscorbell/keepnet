@@ -40,6 +40,8 @@ pub const NODES: &str = "/api/v1/nodes";
 pub const NODE_LIST: &str = "/api/v1/nodes/{node}/list";
 /// GET `?path=<wire path>` -> `api::StatResponse`.
 pub const NODE_STAT: &str = "/api/v1/nodes/{node}/stat";
+/// `GET ?path=` -> `DetailsResponse` (the Details pane).
+pub const NODE_DETAILS: &str = "/api/v1/nodes/{node}/details";
 /// GET -> file bytes, with Range support. `?download=1` sets
 /// `Content-Disposition: attachment`; otherwise `inline`.
 pub const NODE_RAW: &str = "/api/v1/nodes/{node}/raw/{*path}";

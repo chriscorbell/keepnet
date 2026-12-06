@@ -108,6 +108,12 @@ async fn patch_merges_nulls_reset_and_absent_keeps() {
     assert_eq!(r2.prefs.folder_views, r.prefs.folder_views);
     assert_eq!(r2.prefs.start_folders, r.prefs.start_folders);
 
+    // The Details pane switch is kept like the rest.
+    let r3 = patch(&hub, &cookie, json!({"details_open": true})).await;
+    assert!(r3.prefs.details_open);
+    assert!(!r3.prefs.show_hidden);
+    assert!(get(&hub, &cookie).await.prefs.details_open);
+
     // `null` resets theme, sort and default_view only.
     let r3 = patch(
         &hub,

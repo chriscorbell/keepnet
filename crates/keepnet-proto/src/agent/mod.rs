@@ -45,6 +45,11 @@ pub const IDLE_TIMEOUT_SECS: u64 = 60;
 
 /// Capability: list, stat, read ranges, volumes (protocol v1 baseline).
 pub const CAP_FS_READ: &str = "fs.read";
+
+/// Capability: [`AgentRequest::Details`] (creation time, owner, permissions
+/// and a folder's item count). The hub answers without them for an agent
+/// that doesn't advertise it.
+pub const CAP_DETAILS: &str = "fs.details";
 // Capability "index" (walk, watch, change batches, reconcile): see
 // [`index::CAP_INDEX`].
 // Capability "fs.write" (uploads, edits, mkdir, rename, copy/move in the

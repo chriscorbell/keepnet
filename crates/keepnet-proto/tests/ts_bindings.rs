@@ -27,6 +27,7 @@ fn generate() -> String {
     decl::<fs::FileCategory>(&cfg, &mut out);
     decl::<fs::FileEntry>(&cfg, &mut out);
     decl::<fs::Volume>(&cfg, &mut out);
+    decl::<fs::EntryDetails>(&cfg, &mut out);
     decl::<fs::Place>(&cfg, &mut out);
     decl::<fs::PlaceKind>(&cfg, &mut out);
     decl::<path::Location>(&cfg, &mut out);
@@ -40,6 +41,7 @@ fn generate() -> String {
     decl::<api::NodeSummary>(&cfg, &mut out);
     decl::<api::ListResponse>(&cfg, &mut out);
     decl::<api::StatResponse>(&cfg, &mut out);
+    decl::<api::DetailsResponse>(&cfg, &mut out);
     decl::<api::CreateJoinTokenRequest>(&cfg, &mut out);
     decl::<api::JoinTokenResponse>(&cfg, &mut out);
     decl::<api::RenameNodeRequest>(&cfg, &mut out);
@@ -172,6 +174,7 @@ fn generate() -> String {
         ("nodes", routes::NODES),
         ("nodeList", routes::NODE_LIST),
         ("nodeStat", routes::NODE_STAT),
+        ("nodeDetails", routes::NODE_DETAILS),
         ("nodeRaw", routes::NODE_RAW),
         ("nodeZip", routes::NODE_ZIP),
         ("adminJoinTokens", routes::ADMIN_JOIN_TOKENS),

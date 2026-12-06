@@ -583,6 +583,16 @@ impl Ctx {
                         .map(|entry| AgentResponse::Entry { entry }),
                 );
             }
+            AgentRequest::Details { path } => {
+                self.reply(
+                    id,
+                    false,
+                    self.entry(&path).map(|entry| AgentResponse::Details {
+                        entry,
+                        details: Default::default(),
+                    }),
+                );
+            }
             AgentRequest::ListDir { path } => {
                 let native = self.native(&path);
                 let read = match std::fs::read_dir(&native) {

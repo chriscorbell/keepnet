@@ -71,6 +71,36 @@ free_bytes: number,
  */
 used_bytes: number, removable: boolean, read_only: boolean, };
 
+export type EntryDetails = { 
+/**
+ * Creation (birth) time, Unix milliseconds, where the filesystem keeps
+ * one.
+ */
+created_ms?: number, 
+/**
+ * The owning user's name (Unix: from the uid, or the uid as a number
+ * when it has no name; Windows: the owner account when it can be read).
+ */
+owner?: string, 
+/**
+ * The owning group's name (Unix only).
+ */
+group?: string, 
+/**
+ * Unix permission bits (`0o644` is 420); not set on Windows.
+ */
+mode?: number, 
+/**
+ * The read-only attribute (Windows) or no write permission for anyone
+ * (Unix).
+ */
+read_only?: boolean, 
+/**
+ * For a folder: how many entries it holds directly (hidden ones
+ * included). Not set for a folder the agent may not open.
+ */
+item_count?: number, };
+
 export type Place = { 
 /**
  * Display name: "Home", "Documents", or the config entry's `name`.
@@ -201,6 +231,12 @@ entries: Array<FileEntry>,
 cached: boolean, };
 
 export type StatResponse = { node: string, entry: FileEntry, };
+
+export type DetailsResponse = { node: string, entry: FileEntry, details: EntryDetails | null, 
+/**
+ * The answer came from the hub's index because the node is offline.
+ */
+cached: boolean, };
 
 export type CreateJoinTokenRequest = { 
 /**
@@ -683,7 +719,13 @@ result?: string,
 /**
  * Substring of the target or detail, case-insensitive.
  */
-q?: string, };
+q?: string, 
+/**
+ * One location, `node:/wire/path` (the Details pane's Activity tab):
+ * entries whose target is that path or anything inside it, and moves
+ * and renames whose destination is.
+ */
+target?: string, };
 
 export type TransferKind = "copy" | "move";
 
@@ -855,9 +897,13 @@ folder_views: Array<PrefFolderView>,
  * node id -> wire path. A node without an entry opens at its agent's
  * `start_path`, else its home folder, else `/`.
  */
-start_folders: { [key in string]: string }, };
+start_folders: { [key in string]: string }, 
+/**
+ * The Details pane beside the folder view is open.
+ */
+details_open: boolean, };
 
-export type PrefsPatch = { show_hidden?: boolean, theme?: PrefTheme | null, sort?: PrefSort | null, default_view?: PrefView | null, folder_views?: Array<PrefFolderView>, start_folders?: { [key in string]: string }, };
+export type PrefsPatch = { show_hidden?: boolean, theme?: PrefTheme | null, sort?: PrefSort | null, default_view?: PrefView | null, folder_views?: Array<PrefFolderView>, start_folders?: { [key in string]: string }, details_open?: boolean, };
 
 export type PrefsResponse = { prefs: Prefs, 
 /**
@@ -897,6 +943,7 @@ export const ROUTES = {
   nodes: "/api/v1/nodes",
   nodeList: "/api/v1/nodes/{node}/list",
   nodeStat: "/api/v1/nodes/{node}/stat",
+  nodeDetails: "/api/v1/nodes/{node}/details",
   nodeRaw: "/api/v1/nodes/{node}/raw/{*path}",
   nodeZip: "/api/v1/nodes/{node}/zip",
   adminJoinTokens: "/api/v1/admin/join-tokens",

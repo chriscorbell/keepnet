@@ -33,6 +33,7 @@ export const DEFAULT_PREFS: Prefs = {
   default_view: null,
   folder_views: [],
   start_folders: {},
+  details_open: false,
 }
 
 function normalize(raw: Partial<Prefs> | null | undefined): Prefs {
@@ -44,6 +45,7 @@ function normalize(raw: Partial<Prefs> | null | undefined): Prefs {
     default_view: p.default_view === 'grid' || p.default_view === 'list' ? p.default_view : null,
     folder_views: Array.isArray(p.folder_views) ? p.folder_views : [],
     start_folders: p.start_folders && typeof p.start_folders === 'object' ? p.start_folders : {},
+    details_open: p.details_open === true,
   }
 }
 
@@ -73,6 +75,7 @@ function applyPatch(prefs: Prefs, patch: PrefsPatch): Prefs {
   if (patch.default_view !== undefined) next.default_view = patch.default_view
   if (patch.folder_views !== undefined) next.folder_views = patch.folder_views
   if (patch.start_folders !== undefined) next.start_folders = patch.start_folders
+  if (patch.details_open !== undefined) next.details_open = patch.details_open
   return next
 }
 

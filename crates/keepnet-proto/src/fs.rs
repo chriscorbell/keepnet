@@ -169,6 +169,42 @@ pub enum PlaceKind {
     Custom,
 }
 
+/// What the Details pane shows about one file or folder beyond its
+/// [`FileEntry`]. Every field is optional: an agent fills what its OS and
+/// filesystem report and leaves the rest out.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EntryDetails {
+    /// Creation (birth) time, Unix milliseconds, where the filesystem keeps
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub created_ms: Option<i64>,
+    /// The owning user's name (Unix: from the uid, or the uid as a number
+    /// when it has no name; Windows: the owner account when it can be read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub owner: Option<String>,
+    /// The owning group's name (Unix only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub group: Option<String>,
+    /// Unix permission bits (`0o644` is 420); not set on Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub mode: Option<u32>,
+    /// The read-only attribute (Windows) or no write permission for anyone
+    /// (Unix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub read_only: Option<bool>,
+    /// For a folder: how many entries it holds directly (hidden ones
+    /// included). Not set for a folder the agent may not open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub item_count: Option<u64>,
+}
+
 /// A mounted filesystem or drive on a node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

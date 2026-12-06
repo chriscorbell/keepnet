@@ -404,6 +404,12 @@ pub struct AuditQuery {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub q: Option<String>,
+    /// One location, `node:/wire/path` (the Details pane's Activity tab):
+    /// entries whose target is that path or anything inside it, and moves
+    /// and renames whose destination is.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub target: Option<String>,
 }
 
 #[cfg(test)]

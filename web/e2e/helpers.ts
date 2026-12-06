@@ -88,7 +88,7 @@ export async function unpin(request: APIRequestContext, id: number): Promise<voi
 export async function resetPrefs(request: APIRequestContext): Promise<void> {
   const res = await request.patch("/api/v1/prefs", {
     headers: CSRF,
-    data: { show_hidden: false, theme: null, sort: null, default_view: null, folder_views: [], start_folders: {} },
+    data: { show_hidden: false, theme: null, sort: null, default_view: null, folder_views: [], start_folders: {}, details_open: false },
   });
   expect(res.status(), await res.text()).toBe(200);
 }
