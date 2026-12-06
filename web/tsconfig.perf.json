@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.node.json",
+  "compilerOptions": { "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.perf.tsbuildinfo" },
+  "include": ["playwright.perf.config.ts", "e2e-perf/**/*.ts"]
+}

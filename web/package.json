@@ -12,7 +12,9 @@
     "lint": "eslint .",
     "test": "vitest run",
     "size": "node scripts/check-size.mjs",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "bench": "playwright test -c playwright.perf.config.ts",
+    "typecheck:bench": "tsc --noEmit -p tsconfig.perf.json"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
