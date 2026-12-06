@@ -1291,6 +1291,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "gethostname",
+ "keepnet-agent",
  "keepnet-proto",
  "libc",
  "notify",

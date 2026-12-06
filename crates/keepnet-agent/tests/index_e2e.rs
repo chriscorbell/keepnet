@@ -3,6 +3,7 @@
 
 mod support;
 
+use keepnet_agent::index::test_hooks;
 use keepnet_agent::{AgentConfig, JoinOptions, Timings};
 use keepnet_proto::EntryKind;
 use keepnet_proto::agent::index::{
@@ -124,7 +125,24 @@ fn small_tree(root: &Path) {
     std::fs::create_dir_all(root.join("empty")).unwrap();
 }
 
-const WAIT: Duration = Duration::from_secs(20);
+/// How long a wait may last before the test calls it a hang. Far beyond what
+/// a slow machine needs: the waits end when the thing they wait for happens,
+/// not when a budget runs out.
+const WAIT: Duration = Duration::from_secs(60);
+
+/// A short window for checks that something does *not* happen. A slow machine
+/// can only make these pass, never fail, and each is preceded by a wait that
+/// proves the agent had every chance to do it.
+const QUIET: Duration = Duration::from_millis(300);
+
+/// Waits until `seen` holds (polling; `WAIT` is a hang).
+async fn until(what: &str, seen: impl Fn() -> bool) {
+    let limit = tokio::time::Instant::now() + WAIT;
+    while !seen() {
+        assert!(tokio::time::Instant::now() < limit, "never saw {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
 
 /// Applies batches until the mirror equals the folder on disk.
 async fn converge(env: &mut Env, mirror: &mut Mirror, ignore: &[&str]) {
@@ -171,20 +189,32 @@ async fn first_sync(env: &mut Env, mirror: &mut Mirror, ignore: &[&str]) -> Stri
     epoch
 }
 
-/// Acknowledged changes that arrive within `d`.
-async fn changes_within(conn: &mut AgentConn, d: Duration) -> Vec<IndexChange> {
+/// Acknowledges what arrives until `done` says the changes so far are enough.
+async fn changes_until(
+    conn: &mut AgentConn,
+    mut done: impl FnMut(&[IndexChange]) -> bool,
+) -> Vec<IndexChange> {
     let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + d;
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match conn.next_batch(left).await {
-            Some(b) => {
-                conn.ack(b.seq);
-                out.extend(b.changes);
-            }
-            None => return out,
-        }
+    while !done(&out) {
+        let b = conn
+            .next_batch(WAIT)
+            .await
+            .unwrap_or_else(|| panic!("the changes never came: {out:?}"));
+        conn.ack(b.seq);
+        out.extend(b.changes);
     }
+    out
+}
+
+/// The folders the changes list, in order.
+fn listed_dirs(changes: &[IndexChange]) -> Vec<String> {
+    changes
+        .iter()
+        .filter_map(|c| match c {
+            IndexChange::Listing { dir, .. } => Some(dir.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -269,18 +299,18 @@ async fn unacknowledged_batches_stop_at_the_window() {
     .await;
     let (_, mode) = env.conn.index_start(settings(&[]), None).await;
     assert_eq!(mode, IndexSyncMode::Full);
-    let first = env.conn.batches_within(Duration::from_millis(2500)).await;
+    let first = env.conn.batches_until(INDEX_WINDOW).await;
     let seqs: Vec<u64> = first.iter().map(|b| b.seq).collect();
-    assert_eq!(
-        seqs,
-        (1..=INDEX_WINDOW as u64).collect::<Vec<_>>(),
-        "no acks, no more"
-    );
+    assert_eq!(seqs, (1..=INDEX_WINDOW as u64).collect::<Vec<_>>());
+    let stray = env.conn.batches_within(QUIET).await;
+    assert!(stray.is_empty(), "no acks, no more: {stray:?}");
     // Acknowledging three opens room for exactly three more.
     env.conn.ack(3);
-    let more = env.conn.batches_within(Duration::from_millis(1500)).await;
+    let more = env.conn.batches_until(3).await;
     let seqs: Vec<u64> = more.iter().map(|b| b.seq).collect();
     assert_eq!(seqs, [9, 10, 11]);
+    let stray = env.conn.batches_within(QUIET).await;
+    assert!(stray.is_empty(), "no more room, no more: {stray:?}");
     // Then acknowledge everything and let it finish.
     let mut mirror = Mirror::new();
     for b in first.iter().chain(more.iter()) {
@@ -349,30 +379,20 @@ async fn rescan_sends_fresh_listings_for_the_folders_asked_for() {
         })
         .await;
     assert_eq!(r, IndexResponse::Ack);
-    let changes = changes_within(&mut env.conn, Duration::from_millis(1500)).await;
-    let listed: Vec<_> = changes
-        .iter()
-        .filter_map(|c| match c {
-            IndexChange::Listing { dir, .. } => Some(dir.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(listed, std::slice::from_ref(&docs));
+    let changes = changes_until(&mut env.conn, |c| !listed_dirs(c).is_empty()).await;
+    assert_eq!(listed_dirs(&changes), std::slice::from_ref(&docs));
 
+    // The next request's listings follow the first one's in the stream, so
+    // collecting until all of them are in also shows the first request
+    // listed nothing else.
     env.conn
         .index_call(IndexRequest::Rescan {
             dirs: vec![s(&env.root)],
             recursive: true,
         })
         .await;
-    let changes = changes_within(&mut env.conn, Duration::from_millis(1500)).await;
-    let mut listed: Vec<_> = changes
-        .iter()
-        .filter_map(|c| match c {
-            IndexChange::Listing { dir, .. } => Some(dir.clone()),
-            _ => None,
-        })
-        .collect();
+    let changes = changes_until(&mut env.conn, |c| listed_dirs(c).len() >= 4).await;
+    let mut listed = listed_dirs(&changes);
     listed.sort();
     let mut expect = vec![
         s(&env.root),
@@ -391,8 +411,21 @@ async fn rescan_sends_fresh_listings_for_the_folders_asked_for() {
             recursive: false,
         })
         .await;
-    let changes = changes_within(&mut env.conn, Duration::from_millis(1200)).await;
-    assert_eq!(changes, [IndexChange::Remove { path: gone }]);
+    // The walker takes the requests in order, so the root's listing for this
+    // one comes after everything the one above produced.
+    let root = s(&env.root);
+    env.conn
+        .index_call(IndexRequest::Rescan {
+            dirs: vec![root.clone()],
+            recursive: false,
+        })
+        .await;
+    let changes = changes_until(&mut env.conn, |c| listed_dirs(c).contains(&root)).await;
+    let others: Vec<_> = changes
+        .into_iter()
+        .filter(|c| !matches!(c, IndexChange::Listing { dir, .. } if *dir == root))
+        .collect();
+    assert_eq!(others, [IndexChange::Remove { path: gone }]);
 
     // Garbage from the hub is refused, not obeyed.
     let err = env
@@ -452,11 +485,11 @@ async fn the_watcher_keeps_the_index_current() {
     // Ignored paths never show up.
     write(&root.join("node_modules/pkg/new.js"), b"x");
     write(&root.join("docs/also-ignored/x"), b"x");
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    let _ = env
-        .conn
-        .sync_until(&mut mirror, Duration::from_millis(500), |_, _| false)
-        .await;
+    // The watcher drops an ignored path's event as it arrives, and events
+    // arrive in the order of the changes: once a change made after them is
+    // in the index, theirs would be too.
+    write(&root.join("docs/after-the-ignored.txt"), b"x");
+    converge(&mut env, &mut mirror, &ignore).await;
     assert!(
         !mirror
             .under(&root)
@@ -476,8 +509,12 @@ async fn a_reconnect_with_a_cursor_resumes_from_the_journal() {
 
     // The hub drops; the agent keeps watching and journaling.
     env.conn.send(ToAgent::Drop);
+    let away = s(&env.root.join("while-away.txt"));
     write(&env.root.join("while-away.txt"), b"offline change");
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    until("the watcher journaling the change made while away", || {
+        test_hooks::paths_journaled_by_the_watcher().contains(&away)
+    })
+    .await;
     let mut conn = env.hub.accept().await;
     let cursor = IndexCursor {
         epoch: epoch.clone(),
@@ -698,23 +735,15 @@ async fn new_settings_trigger_rescans() {
             settings: with_mount,
         })
         .await;
-    let changes = changes_within(&mut env.conn, Duration::from_millis(1500)).await;
-    assert!(
-        changes
-            .iter()
-            .any(|c| matches!(c, IndexChange::Listing { dir, .. } if *dir == docs)),
-        "{changes:?}"
-    );
+    let changes = changes_until(&mut env.conn, |c| listed_dirs(c).contains(&docs)).await;
+    assert!(!changes.is_empty());
     env.conn
         .index_call(IndexRequest::Settings {
             settings: settings(&["node_modules", "*.csv"]),
         })
         .await;
-    let changes = changes_within(&mut env.conn, Duration::from_millis(1500)).await;
-    assert!(
-        changes.contains(&IndexChange::Clear { dir: docs }),
-        "{changes:?}"
-    );
+    let clear = IndexChange::Clear { dir: docs };
+    changes_until(&mut env.conn, |c| c.contains(&clear)).await;
 }
 
 #[tokio::test]
@@ -756,10 +785,18 @@ async fn a_change_during_a_stalled_walk_is_not_overwritten_by_an_older_listing()
         }
     })
     .await;
-    let (_, mode) = env.conn.index_start(settings(&[]), None).await;
+    let (epoch, mode) = env.conn.index_start(settings(&[]), None).await;
     assert_eq!(mode, IndexSyncMode::Full);
-    let first = env.conn.batches_within(Duration::from_millis(2500)).await;
-    assert_eq!(first.len(), INDEX_WINDOW, "the walk should be stalled");
+    // The walk fills the window and stops there: 30,000 entries are more
+    // than the window holds, and nothing is acknowledged.
+    let first = env.conn.batches_until(INDEX_WINDOW).await;
+    // The walk has handed over eight batches but may still be reading the
+    // folders for the ninth. Wait until it is stuck holding one it has read:
+    // that is the folder the watcher has an event for below.
+    until("the walk stuck at the full window", || {
+        test_hooks::walks_waiting_for_acks().contains(&epoch)
+    })
+    .await;
     let mut mirror = Mirror::new();
     for b in &first {
         mirror.apply(b);
@@ -777,8 +814,20 @@ async fn a_change_during_a_stalled_walk_is_not_overwritten_by_an_older_listing()
         }
     }
     assert!(changed >= 10, "{changed}");
-    // Long enough for the debounce round to run while the walk is still stalled.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // Wait for the watcher's debounce round to run while the walk is still
+    // stalled, and to queue a changed folder's relisting behind the walk (a
+    // folder it hasn't watched yet gives no event on every system, hence
+    // "one of them"). Only then let the walk go on: the final state must show
+    // the change, not the older listing the walk was holding.
+    let changed_dirs: Vec<String> = (0..30)
+        .map(|d| s(&env.root.join(format!("d{d:02}"))))
+        .filter(|d| !sent.contains(d))
+        .collect();
+    until("a changed folder queued behind the stalled walk", || {
+        let queued = test_hooks::folders_relisted_behind_a_walk();
+        changed_dirs.iter().any(|d| queued.contains(d))
+    })
+    .await;
     env.conn.ack(INDEX_WINDOW as u64);
     converge(&mut env, &mut mirror, &[]).await;
     assert!(mirror.gaps.is_empty(), "{:?}", mirror.gaps);
@@ -796,8 +845,9 @@ async fn a_reconnect_during_a_full_walk_resumes_it_from_the_journal() {
     .await;
     let (epoch, mode) = env.conn.index_start(settings(&[]), None).await;
     assert_eq!(mode, IndexSyncMode::Full);
-    let first = env.conn.batches_within(Duration::from_millis(2500)).await;
-    assert_eq!(first.len(), INDEX_WINDOW);
+    // 20,000 entries are more than the window holds: the walk is still
+    // running when the connection drops.
+    let first = env.conn.batches_until(INDEX_WINDOW).await;
     let mut mirror = Mirror::new();
     for b in first.iter().take(3) {
         mirror.apply(b);
@@ -904,7 +954,12 @@ async fn a_reconcile_the_hub_never_carried_out_is_asked_for_again() {
     let id = conn.start(AgentRequest::Index(IndexRequest::DirStamps));
     let frames = conn.collect(id).await;
     assert!(!frames.last().unwrap().more);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The agent settles the reconcile once it has handed over the last chunk,
+    // a moment after the hub has it.
+    until("the agent settling the reconcile", || {
+        test_hooks::settled_reconciles().contains(&epoch)
+    })
+    .await;
     conn.send(ToAgent::Drop);
     let mut conn = env.hub.accept().await;
     let (epoch3, mode) = conn.index_start(settings(&ignore), Some(here)).await;

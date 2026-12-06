@@ -24,6 +24,9 @@ pub mod journal;
 pub mod priority;
 pub mod scope;
 pub mod state;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks;
 pub mod walk;
 pub mod watch;
 
@@ -283,6 +286,8 @@ impl Sink for JournalSink {
                 }
                 Err(back) => {
                     changes = back;
+                    #[cfg(feature = "test-hooks")]
+                    test_hooks::walk_waits_for_acks(j.epoch());
                     // Backpressure: the hub hasn't acknowledged enough yet.
                     j = self
                         .shared
@@ -455,6 +460,7 @@ impl Indexer {
             shutdown,
             scope::discover_mounts,
             SCOPE_REFRESH,
+            DEBOUNCE,
         )
     }
 
@@ -464,6 +470,7 @@ impl Indexer {
         shutdown: CancellationToken,
         discover: DiscoverMounts,
         scope_refresh: Duration,
+        debounce_delay: Duration,
     ) -> Indexer {
         let state_path = state::state_path(config_path);
         let state = IndexState::load(&state_path);
@@ -519,6 +526,7 @@ impl Indexer {
             jobs_active: 0,
             bulk: Bulk::default(),
             scope_refresh,
+            debounce_delay,
             next_partial: None,
             next_scope_check: None,
             debounce: None,
@@ -764,6 +772,8 @@ impl IndexSession {
             let mut j = lock(&self.shared().journal);
             if j.is_current(self.generation) {
                 j.settle_reconcile(done.ticket);
+                #[cfg(feature = "test-hooks")]
+                test_hooks::reconcile_settled(j.epoch());
             }
         }
     }
@@ -855,6 +865,8 @@ struct Actor {
     bulk: Bulk,
     /// How often the mount table is read again.
     scope_refresh: Duration,
+    /// How long watcher events are collected before they are processed.
+    debounce_delay: Duration,
     next_partial: Option<Instant>,
     next_scope_check: Option<Instant>,
     debounce: Option<Instant>,
@@ -874,7 +886,7 @@ impl Actor {
                 },
                 () = wake.changed() => {
                     if self.debounce.is_none() && self.active() {
-                        self.debounce = Some(Instant::now() + DEBOUNCE);
+                        self.debounce = Some(Instant::now() + self.debounce_delay);
                     }
                 }
                 () = async {
@@ -953,7 +965,13 @@ impl Actor {
     /// Writes the state file on the blocking pool (it fsyncs).
     async fn save_state(&self) {
         let (state, path) = (self.state.clone(), self.state_path.clone());
-        match tokio::task::spawn_blocking(move || state.save(&path)).await {
+        let saved = tokio::task::spawn_blocking(move || {
+            #[cfg(feature = "test-hooks")]
+            test_hooks::before_state_save(&path, state.built_with.is_some());
+            state.save(&path)
+        })
+        .await;
+        match saved {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!("{e:#}"),
             Err(e) => tracing::warn!("cannot save the index state: {e}"),
@@ -1231,6 +1249,8 @@ impl Actor {
                 // affected folders again behind the walk instead.
                 let dirs = watch::folders_to_relist(&self.scope, &p.changes);
                 let (dirs, recursive) = watch::bound_folders(&self.scope, dirs, MAX_RELIST_FOLDERS);
+                #[cfg(feature = "test-hooks")]
+                test_hooks::relisted_behind_walk(&dirs);
                 let generation = self.shared.job_gen.load(Ordering::SeqCst);
                 let sweep = self.shared.watch.current_sweep();
                 if recursive {
@@ -1247,10 +1267,26 @@ impl Actor {
                     );
                 }
             } else {
+                #[cfg(feature = "test-hooks")]
+                let paths: Vec<String> = p
+                    .changes
+                    .iter()
+                    .map(|c| match c {
+                        IndexChange::Upsert { parent, entry } => path::join(parent, &entry.name),
+                        IndexChange::Remove { path } => path.clone(),
+                        IndexChange::Listing { dir, .. } | IndexChange::Clear { dir } => {
+                            dir.clone()
+                        }
+                    })
+                    .collect();
                 let (accepted, connected) = {
                     let mut j = lock(&self.shared.journal);
                     (j.push_watch(p.changes), j.connected())
                 };
+                #[cfg(feature = "test-hooks")]
+                if accepted {
+                    test_hooks::journaled_by_watcher(paths);
+                }
                 self.shared.touch();
                 if !accepted {
                     tracing::warn!(
@@ -1356,16 +1392,19 @@ impl Actor {
                 }
                 if full && self.full_gen == Some(generation) {
                     self.full_gen = None;
-                    self.shared.full_active.store(false, Ordering::SeqCst);
                     if completed {
                         self.shared.watch.end_sweep(sweep);
                         let now = now_ms();
                         self.state.last_full_scan_ms = Some(now);
                         self.state.indexed_roots = built.roots.clone();
                         self.state.built_with = Some(built);
-                        lock(&self.shared.info).last_full_scan_ms = Some(now);
                         self.save_state().await;
+                        lock(&self.shared.info).last_full_scan_ms = Some(now);
                     }
+                    // The status says the walk is over only once the state
+                    // file remembers it: whoever stops the agent on seeing
+                    // that, and starts it again, finds the walk remembered.
+                    self.shared.full_active.store(false, Ordering::SeqCst);
                 } else if mark && completed {
                     self.state.built_with = Some(built);
                     self.save_state().await;
@@ -1635,6 +1674,7 @@ mod tests {
 #[cfg(all(test, unix))]
 mod actor_tests {
     use super::*;
+    use keepnet_proto::agent::index::INDEX_WINDOW;
     use scope::{Mount, MountKind};
     use std::sync::Mutex as StdMutex;
 
@@ -1657,6 +1697,15 @@ mod actor_tests {
     }
 
     fn harness_in(dir: tempfile::TempDir, discover: DiscoverMounts, refresh: Duration) -> Harness {
+        harness_with(dir, discover, refresh, DEBOUNCE)
+    }
+
+    fn harness_with(
+        dir: tempfile::TempDir,
+        discover: DiscoverMounts,
+        refresh: Duration,
+        debounce: Duration,
+    ) -> Harness {
         let root = dir.path().join("tree");
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::create_dir_all(root.join("mnt/inner")).unwrap();
@@ -1673,6 +1722,7 @@ mod actor_tests {
             stop.clone(),
             discover,
             refresh,
+            debounce,
         );
         let session = idx.attach();
         Harness {
@@ -1703,9 +1753,37 @@ mod actor_tests {
         out
     }
 
+    /// How long a wait may last before the test calls it a hang. Far beyond
+    /// what a slow machine needs: the waits below end when the thing they
+    /// wait for happens, never when a budget runs out.
+    const HANG: Duration = Duration::from_secs(60);
+
+    /// Waits until `ready` holds, looking again at every journal tick (a
+    /// batch pushed or acknowledged) and every 20 ms for what doesn't tick.
+    async fn wait_until(h: &Harness, what: &str, mut ready: impl FnMut() -> bool) {
+        let mut ticks = h.idx.shared.tick.subscribe();
+        let limit = Instant::now() + HANG;
+        while !ready() {
+            assert!(Instant::now() < limit, "never saw {what}");
+            let _ = tokio::time::timeout(Duration::from_millis(20), ticks.changed()).await;
+        }
+    }
+
+    /// Waits until a walk that nobody acknowledges has filled the window and
+    /// sits held back by it, still walking. With more entries than
+    /// `INDEX_WINDOW` batches hold, that is the one place it can come to rest,
+    /// and nothing it does next depends on the clock.
+    async fn walk_stalled(h: &Harness) {
+        wait_until(h, "the walk to fill the window", || {
+            lock(&h.idx.shared.journal).retained() >= INDEX_WINDOW
+                && h.idx.status().phase == IndexPhase::Walking
+        })
+        .await;
+    }
+
     async fn wait_for(h: &Harness, what: &str, mut done: impl FnMut(&[IndexChange]) -> bool) {
         let mut seen = Vec::new();
-        let limit = Instant::now() + Duration::from_secs(10);
+        let limit = Instant::now() + HANG;
         while Instant::now() < limit {
             seen.extend(drain(h));
             if done(&seen) {
@@ -1724,7 +1802,7 @@ mod actor_tests {
         assert_eq!(mode, IndexSyncMode::Full);
         h.session.open_stream();
         let mut done = false;
-        let limit = Instant::now() + Duration::from_secs(10);
+        let limit = Instant::now() + HANG;
         while !done && Instant::now() < limit {
             drain(h);
             done = h.idx.status().phase == IndexPhase::Watching;
@@ -1793,7 +1871,7 @@ mod actor_tests {
         assert_eq!(mode, IndexSyncMode::Full);
         h.session.open_stream();
         let mut seen = Vec::new();
-        let limit = Instant::now() + Duration::from_secs(10);
+        let limit = Instant::now() + HANG;
         while h.idx.status().phase != IndexPhase::Watching && Instant::now() < limit {
             seen.extend(drain(&h));
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1840,9 +1918,41 @@ mod actor_tests {
         .await;
     }
 
+    /// A restart right after the status said the walk was done must find the
+    /// walk remembered (the tests that stop and start an agent do exactly
+    /// that). Saving the state is slowed down here so the order shows.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn the_status_reports_a_finished_walk_only_after_the_state_file_remembers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = state::state_path(&dir.path().join("agent.toml"));
+        test_hooks::slow_down_state_saves(&state_file, Duration::from_millis(500));
+        let h = harness_in(dir, Vec::new, Duration::from_secs(3600));
+        let IndexResponse::Started { .. } = h.session.start(settings(), None).await.unwrap() else {
+            panic!()
+        };
+        h.session.open_stream();
+        wait_until(&h, "the walk reported as done", || {
+            drain(&h);
+            let status = h.idx.status();
+            status.last_full_scan_ms.is_some() || status.phase == IndexPhase::Watching
+        })
+        .await;
+        let saved = IndexState::load(&state_file);
+        assert!(saved.built_with.is_some(), "{saved:?}");
+        assert_eq!(saved.last_full_scan_ms, h.idx.status().last_full_scan_ms);
+    }
+
     #[tokio::test]
     async fn own_writes_reach_the_index_before_the_watcher_debounce() {
-        let h = harness(Vec::new, Duration::from_secs(3600));
+        // The watcher's debounce is an hour here: it never gets to run, so
+        // whatever is indexed came by the write notice alone.
+        let h = harness_with(
+            tempfile::tempdir().unwrap(),
+            Vec::new,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        );
         first_walk(&h).await;
         let docs = h.root.join("docs");
         let wire = |p: &Path| p.to_str().unwrap().to_string();
@@ -1853,7 +1963,6 @@ mod actor_tests {
         std::fs::create_dir_all(h.root.join("fresh/deep")).unwrap();
         std::fs::write(h.root.join("fresh/deep/f.txt"), b"f").unwrap();
         std::fs::write(docs.join(".keepnet-partial-0123456789abcdef"), b"p").unwrap();
-        let began = Instant::now();
         h.session.note_written(vec![
             wire(&docs.join("new.txt")),
             wire(&h.root.join("fresh")),
@@ -1861,7 +1970,7 @@ mod actor_tests {
         let deep = wire(&h.root.join("fresh/deep"));
         let docs_wire = wire(&docs);
         let mut seen: Vec<IndexChange> = Vec::new();
-        let limit = Instant::now() + Duration::from_secs(5);
+        let limit = Instant::now() + HANG;
         let has = |seen: &[IndexChange]| {
             let listed = |dir: &str, name: &str| {
                 seen.iter().any(|c| {
@@ -1876,11 +1985,6 @@ mod actor_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(has(&seen), "never indexed: {seen:?}");
-        assert!(
-            began.elapsed() < Duration::from_millis(900),
-            "took {:?}, no faster than the watcher",
-            began.elapsed()
-        );
         let partial_seen = seen.iter().any(|c| match c {
             IndexChange::Listing { entries, .. } => entries
                 .iter()
@@ -1906,13 +2010,37 @@ mod actor_tests {
         // Out of scope: nothing is listed for a folder outside the roots.
         let h = harness(Vec::new, Duration::from_secs(3600));
         first_walk(&h).await;
+        let wire = |p: &Path| p.to_str().unwrap().to_string();
+        let docs = h.root.join("docs");
         let other = tempfile::tempdir().unwrap();
         std::fs::write(other.path().join("x.txt"), b"x").unwrap();
-        h.session
-            .note_written(vec![other.path().join("x.txt").to_str().unwrap().into()]);
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let seen = drain(&h);
-        assert!(seen.is_empty(), "{seen:?}");
+        // One notice for both, so one job looks at both folders. A folder in
+        // the roots is listed, which shows the job is running.
+        h.session.note_written(vec![
+            wire(&other.path().join("x.txt")),
+            wire(&docs.join("a.txt")),
+        ]);
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        wait_for(&h, "the listing of docs", |c| {
+            first = c.to_vec();
+            listed(c, &docs)
+        })
+        .await;
+        // The walker runs one job at a time: once the next job's listing
+        // is there, the first job (and so the out-of-scope folder) is done.
+        h.session.rescan(vec![wire(&h.root)], false).await.unwrap();
+        wait_for(&h, "the listing of the root", |c| {
+            second = c.to_vec();
+            listed(c, &h.root)
+        })
+        .await;
+        let seen: Vec<_> = first.into_iter().chain(second).collect();
+        assert!(
+            seen.iter()
+                .all(|c| matches!(c, IndexChange::Listing { dir, .. }
+                if *dir == wire(&docs) || *dir == wire(&h.root))),
+            "{seen:?}"
+        );
     }
 
     #[tokio::test]
@@ -1929,7 +2057,7 @@ mod actor_tests {
         let early = tokio::time::timeout(Duration::from_millis(400), &mut session).await;
         assert!(early.is_err(), "answered with a full backlog");
         h.idx.shared.queued_dirs.store(0, Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(2), &mut session)
+        tokio::time::timeout(HANG, &mut session)
             .await
             .expect("not answered once there was room")
             .unwrap();
@@ -2051,15 +2179,14 @@ mod actor_tests {
         assert_eq!(mode, IndexSyncMode::Full);
         assert_ne!(epoch, old.epoch);
         session.open_stream();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(h.idx.status().phase, IndexPhase::Walking);
-        // The hub received some batches but applied none (a long prune, say)
-        // when the connection dropped.
+        walk_stalled(&h).await;
+        // The hub received a full window of batches but applied none (a long
+        // prune, say) when the connection dropped.
         let mut sent = 0;
         while let Some(b) = lock(&h.idx.shared.journal).next_to_send(session.generation) {
             sent = b.seq;
         }
-        assert!(sent >= 3);
+        assert_eq!(sent, INDEX_WINDOW as u64);
         drop(session);
 
         // It still holds the old cursor. The walk goes on, from seq 1.
@@ -2081,7 +2208,7 @@ mod actor_tests {
         // It finishes and counts as built with the new settings: the next
         // start resumes the journal instead of walking again.
         h.session = session;
-        let limit = Instant::now() + Duration::from_secs(20);
+        let limit = Instant::now() + HANG;
         while h.idx.status().phase != IndexPhase::Watching && Instant::now() < limit {
             drain(&h);
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2119,14 +2246,14 @@ mod actor_tests {
         };
         assert_eq!(mode, IndexSyncMode::Full);
         h.session.open_stream();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert!(h.idx.status().phase == IndexPhase::Walking);
-        // The hub got a few batches, acknowledged some, and reconnects.
+        walk_stalled(&h).await;
+        // The hub got a full window of batches, acknowledged some, and
+        // reconnects.
         let mut got = 0;
         while let Some(b) = lock(&h.idx.shared.journal).next_to_send(h.session.generation) {
             got = b.seq;
         }
-        assert!(got >= 3);
+        assert_eq!(got, INDEX_WINDOW as u64);
         h.session.ack(2);
         // The connection drops and a new one comes in.
         let session = h.idx.attach();

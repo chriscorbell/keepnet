@@ -862,6 +862,35 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    /// The most a speed guard lets a slow machine take (see its use).
+    const SLOW_MACHINE: Duration = Duration::from_secs(30);
+    /// How long a wait for the watcher may last before it is a hang.
+    #[cfg(target_os = "linux")]
+    const HANG: Duration = Duration::from_secs(60);
+
+    /// Collects watcher events, merging the flags of repeated ones, until
+    /// `ready` says that what the test waits for is among them.
+    #[cfg(target_os = "linux")]
+    async fn events_until(hub: &WatchHub, ready: impl Fn(&HashMap<PathBuf, u8>) -> bool) -> Taken {
+        let mut all = Taken::default();
+        tokio::time::timeout(HANG, async {
+            loop {
+                let t = hub.take_events();
+                for (p, flags) in t.paths {
+                    *all.paths.entry(p).or_insert(0) |= flags;
+                }
+                all.lost |= t.lost;
+                if ready(&all.paths) {
+                    return;
+                }
+                hub.changed().await;
+            }
+        })
+        .await
+        .expect("the watcher never reported what the test waits for");
+        all
+    }
+
     fn scope_for(root: &Path) -> Scope {
         let roots = vec![root.to_str().unwrap().to_string()];
         let st = IndexSettings {
@@ -1121,12 +1150,15 @@ mod tests {
             }
         }
         events.insert(r.join("gone-not"), REMOVED);
+        // The guard is against quadratic work (minutes at this size), not a
+        // speed test: it takes well under a second, and a slow machine gets
+        // far more time than that.
         let started = std::time::Instant::now();
         let p = process_events(&sc, None, events, false);
         let took = started.elapsed();
         // Everything below `gone` is covered by its removal.
         assert_eq!(removes(&p), [w(&r.join("gone")), w(&r.join("gone-not"))]);
-        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(took < SLOW_MACHINE, "{took:?}");
 
         // Spread over many folders: still one removal each, still quick.
         let mut events = HashMap::new();
@@ -1139,7 +1171,7 @@ mod tests {
         let p = process_events(&sc, None, events, false);
         let took = started.elapsed();
         assert_eq!(removes(&p).len(), 50_000);
-        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(took < SLOW_MACHINE, "{took:?}");
     }
 
     #[test]
@@ -1304,21 +1336,21 @@ mod tests {
         let generation = hub.begin_sweep();
         hub.ensure(&w(&r.join("watched")), generation);
         assert_eq!(hub.counts(), (1, 0));
-        std::fs::write(r.join("watched/a.txt"), b"x").unwrap();
+        // The unwatched file first: the kernel queues events in order, so
+        // once the watched file's event is here, an event for the unwatched
+        // one (had there been any) would be too.
         std::fs::write(r.join("unwatched/b.txt"), b"x").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), hub.changed())
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(r.join("watched/a.txt"), b"x").unwrap();
         let Taken {
             paths: events,
             lost: overflow,
             ..
-        } = hub.take_events();
+        } = events_until(&hub, |e| e.contains_key(&r.join("watched/a.txt"))).await;
         assert!(!overflow);
-        assert!(events.contains_key(&r.join("watched/a.txt")), "{events:?}");
-        assert!(!events.contains_key(&r.join("unwatched/b.txt")));
-        assert!(!hub.has_pending());
+        assert!(
+            !events.contains_key(&r.join("unwatched/b.txt")),
+            "{events:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1336,18 +1368,14 @@ mod tests {
         // Deleted and created again before the debounce round runs.
         std::fs::remove_dir(&dir).unwrap();
         std::fs::create_dir(&dir).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), hub.changed())
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let taken = hub.take_events();
+        let taken = events_until(&hub, |e| e.contains_key(&dir)).await;
         let p = process_events(&sc, Some(&hub), taken.paths, taken.lost);
         assert_eq!(p.rescan, [w(&dir)], "the new folder is listed again");
         // The walk that does it asks for a watch; the old one died with the
         // old folder, so this must make a new one.
         hub.ensure(&w(&dir), generation);
         std::fs::write(dir.join("late.txt"), b"x").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG, async {
             loop {
                 hub.changed().await;
                 if hub.take_events().paths.contains_key(&dir.join("late.txt")) {

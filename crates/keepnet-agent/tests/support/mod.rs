@@ -144,9 +144,10 @@ impl FakeHub {
         )
     }
 
-    /// Waits for the next agent connection that finished its handshake.
+    /// Waits for the next agent connection that finished its handshake (a
+    /// minute is a hang: a slow machine needs seconds).
     pub async fn accept(&self) -> AgentConn {
-        self.accept_within(Duration::from_secs(10))
+        self.accept_within(Duration::from_secs(60))
             .await
             .expect("no agent connected in time")
     }
@@ -386,7 +387,7 @@ pub struct PendingTransfer {
 
 impl PendingTransfer {
     pub async fn finish(self) -> TransferResult {
-        tokio::time::timeout(Duration::from_secs(20), self.rx)
+        tokio::time::timeout(Duration::from_secs(60), self.rx)
             .await
             .expect("the agent never uploaded")
             .expect("the transfer was dropped")
@@ -417,7 +418,7 @@ impl AgentConn {
     /// Next response frame (any id); events are stashed in `events`.
     pub async fn next_frame(&mut self) -> ResponseFrame {
         loop {
-            let m = tokio::time::timeout(Duration::from_secs(20), self.from_agent.recv())
+            let m = tokio::time::timeout(Duration::from_secs(60), self.from_agent.recv())
                 .await
                 .expect("timed out waiting for the agent")
                 .expect("the agent connection closed");
@@ -549,6 +550,19 @@ impl AgentConn {
                 self.ack(b.seq);
             }
         }
+    }
+
+    /// The next `n` batches, not acknowledged, however long they take (a
+    /// minute is a hang): for waiting on something that must happen.
+    pub async fn batches_until(&mut self, n: usize) -> Vec<IndexBatch> {
+        let mut out = Vec::new();
+        while out.len() < n {
+            match self.next_batch(Duration::from_secs(60)).await {
+                Some(b) => out.push(b),
+                None => panic!("only {} of {n} batches arrived: {out:?}", out.len()),
+            }
+        }
+        out
     }
 
     /// Batches that arrive within `d`, not acknowledged.
