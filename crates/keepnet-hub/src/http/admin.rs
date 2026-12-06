@@ -7,7 +7,7 @@ use crate::db::is_unique_violation;
 use crate::error::{ApiErr, ApiResult};
 use crate::nodes::{self, NodeRow};
 use crate::state::Shared;
-use crate::util::{now_ms, random_token, sha256_hex};
+use crate::util::now_ms;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
@@ -20,9 +20,7 @@ use keepnet_proto::{ErrorBody, ErrorCode, path, routes};
 use rusqlite::{TransactionBehavior, params};
 use serde::Deserialize;
 
-/// Join tokens live one hour and work once.
-pub const JOIN_TOKEN_TTL_MS: i64 = 3600 * 1000;
-pub const JOIN_TOKEN_PREFIX: &str = "kjt_";
+pub use crate::nodes::{JOIN_TOKEN_PREFIX, JOIN_TOKEN_TTL_MS};
 
 pub fn routes() -> Router<Shared> {
     Router::new()
@@ -46,72 +44,22 @@ async fn create_join_token(
     AuthUser(_user): AuthUser,
     ApiJson(req): ApiJson<CreateJoinTokenRequest>,
 ) -> ApiResult<Json<JoinTokenResponse>> {
-    let node_name = req
-        .node_name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty());
-    if let Some(n) = &node_name {
-        path::validate_node_name(n).map_err(|e| ApiErr::invalid(e.to_string()))?;
-    }
-    if node_name.is_some() && req.reenroll_node_id.is_some() {
-        return Err(ApiErr::invalid(
-            "give either node_name or reenroll_node_id, not both",
-        ));
-    }
-    let reenroll = req.reenroll_node_id.clone();
-    let token = format!("{JOIN_TOKEN_PREFIX}{}", random_token(32));
-    let hash = sha256_hex(&token);
-    let now = now_ms();
-    let expires = now + JOIN_TOKEN_TTL_MS;
-    let (name, re) = (node_name.clone(), reenroll.clone());
-    let outcome: Result<String, ErrorBody> = state
-        .db
-        .call(move |c| {
-            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let target = if let Some(id) = &re {
-                match nodes::by_id(&tx, id)? {
-                    Some(n) => n.name,
-                    None => {
-                        return Ok(Err(ErrorBody::new(ErrorCode::NodeNotFound, "no such node to re-enroll")));
-                    }
-                }
-            } else if let Some(n) = &name {
-                if nodes::by_name(&tx, n)?.is_some() {
-                    return Ok(Err(ErrorBody::new(
-                        ErrorCode::Conflict,
-                        format!("a node named {n} already exists"),
-                    )));
-                }
-                n.clone()
-            } else {
-                String::new()
-            };
-            tx.execute(
-                "INSERT INTO join_tokens(token_hash, created_at, expires_at, node_name, reenroll_node_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![hash, now, expires, name, re],
-            )?;
-            audit::insert(
-                &tx,
-                "owner",
-                if re.is_some() { "node.reenroll_token" } else { "node.join_token" },
-                &target,
-                "ok",
-                "",
-            )?;
-            tx.commit()?;
-            Ok(Ok(target))
-        })
-        .await?;
-    outcome?;
+    let created = nodes::create_join_token(
+        &state.db,
+        req.node_name.as_deref(),
+        req.reenroll_node_id.as_deref(),
+        JOIN_TOKEN_TTL_MS,
+        "owner",
+    )
+    .await?;
     Ok(Json(JoinTokenResponse {
         join_command: join_command(
             state.config.public_base(),
             state.config.public_url_is_loopback_http(),
-            &token,
+            &created.token,
         ),
-        token,
-        expires_at_ms: expires,
+        token: created.token,
+        expires_at_ms: created.expires_at_ms,
     }))
 }
 

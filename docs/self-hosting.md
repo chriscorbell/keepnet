@@ -409,7 +409,69 @@ live with.
    ([Enroll agents](#enroll-agents)).
 
 To set a new password later, run `keepnet-hub user set-password` again. It signs
-out every session.
+out every session. To do all of this, and enroll agents, without a browser, see
+[Headless enrollment](#headless-enrollment).
+
+## Headless enrollment
+
+You can set the hub up and enroll every agent from a shell, without opening the
+web UI. This suits scripts, provisioning tools and machines you only reach over
+SSH.
+
+1. **Create the owner** from the command line, once. Read the password from
+   standard input so it doesn't show up in the process list or your shell history:
+
+   ```sh
+   printf '%s\n' "$OWNER_PASSWORD" | keepnet-hub user set-password --username alice --password-stdin
+   ```
+
+   (With Compose, use `docker compose run --rm -T keepnet-hub user set-password
+   --username alice --password-stdin` before the first start, or `docker compose
+   exec -T keepnet-hub keepnet-hub user set-password ...` on a running hub. The
+   password has to be at least 10 characters.)
+2. **Make one join token per agent.** Each token works once, so make a new one for
+   each machine. Give it the node's name, or leave `--name` out to name the node
+   after the machine's hostname:
+
+   ```sh
+   # With Docker Compose, in the folder with your compose file:
+   docker compose exec keepnet-hub keepnet-hub node join-token --name node-a
+
+   # Without Docker, as the hub's own user, with the hub's config:
+   sudo -u keepnet keepnet-hub node join-token --config /etc/keepnet/hub.toml --name node-a
+   ```
+
+   The token, `kjt_...`, is the only thing printed to standard output, so a script
+   can capture it (`TOKEN=$(...)`); messages go to standard error. It's valid for
+   an hour unless you pass `--expires-in` (`30m`, `2h`, `1d`, up to `7d`). Use
+   `--reenroll <node-id>` instead of `--name` to give an existing node a new
+   credential (find its id with `node list`).
+3. **Join on the machine** with that token, as in [Enroll agents](#enroll-agents):
+
+   ```sh
+   keepnet-agent join https://hub.example.lan --token "$TOKEN"
+   keepnet-agent install
+   ```
+
+   Treat the token like a password until it's used: anyone who gets it first can
+   enroll their machine as that node.
+4. **Check it:**
+
+   ```sh
+   docker compose exec keepnet-hub keepnet-hub node list
+   sudo -u keepnet keepnet-hub node list --config /etc/keepnet/hub.toml --json
+   ```
+
+   Each node shows `online` once its agent has connected. The status comes from
+   the hub's database (seen in the last 150 seconds), so it also works while the
+   hub is stopped.
+
+Run these commands as the user the hub runs as (`docker compose exec` already
+does; without Docker, use `sudo -u keepnet` as above). They open the same
+database files as the hub, and running them as root would leave root-owned files
+in the data folder that the hub then can't write. The commands work whether or
+not the hub is running. Everything they do shows up on the Activity page as done
+by `cli`.
 
 ## Enroll agents
 

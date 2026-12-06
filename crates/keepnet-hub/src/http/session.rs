@@ -6,6 +6,7 @@ use crate::auth::guard::OptionalUser;
 use crate::auth::password::{dummy_hash_async, hash_password_async, verify_password_async};
 use crate::auth::session;
 use crate::auth::{AuthUser, ClientInfo};
+use crate::config::Config;
 use crate::error::{ApiErr, ApiResult};
 use crate::state::Shared;
 use crate::util::now_ms;
@@ -33,13 +34,13 @@ pub fn routes() -> Router<Shared> {
         .route(routes::LOGOUT_ALL, post(logout_all))
 }
 
-fn info(setup_required: bool, username: Option<String>, dev_mode: bool) -> SessionInfo {
+fn info(setup_required: bool, username: Option<String>, config: &Config) -> SessionInfo {
     SessionInfo {
         setup_required,
         user: username.map(|username| UserInfo { username }),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        dev_mode,
-        source_url: None,
+        dev_mode: config.dev_mode,
+        source_url: config.effective_source_url(),
     }
 }
 
@@ -59,7 +60,7 @@ async fn get_session(
     Ok(Json(info(
         setup_required,
         user.map(|s| s.username),
-        state.config.dev_mode,
+        &state.config,
     )))
 }
 
@@ -137,7 +138,7 @@ async fn setup(
     state.mark_setup_done();
     Ok(with_cookie(
         &session::set_cookie(&token, state.cookie_secure),
-        Json(info(false, Some(username), state.config.dev_mode)),
+        Json(info(false, Some(username), &state.config)),
     ))
 }
 
@@ -232,7 +233,7 @@ async fn login(
     .await;
     Ok(with_cookie(
         &session::set_cookie(&token, state.cookie_secure),
-        Json(info(false, Some(canonical), state.config.dev_mode)),
+        Json(info(false, Some(canonical), &state.config)),
     ))
 }
 

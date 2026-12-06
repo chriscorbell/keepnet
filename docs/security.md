@@ -46,6 +46,18 @@ supply, reloaded without a restart; see [configuration.md](configuration.md#http
 With TLS on, the hub insists on an `https://` `public_url`, and session cookies
 carry `Secure`. [self-hosting.md](self-hosting.md#https) covers the options.
 
+## The hub's command line and data folder
+
+Anyone who can run `keepnet-hub` against the hub's configuration, or who can read
+or write its data folder, controls the hub without signing in. The `user
+set-password` command resets the owner's password and `node join-token` makes
+tokens that enroll new nodes. A copy of the data folder holds the password hash,
+session and credential hashes, the index of every node's files and the audit log.
+Protect shell access to the hub's machine or container (`docker exec`, `sudo -u
+keepnet`, SSH) and the data folder, including its backups, the same way you
+protect the hub itself. Commands run this way are recorded in the audit log as
+`cli`; someone with the data folder can also change that log.
+
 ## What the hub does
 
 - One owner account. Passwords are hashed with Argon2id. Failed logins are

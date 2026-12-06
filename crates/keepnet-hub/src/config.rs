@@ -47,6 +47,12 @@ pub struct Config {
     pub search_tuning: crate::index::search::Tuning,
     /// Copies and moves between nodes (`[transfers]`).
     pub transfers: TransfersConfig,
+    /// Where this hub's source code is published (`KEEPNET_SOURCE_URL`), shown
+    /// as a "Source" link in the web UI to meet the AGPL's offer-the-source
+    /// duty for modified versions. Must start with `http://` or `https://`.
+    /// Unset (or blank): the address baked in at build time, if any; else no
+    /// link. See [`Config::effective_source_url`].
+    pub source_url: Option<String>,
 }
 
 /// Limits for copies and moves between nodes (`[transfers]`, M5).
@@ -133,8 +139,33 @@ impl Default for Config {
             tls: None,
             search_tuning: Default::default(),
             transfers: TransfersConfig::default(),
+            source_url: None,
         }
     }
+}
+
+/// The source address baked in at build time (`KEEPNET_SOURCE_URL` set while
+/// compiling), if any. Release images set it; dev builds don't.
+const BAKED_SOURCE_URL: Option<&str> = option_env!("KEEPNET_SOURCE_URL");
+
+/// True for a non-empty http(s) address: the only kind the UI may link to.
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// `value` trimmed, or `None` when blank.
+fn nonblank(value: &str) -> Option<&str> {
+    Some(value.trim()).filter(|v| !v.is_empty())
+}
+
+/// The source address to show: `configured` when it is set and an http(s)
+/// address, else `baked`, else none. Blank values count as unset.
+pub fn resolve_source_url(configured: Option<&str>, baked: Option<&str>) -> Option<String> {
+    configured
+        .and_then(nonblank)
+        .filter(|u| is_http_url(u))
+        .or_else(|| baked.and_then(nonblank).filter(|u| is_http_url(u)))
+        .map(str::to_string)
 }
 
 impl Config {
@@ -224,6 +255,9 @@ impl Config {
             ),
             (None, None) => {}
         }
+        if let Some(v) = nonempty("KEEPNET_SOURCE_URL") {
+            self.source_url = Some(v.trim().to_string());
+        }
         self.previews.apply_env(&get)?;
         self.transfers.apply_env(&get)?;
         Ok(())
@@ -241,9 +275,22 @@ impl Config {
                  set public_url (KEEPNET_PUBLIC_URL) to the address people use to reach the hub, like https://hub.example.lan:7340"
             );
         }
+        if let Some(source) = self.source_url.as_deref().and_then(nonblank)
+            && !is_http_url(source)
+        {
+            bail!(
+                "source_url (KEEPNET_SOURCE_URL) must start with http:// or https://, got {source:?}"
+            );
+        }
         self.previews.validate()?;
         self.transfers.validate()?;
         Ok(())
+    }
+
+    /// The address of this hub's source code to show in the UI: `source_url`
+    /// when set, else the one baked in at build time, else `None`.
+    pub fn effective_source_url(&self) -> Option<String> {
+        resolve_source_url(self.source_url.as_deref(), BAKED_SOURCE_URL)
     }
 
     /// Path of the SQLite database.
@@ -307,6 +354,93 @@ mod tests {
         assert_eq!(c.shutdown_grace_secs, 30);
         assert!(!c.dev_mode && !c.insecure_cookies && !c.trust_forwarded_for);
         assert!(c.ui_dir.is_none());
+        assert!(c.source_url.is_none());
+    }
+
+    #[test]
+    fn source_url_from_file_and_env() {
+        let mut c: Config =
+            toml::from_str("source_url = \"https://git.example.org/you/keepnet\"").unwrap();
+        assert_eq!(
+            c.source_url.as_deref(),
+            Some("https://git.example.org/you/keepnet")
+        );
+        assert!(c.validate().is_ok());
+        // Env overrides the file; a blank value doesn't.
+        c.apply_env(|k| (k == "KEEPNET_SOURCE_URL").then(|| "  ".to_string()))
+            .unwrap();
+        assert_eq!(
+            c.source_url.as_deref(),
+            Some("https://git.example.org/you/keepnet")
+        );
+        c.apply_env(|k| (k == "KEEPNET_SOURCE_URL").then(|| " http://src.example.lan/k ".into()))
+            .unwrap();
+        assert_eq!(c.source_url.as_deref(), Some("http://src.example.lan/k"));
+        let mut none = Config::default();
+        none.apply_env(|_| None).unwrap();
+        assert!(none.source_url.is_none());
+    }
+
+    #[test]
+    fn source_url_must_be_http() {
+        let mut c = Config::default();
+        for bad in [
+            "javascript:alert(1)",
+            "ftp://x.example.org",
+            "git.example.org/you/keepnet",
+            "data:text/html,x",
+        ] {
+            c.source_url = Some(bad.to_string());
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains("source_url"), "{bad}: {err}");
+        }
+        for ok in [
+            "http://git.example.org/x",
+            "https://git.example.org/x",
+            "",
+            "   ",
+        ] {
+            c.source_url = Some(ok.to_string());
+            assert!(c.validate().is_ok(), "{ok:?}");
+        }
+        c.source_url = None;
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn source_url_falls_back_to_the_baked_value() {
+        let cfg = Some("https://cfg.example.org/k");
+        let baked = Some("https://baked.example.org/k");
+        // The configured value wins.
+        assert_eq!(
+            resolve_source_url(cfg, baked).as_deref(),
+            Some("https://cfg.example.org/k")
+        );
+        // Unset or blank configured value: the baked one.
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                resolve_source_url(unset, baked).as_deref(),
+                Some("https://baked.example.org/k")
+            );
+        }
+        // Whitespace is trimmed.
+        assert_eq!(
+            resolve_source_url(Some(" https://cfg.example.org/k\n"), None).as_deref(),
+            Some("https://cfg.example.org/k")
+        );
+        // Nothing, blank or not an http(s) address: no link.
+        assert_eq!(resolve_source_url(None, None), None);
+        assert_eq!(resolve_source_url(Some(""), Some("  ")), None);
+        assert_eq!(resolve_source_url(None, Some("javascript:alert(1)")), None);
+        assert_eq!(
+            resolve_source_url(
+                Some("javascript:alert(1)"),
+                Some("https://baked.example.org/k")
+            )
+            .as_deref(),
+            Some("https://baked.example.org/k"),
+            "an unusable configured value never reaches the UI"
+        );
     }
 
     #[test]

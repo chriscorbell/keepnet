@@ -1,8 +1,17 @@
 //! Data access for the `nodes` table.
 
-use keepnet_proto::Volume;
+use crate::audit;
+use crate::db::Db;
+use crate::error::ApiErr;
+use crate::util::{now_ms, random_token, sha256_hex};
 use keepnet_proto::api::NodeSummary;
-use rusqlite::{Connection, OptionalExtension, Row};
+use keepnet_proto::{ErrorBody, ErrorCode, Volume, path};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+
+/// Join tokens live one hour by default and work once.
+pub const JOIN_TOKEN_TTL_MS: i64 = 3600 * 1000;
+/// Every join token starts with this.
+pub const JOIN_TOKEN_PREFIX: &str = "kjt_";
 
 #[derive(Debug, Clone)]
 pub struct NodeRow {
@@ -112,10 +121,189 @@ pub fn purge_join_tokens(conn: &Connection, now: i64) -> rusqlite::Result<usize>
     )
 }
 
+/// A join token that was just created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewJoinToken {
+    /// The token itself. Only its hash is stored, so this is the one chance to read it.
+    pub token: String,
+    /// When it stops working (Unix ms).
+    pub expires_at_ms: i64,
+    /// The node the token enrolls or re-enrolls (the audit target): the
+    /// requested name, the re-enrolled node's name, or empty when the name
+    /// comes from the machine's hostname.
+    pub target: String,
+}
+
+/// Creates a join token that works once and expires after `ttl_ms`.
+///
+/// `node_name` (checked like any node name, and not already taken) pins the
+/// name of the node it enrolls; `reenroll_node_id` makes it replace the
+/// credential of that existing node. Give at most one. Writes an audit row
+/// for `actor` (`owner` from the web UI, `cli` from the command line) in the
+/// same transaction.
+pub async fn create_join_token(
+    db: &Db,
+    node_name: Option<&str>,
+    reenroll_node_id: Option<&str>,
+    ttl_ms: i64,
+    actor: &str,
+) -> Result<NewJoinToken, ApiErr> {
+    let name = node_name.map(str::trim).filter(|n| !n.is_empty());
+    if let Some(n) = name {
+        path::validate_node_name(n).map_err(|e| ApiErr::invalid(e.to_string()))?;
+    }
+    if name.is_some() && reenroll_node_id.is_some() {
+        return Err(ApiErr::invalid(
+            "give either node_name or reenroll_node_id, not both",
+        ));
+    }
+    let (name, re) = (
+        name.map(str::to_string),
+        reenroll_node_id.map(str::to_string),
+    );
+    let actor = actor.to_string();
+    let token = format!("{JOIN_TOKEN_PREFIX}{}", random_token(32));
+    let hash = sha256_hex(&token);
+    let now = now_ms();
+    let expires = now + ttl_ms;
+    let outcome: Result<String, ErrorBody> = db
+        .call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let target = if let Some(id) = &re {
+                match by_id(&tx, id)? {
+                    Some(n) => n.name,
+                    None => {
+                        return Ok(Err(ErrorBody::new(
+                            ErrorCode::NodeNotFound,
+                            "no such node to re-enroll",
+                        )));
+                    }
+                }
+            } else if let Some(n) = &name {
+                if by_name(&tx, n)?.is_some() {
+                    return Ok(Err(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        format!("a node named {n} already exists"),
+                    )));
+                }
+                n.clone()
+            } else {
+                String::new()
+            };
+            tx.execute(
+                "INSERT INTO join_tokens(token_hash, created_at, expires_at, node_name, reenroll_node_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![hash, now, expires, name, re],
+            )?;
+            audit::insert(
+                &tx,
+                &actor,
+                if re.is_some() { "node.reenroll_token" } else { "node.join_token" },
+                &target,
+                "ok",
+                "",
+            )?;
+            tx.commit()?;
+            Ok(Ok(target))
+        })
+        .await?;
+    Ok(NewJoinToken {
+        token,
+        expires_at_ms: expires,
+        target: outcome?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::Db;
+
+    async fn audit_rows(db: &Db) -> Vec<(String, String, String)> {
+        db.call(|c| audit::list(c, 50, None))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.actor, e.action, e.target))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn creates_tokens_with_validation_and_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("k.db")).unwrap();
+        let t = create_join_token(&db, Some(" node-a "), None, 90_000, "cli")
+            .await
+            .unwrap();
+        assert!(t.token.starts_with(JOIN_TOKEN_PREFIX));
+        assert_eq!(t.target, "node-a");
+        assert!((now_ms() + 80_000..=now_ms() + 90_000).contains(&t.expires_at_ms));
+        let stored: (String, i64, Option<String>) = db
+            .call(|c| {
+                c.query_row(
+                    "SELECT token_hash, expires_at, node_name FROM join_tokens",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored.0, sha256_hex(&t.token));
+        assert_eq!(stored.1, t.expires_at_ms);
+        assert_eq!(stored.2.as_deref(), Some("node-a"));
+
+        // Validation: bad name, both options, unknown node.
+        let code = |r: Result<NewJoinToken, ApiErr>| r.unwrap_err().code();
+        assert_eq!(
+            code(create_join_token(&db, Some("Bad Name"), None, 1000, "cli").await),
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            code(create_join_token(&db, Some("a"), Some("b"), 1000, "cli").await),
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            code(create_join_token(&db, None, Some("nope"), 1000, "cli").await),
+            ErrorCode::NodeNotFound
+        );
+        // A blank name means no name; the name of an existing node is taken.
+        let t = create_join_token(&db, Some("  "), None, 1000, "owner")
+            .await
+            .unwrap();
+        assert_eq!(t.target, "");
+        db.call(|c| {
+            c.execute(
+                "INSERT INTO nodes(id, name, credential_hash, os, arch, hostname, agent_version, enrolled_at) \
+                 VALUES ('n1', 'node-b', 'h', 'linux', 'x86_64', 'host', '1', 1)",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            code(create_join_token(&db, Some("node-b"), None, 1000, "cli").await),
+            ErrorCode::Conflict
+        );
+        let t = create_join_token(&db, None, Some("n1"), 1000, "cli")
+            .await
+            .unwrap();
+        assert_eq!(t.target, "node-b");
+
+        assert_eq!(
+            audit_rows(&db).await,
+            [
+                ("cli".into(), "node.reenroll_token".into(), "node-b".into()),
+                ("owner".into(), "node.join_token".into(), "".into()),
+                ("cli".into(), "node.join_token".into(), "node-a".into()),
+            ],
+            "failed requests leave no token and no audit row"
+        );
+        let n: i64 = db
+            .call(|c| c.query_row("SELECT COUNT(*) FROM join_tokens", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(n, 3);
+    }
 
     #[tokio::test]
     async fn old_join_tokens_are_purged() {

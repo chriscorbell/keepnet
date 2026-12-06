@@ -61,6 +61,21 @@ impl RealAgent {
             .json()
             .await
             .unwrap();
+        RealAgent::start_with_token(hub, base, cookie, name, &token.token, files, setup).await
+    }
+
+    /// Like [`RealAgent::start_via`], joining with a join token the caller
+    /// already made (for example with the `keepnet-hub node join-token`
+    /// command) instead of one from the admin API.
+    pub async fn start_with_token(
+        hub: &Hub,
+        base: &str,
+        cookie: &str,
+        name: &str,
+        token: &str,
+        files: &Path,
+        setup: AgentSetup,
+    ) -> RealAgent {
         let dir = files.parent().expect("files has a parent");
         let config = dir.join(format!("{name}.toml"));
         within(
@@ -68,7 +83,7 @@ impl RealAgent {
             "the agent to join",
             keepnet_agent::join(
                 base,
-                &token.token,
+                token,
                 &config,
                 JoinOptions {
                     allow_insecure_http: true,

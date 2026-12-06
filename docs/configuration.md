@@ -22,6 +22,7 @@ know, in any table.
 | `dev_mode` | `KEEPNET_DEV_MODE` | `false` | Reports `dev_mode: true` in the session info and logs a warning at startup. Used by `scripts/dev.sh`. Never enable it in a real deployment. |
 | `insecure_cookies` | `KEEPNET_INSECURE_COOKIES` | `false` | Drops the `Secure` cookie flag. Happens automatically when `public_url` is plain HTTP on a loopback address. |
 | `trust_forwarded_for` | `KEEPNET_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for the client IP (login rate limiting, audit log) when behind a reverse proxy. The hub uses the last entry, the one your proxy appends. Leave it off without a proxy (including with the hub's own `[tls]`), or clients can spoof their address. |
+| `source_url` | `KEEPNET_SOURCE_URL` | unset (the address baked in at build time, if any) | Where this hub's source code is published. The web UI shows it as a **Source** link, which is how the hub meets section 13 of the AGPL: a modified hub has to offer its users the source of the version they are using. Must start with `http://` or `https://` (anything else stops the hub at startup, so the link can't be a `javascript:` address). Unset or blank: the address given when the hub was built (the release images are built with the project's own repository address), and if there is none, no link. If you run a modified hub, set this to where you publish your changes. |
 | `[tls]` `cert` | `KEEPNET_TLS_CERT` | unset | PEM certificate chain (leaf first). Set with `key` to make the hub serve HTTPS itself. See [HTTPS](#https). |
 | `[tls]` `key` | `KEEPNET_TLS_KEY` | unset | PEM private key (PKCS#8, PKCS#1 or SEC1) for `cert`. |
 | `[transfers]` `max_active` | `KEEPNET_TRANSFERS_MAX_ACTIVE` | `4` | Files copied between nodes at the same time, across every job. At least 1. |
@@ -119,6 +120,36 @@ printf '%s\n' "$PW" | keepnet-hub user set-password --password-stdin
 ```
 
 Setting a password signs out every session.
+
+Enroll and inspect nodes without the web UI:
+
+```sh
+keepnet-hub node join-token [--name node-a] [--reenroll <node-id>] [--expires-in 1h]
+keepnet-hub node list [--json]
+```
+
+`node join-token` prints one token, `kjt_...`, alone on one line of standard
+output; everything else it says goes to standard error, so `TOKEN=$(keepnet-hub
+node join-token)` captures just the token. The token works once. `--name` fixes
+the new node's name (lowercase letters, digits and dashes; it must be free),
+`--reenroll` replaces the credential of an existing node and keeps its name and
+data, and the two can't be combined. `--expires-in` takes `90s`, `30m`, `2h`,
+`1d` or a plain number of seconds, from `1m` to `7d`; the default is `1h`, the
+same as the web UI. The Activity page records it as done by `cli`.
+
+`node list` prints a table of name, id, status, OS and agent version, or with
+`--json` an array of objects with `id`, `name`, `online`, `revoked`,
+`last_seen_ms` (null if the node never connected), `os`, `arch`, `hostname`,
+`agent_version` and `enrolled_at_ms`. A node is `online` when it isn't revoked
+and the hub saw it in the last 150 seconds (a connected agent is recorded every
+60 seconds), so this comes from the database: it works with the hub stopped, and
+a node that just disconnected can still show as online for a couple of minutes.
+
+Both commands read the same configuration as `serve` (`--config`,
+`KEEPNET_CONFIG`, `KEEPNET_DATA_DIR` and the rest). They work whether or not the
+hub is running, and create the database if it doesn't exist yet. Run them as the
+user the hub runs as, so the database files keep their owner. See
+[Headless enrollment](self-hosting.md#headless-enrollment).
 
 ### Transfers between nodes
 

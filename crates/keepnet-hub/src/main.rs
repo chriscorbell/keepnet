@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use keepnet_hub::{Config, start, user};
+use keepnet_hub::{Config, cli, start, user};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
@@ -28,6 +28,42 @@ enum Command {
     User {
         #[command(subcommand)]
         command: UserCommand,
+    },
+    /// Enroll and inspect nodes without the web UI. Works on the hub's
+    /// database directly, whether or not the hub is running: run it as the
+    /// hub's own user, with the same configuration (--config or the
+    /// KEEPNET_* variables) as `serve`.
+    Node {
+        #[command(subcommand)]
+        command: NodeCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodeCommand {
+    /// Create a join token for one agent and print it, alone on one line, to
+    /// stdout (everything else goes to stderr). The token works once.
+    JoinToken {
+        /// Name the new node (lowercase letters, digits and dashes). Without
+        /// it the node is named after the machine's hostname.
+        #[arg(long, value_name = "NODE_NAME", conflicts_with = "reenroll")]
+        name: Option<String>,
+        /// Replace the credential of an existing node, keeping its name and
+        /// data (use `node list` to find its id).
+        #[arg(long, value_name = "NODE_ID")]
+        reenroll: Option<String>,
+        /// How long the token stays valid: a number with s, m, h or d (like
+        /// 90s, 30m, 2h, 1d), or plain seconds. From 1m to 7d.
+        #[arg(long, value_name = "DURATION", default_value = "1h")]
+        expires_in: String,
+    },
+    /// List the nodes: name, id, status, OS and agent version. "online" is
+    /// inferred from the database (not revoked and seen within the last 150
+    /// seconds), not from a live connection.
+    List {
+        /// Print one JSON array instead of a table.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -91,6 +127,47 @@ fn main() -> Result<()> {
                     "Updated the password for {:?} and signed out {} session(s).",
                     out.username, out.sessions_ended
                 );
+            }
+            Ok(())
+        }
+        Command::Node { command } => runtime.block_on(node_command(&config, command)),
+    }
+}
+
+async fn node_command(config: &Config, command: NodeCommand) -> Result<()> {
+    match command {
+        NodeCommand::JoinToken {
+            name,
+            reenroll,
+            expires_in,
+        } => {
+            let ttl = cli::parse_expires_in(&expires_in)?;
+            let created =
+                cli::create_join_token(config, name.as_deref(), reenroll.as_deref(), Some(ttl))
+                    .await?;
+            // The token is the only thing on stdout, so `$(...)` captures it.
+            println!("{}", created.token);
+            eprintln!(
+                "Join token created; it works once and expires {}.\n\
+                 On the machine to enroll: {}",
+                cli::utc_timestamp(created.expires_at_ms),
+                keepnet_hub::http::admin::join_command(
+                    config.public_base(),
+                    config.public_url_is_loopback_http(),
+                    "<token>",
+                )
+            );
+            Ok(())
+        }
+        NodeCommand::List { json } => {
+            let nodes = cli::list_nodes(config).await?;
+            if json {
+                println!("{}", cli::render_json(&nodes)?);
+            } else {
+                print!("{}", cli::render_table(&nodes, keepnet_hub::util::now_ms()));
+                if nodes.is_empty() {
+                    eprintln!("No nodes are enrolled yet.");
+                }
             }
             Ok(())
         }
