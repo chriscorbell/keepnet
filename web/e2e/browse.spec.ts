@@ -1,5 +1,6 @@
 // M1 flows in a real browser: sign-in screen, sidebar, deep links, keyboard,
-// real download links, the zip link, and the drag-out payload.
+// real download links, the zip link, and the drag-out payload. (clicks.spec.ts has the click,
+// double-click and keyboard behavior in detail.)
 import { expect, test } from "@playwright/test";
 import { E2E_HUB_URL } from "../playwright.config";
 import { NODE_A_DIR, PASSWORD, USER, browseUrl, rawUrl, waitForNodes } from "./helpers";
@@ -26,8 +27,8 @@ test("sign in, browse, navigate and download", async ({ page }) => {
   const dl = await page.request.get((await link.getAttribute("href"))!);
   expect(await dl.text()).toBe("Keepnet test fixture.\n");
 
-  // Folders navigate; reload and back/forward keep the location.
-  await page.locator(`[data-testid="file-row"][data-path="${NODE_A_DIR}/docs/reports"] a`).first().click();
+  // A double-click opens a folder; reload and back/forward keep the location.
+  await page.locator(`[data-testid="file-row"][data-path="${NODE_A_DIR}/docs/reports"] a`).first().dblclick();
   await expect(page).toHaveURL(new RegExp(`${browseUrl("node-a", `${NODE_A_DIR}/docs/reports`)}$`));
   await expect(page.locator(`[data-testid="file-row"][data-path="${NODE_A_DIR}/docs/reports/2024"]`)).toBeVisible();
   await page.reload();

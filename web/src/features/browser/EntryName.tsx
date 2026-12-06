@@ -2,15 +2,18 @@ import { Link2 } from 'lucide-react'
 import type { MouseEvent } from 'react'
 import { browseHref, rawHref } from '../../api/urls'
 import type { FileEntry } from '../../proto/generated'
-import { usePhone } from '../../ui/hooks'
 import { Link } from '../../ui/Link'
-import { recordRecent } from '../library/api'
 import { CategoryIcon } from './icons'
 import { RenameInput } from './RenameInput'
 import { offlineTitle, type EntryRename } from './viewTypes'
 
-/** Clicks with Ctrl, Cmd or Shift are selection gestures, not navigation or downloads. */
-const isSelectionClick = (e: MouseEvent) => e.ctrlKey || e.metaKey || e.shiftKey
+/**
+ * A click on a name never follows its link: the row or tile handles it (a click selects, a
+ * double-click opens, a tap on a phone opens). The link stays for what the browser does with
+ * links: drag-out, middle-click (which fires no click), and "Save link as" or "Copy link" from the
+ * browser's own menu, which Shift+right-click still opens (a plain right-click opens ours).
+ */
+const keepOnRow = (e: MouseEvent) => e.preventDefault()
 
 interface Props {
   node: string
@@ -21,16 +24,14 @@ interface Props {
   iconSize?: number
   /** Set while this entry is being renamed: the name becomes an input. */
   rename?: EntryRename | null
-  /** Select mode: a tap toggles the entry, so the name must not navigate or download. */
-  selecting?: boolean
 }
 
 /**
- * A file's name is a real download link, a folder's name a router link. Both survive
- * "Save link as" and "Open in new tab".
+ * A file's name is a real download link, a folder's name a router link, so both survive
+ * "Save link as", "Open in new tab" and drag-out. A plain click on either only selects (see
+ * keepOnRow).
  */
-export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, rename = null, selecting = false }: Props) {
-  const phone = usePhone()
+export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, rename = null }: Props) {
   const glyph = icon ? <CategoryIcon category={entry.category} size={iconSize} /> : null
   const tail = entry.is_symlink ? (
     <span
@@ -61,9 +62,7 @@ export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, r
           className="entry-name"
           tabIndex={-1}
           draggable={false}
-          onClick={(e) => {
-            if (isSelectionClick(e) || e.detail > 1 || selecting) e.preventDefault()
-          }}
+          onClick={keepOnRow}
         >
           {entry.name}
         </Link>
@@ -107,12 +106,7 @@ export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, r
         href={rawHref(node, entry.path, { download: true })}
         download={entry.name}
         tabIndex={-1}
-        onClick={(e) => {
-          // Selection gestures and the second click of a double-click must not start more downloads.
-          // On a phone a tap opens quick look instead (its header has the download button).
-          if (isSelectionClick(e) || e.detail > 1 || phone || selecting) e.preventDefault()
-          else recordRecent(node, entry.path, 'downloaded')
-        }}
+        onClick={keepOnRow}
       >
         {entry.name}
       </a>

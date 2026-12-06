@@ -764,19 +764,19 @@ describe('drag and drop', () => {
 })
 
 describe('recents', () => {
-  it('records a download started from the folder view (Enter)', async () => {
+  it('records a download started from the folder view (Ctrl/Cmd+Enter)', async () => {
     mockHub()
     mount()
     await screen.findAllByTestId('file-row')
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     press('ArrowDown')
     press('ArrowDown') // a.png
-    press('Enter')
+    press('Enter', { ctrlKey: true })
     expect(h.recordRecent).toHaveBeenCalledWith('node-a', '/data/a.png', 'downloaded')
     click.mockRestore()
   })
 
-  it('records the toolbar download and a click on a file name', async () => {
+  it('records the toolbar download, but not a click on a file name (that only selects)', async () => {
     mockHub()
     mount()
     const list = await screen.findAllByTestId('file-row')
@@ -785,7 +785,7 @@ describe('recents', () => {
     expect(h.recordRecent).toHaveBeenCalledWith('node-a', '/data/b.txt', 'downloaded')
     h.recordRecent.mockClear()
     fireEvent.click(list[2]!.querySelector('a')!)
-    expect(h.recordRecent).toHaveBeenCalledWith('node-a', '/data/b.txt', 'downloaded')
+    expect(h.recordRecent).not.toHaveBeenCalled()
   })
 
   it('does not record folders', async () => {

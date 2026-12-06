@@ -1,11 +1,15 @@
 import {
   ArrowRightLeft,
   CheckSquare,
+  ClipboardPaste,
   Copy,
   Download,
   Eye,
   ExternalLink,
+  FileUp,
   FolderOpen,
+  FolderPlus,
+  FolderUp,
   Pencil,
   Trash2,
   type LucideIcon,
@@ -25,6 +29,16 @@ const ICONS: Record<EntryAction, LucideIcon> = {
   copyTo: Copy,
   moveTo: ArrowRightLeft,
   trash: Trash2,
+  newFolder: FolderPlus,
+  uploadFiles: FileUp,
+  uploadFolder: FolderUp,
+  paste: ClipboardPaste,
+}
+
+/** A point in the window (client coordinates). */
+export interface MenuPoint {
+  x: number
+  y: number
 }
 
 /** Touch screens get a bottom sheet; a mouse gets a small popover under the button. */
@@ -39,36 +53,50 @@ interface Props {
   name: string
   /** The button that opened the menu: the popover sits under it. */
   anchor: HTMLElement | null
+  /** Where a right-click (or the keyboard's menu key) opened it: the popover sits there, never as a sheet. */
+  at?: MenuPoint | null
   items: readonly EntryMenuItem[]
   onSelect: (action: EntryAction) => void
   onClose: () => void
 }
 
 /**
- * The actions menu of one file or folder, opened from its "Actions for …" button. It is rendered
+ * The actions menu of one file or folder, opened from its "Actions for …" button or a right-click
+ * (which also opens it for a selection of several items or the folder itself). It is rendered
  * outside the (virtualized, scrolling) list so rows can come and go under it. On a phone it is a
- * bottom sheet with 44 px rows; with a mouse it is a popover next to the button.
+ * bottom sheet with 44 px rows; with a mouse it is a popover next to the button or the pointer.
  */
-export function EntryMenu({ name, anchor, items, onSelect, onClose }: Props) {
-  const sheet = useSheetMenus()
+export function EntryMenu({ name, anchor, at = null, items, onSelect, onClose }: Props) {
+  const sheet = useSheetMenus() && !at
   const id = useId()
   const list = useRef<HTMLDivElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const [style, setStyle] = useState<CSSProperties | undefined>(undefined)
 
-  // Put the popover under the button, or above it when there is no room, and inside the window.
+  // Put the popover under the button (or at the pointer), or above when there is no room, and
+  // inside the window.
+  const atX = at?.x
+  const atY = at?.y
   useLayoutEffect(() => {
-    if (sheet || !anchor || !panel.current) {
+    if (sheet || !panel.current || (!anchor && atX === undefined)) {
       setStyle(undefined)
       return
     }
-    const rect = anchor.getBoundingClientRect()
     const { offsetWidth: w, offsetHeight: h } = panel.current
+    const fit = (top: number, left: number) => ({
+      top: Math.max(8, Math.min(window.innerHeight - h - 8, top)),
+      left: Math.max(8, Math.min(window.innerWidth - w - 8, left)),
+    })
+    if (atX !== undefined && atY !== undefined) {
+      setStyle(fit(atY + h > window.innerHeight - 8 ? atY - h : atY, atX))
+      return
+    }
+    const rect = anchor!.getBoundingClientRect()
     const below = rect.bottom + 4
     const top = below + h > window.innerHeight - 8 ? Math.max(8, rect.top - h - 4) : below
     const left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.right - w))
     setStyle({ top, left })
-  }, [sheet, anchor, items.length])
+  }, [sheet, anchor, atX, atY, items.length])
 
   // Focus goes into the menu: the first usable item, or the panel itself so keys (Escape) still land here.
   useEffect(() => {
@@ -102,7 +130,15 @@ export function EntryMenu({ name, anchor, items, onSelect, onClose }: Props) {
   }
 
   return createPortal(
-    <div className={`entry-menu-backdrop${sheet ? ' is-sheet' : ''}`} onClick={(e) => e.target === e.currentTarget && close()}>
+    <div
+      className={`entry-menu-backdrop${sheet ? ' is-sheet' : ''}`}
+      onClick={(e) => e.target === e.currentTarget && close()}
+      // A right-click outside closes the menu like a click; inside it, the browser's menu stays away.
+      onContextMenu={(e) => {
+        e.preventDefault()
+        if (e.target === e.currentTarget) close()
+      }}
+    >
       <div ref={panel} className={`entry-menu${sheet ? ' is-sheet' : ''}`} style={style} tabIndex={-1} onKeyDown={onKeyDown}>
         {sheet && (
           <div className="entry-menu-head" id={id}>

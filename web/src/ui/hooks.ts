@@ -25,6 +25,13 @@ export function useMediaQuery(query: string): boolean {
 export const PHONE_QUERY = '(max-width: 767px)'
 export const usePhone = () => useMediaQuery(PHONE_QUERY)
 
+/**
+ * The phone layout or a touch screen: a tap on a file or folder opens it, as in a phone's file
+ * app. Elsewhere (a mouse or trackpad) a click selects and a double-click opens.
+ */
+export const TAP_OPENS_QUERY = `${PHONE_QUERY}, (pointer: coarse)`
+export const useTapOpens = () => useMediaQuery(TAP_OPENS_QUERY)
+
 export function useDocumentTitle(title: string): void {
   useEffect(() => {
     document.title = title

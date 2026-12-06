@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { entryMenuItems } from './entryMenu'
+import { entryMenuItems, folderMenuItems, selectionMenuItems } from './entryMenu'
 import { forcesDownload } from './mime'
 
 const free = { download: null, change: null, copy: null }
@@ -33,6 +33,24 @@ describe('entryMenuItems', () => {
     expect(reason('Copy to…')).toBeNull()
     expect(reason('Rename')).toBe('node-a is offline.')
     expect(entryMenuItems('dir', { download: 'x', change: 'x', copy: null })[0]?.reason).toBeNull()
+  })
+})
+
+describe('selectionMenuItems', () => {
+  it('offers only what applies to several items: a zip, copy, move and trash (no Open, Quick look or Rename)', () => {
+    expect(selectionMenuItems(free).map((i) => i.label)).toEqual(['Download as zip', 'Copy to…', 'Move to…', 'Move to trash'])
+    const items = selectionMenuItems({ download: 'too large', change: 'read-only', copy: null })
+    expect(items.map((i) => i.reason)).toEqual(['too large', null, 'read-only', 'read-only'])
+    expect(items.at(-1)).toMatchObject({ action: 'trash', danger: true })
+  })
+})
+
+describe('folderMenuItems', () => {
+  it('offers New folder and Upload, and Paste only when something was cut or copied', () => {
+    expect(folderMenuItems({ write: null, paste: null }, false).map((i) => i.label)).toEqual(['New folder', 'Upload files…', 'Upload folder…'])
+    const items = folderMenuItems({ write: 'read-only', paste: 'read-only' }, true)
+    expect(items.map((i) => i.label)).toEqual(['New folder', 'Upload files…', 'Upload folder…', 'Paste'])
+    expect(items.every((i) => i.reason === 'read-only')).toBe(true)
   })
 })
 

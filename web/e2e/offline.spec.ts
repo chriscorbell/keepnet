@@ -74,11 +74,11 @@ test("an offline node is browsable from the cached index", async ({ page }) => {
   await expect(download).toHaveAttribute("title", /node-c is offline\. Downloads need the node online\./);
   await expect(marker).toHaveAttribute("draggable", "false");
 
-  // Folder navigation keeps working: archive, then 2023.
-  await page.locator(`${row(`${NODE_C_DIR}/archive`)} a.entry-name`).click();
+  // Folder navigation keeps working (a double-click opens): archive, then 2023.
+  await page.locator(`${row(`${NODE_C_DIR}/archive`)} a.entry-name`).dblclick();
   await expect(page).toHaveURL(new RegExp(`${browseUrl("node-c", `${NODE_C_DIR}/archive`)}$`));
   await expect(page.locator(row(`${NODE_C_DIR}/archive/readme-offline.txt`))).toBeVisible();
-  await page.locator(`${row(`${NODE_C_DIR}/archive/2023`)} a.entry-name`).click();
+  await page.locator(`${row(`${NODE_C_DIR}/archive/2023`)} a.entry-name`).dblclick();
   await expect(page.locator(row(`${NODE_C_DIR}/archive/2023/ledger-2023.csv`))).toBeVisible();
   await expect(page.getByTestId("offline-banner")).toBeVisible();
 

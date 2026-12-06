@@ -160,6 +160,30 @@ test.describe("actions menu", () => {
     await tab.close();
   });
 
+  test("a tap on a name opens it, not a download: a file in quick look, a folder by navigating", async ({ page }) => {
+    const scratch = newScratch(NODE_A_DIR);
+    const file = path.join(scratch, "tap-me.txt");
+    const sub = path.join(scratch, "inner");
+    writeFileSync(file, "tap\n");
+    mkdirSync(sub);
+    const downloads: string[] = [];
+    page.on("download", (d) => downloads.push(d.suggestedFilename()));
+    await openFolder(page, "node-a", scratch);
+
+    // The name is still a real download link (for "Save link as" and drag-out); a tap doesn't follow it.
+    const link = rowFor(page, file).locator("a.entry-name");
+    await expect(link).toHaveAttribute("href", /\/raw\/.*tap-me\.txt\?download=1$/);
+    await link.tap();
+    await expect(page.getByTestId("quicklook-name")).toHaveText("tap-me.txt");
+    await page.getByTestId("quicklook-close").tap();
+    await expect(page.getByTestId("quicklook")).toHaveCount(0);
+
+    await rowFor(page, sub).locator("a.entry-name").tap();
+    await expect(page).toHaveURL(new RegExp(`${browseUrl("node-a", sub)}$`));
+    await page.waitForTimeout(500);
+    expect(downloads).toEqual([]);
+  });
+
   test("downloads a file from its menu", async ({ page }) => {
     const scratch = newScratch(NODE_A_DIR);
     const file = path.join(scratch, "get-me.txt");

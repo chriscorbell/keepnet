@@ -289,7 +289,7 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
               Download as zip
             </span>
           ) : (
-            <a className="tool-link" data-testid="download-zip" href={zip.href} download={zip.name}>
+            <a className="tool-link" data-testid="download-zip" href={zip.href} download={zip.name} title={`Download as zip (${mod}Enter)`}>
               <FileArchive size={16} aria-hidden="true" />
               Download as zip
             </a>
@@ -314,6 +314,7 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
               data-testid="download-file"
               href={rawHref(node, only.path, { download: true })}
               download={only.name}
+              title={`Download (${mod}Enter)`}
               onClick={() => recordRecent(node, only.path, 'downloaded')}
             >
               <Download size={16} aria-hidden="true" />

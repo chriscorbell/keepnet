@@ -1,7 +1,9 @@
 # Previews
 
-Select a file and press Space (or click the eye icon) to open it in quick look,
-and see thumbnails in the grid. The hub makes every preview: it fetches the bytes
+Double-click a file (or select it and press Space or Enter) to open it in quick
+look, and see thumbnails in the grid. A single click only selects; to download,
+use quick look's download button, the toolbar's Download, the file's actions menu
+or Cmd/Ctrl+Enter. The hub makes every preview: it fetches the bytes
 from the agent, converts them with external tools where the browser can't show the
 file itself, and caches the results.
 
@@ -14,7 +16,8 @@ found and what is disabled.
 
 Quick look fills the screen on a phone (up to 767 px wide) and on a touch screen
 turned sideways, and stays above the on-screen keyboard while you edit text. Tap a
-file, or use its actions menu (⋮) and **Quick look**. Everything the keyboard does
+file (a tap opens it on any touch screen), or use its actions menu (⋮) and
+**Quick look**. Everything the keyboard does
 on a desktop has a button: previous, next, close and download in the header, find
 in the text tool bar and in the PDF toolbar, and Save and Discard in the editor's
 save bar. Pinch zooms a PDF and switches an image between fitting the screen and

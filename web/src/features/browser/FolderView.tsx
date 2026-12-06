@@ -17,7 +17,7 @@ import { parentPath } from '../../app/paths'
 import { confirmDiscardEdits, editWithin } from '../../app/unsaved'
 import type { FileEntry, NodeSummary } from '../../proto/generated'
 import { EmptyState } from '../../ui/EmptyState'
-import { usePhone } from '../../ui/hooks'
+import { useMediaQuery, usePhone, useTapOpens } from '../../ui/hooks'
 import { pasteDecision, useClipboard } from '../fileops/clipboard'
 import { endInternalDrag, startInternalDrag } from '../fileops/dnd'
 import { useFolderChanged } from '../fileops/changes'
@@ -27,11 +27,12 @@ import { useFileOps } from '../fileops/useFileOps'
 import { recordRecent } from '../library/api'
 import { useNodeList } from '../nodes/nodes'
 import { QuickLook } from '../preview/QuickLook'
+import { pickUpload } from '../upload/pick'
 import { triggerDownload } from './download'
 import { applyDragPayload, buildDragPayload } from './dragOut'
 import { DestinationPicker } from './DestinationPicker'
-import { entryMenuItems, type EntryAction } from './entryMenu'
-import { EntryMenu } from './EntryMenu'
+import { entryMenuItems, folderMenuItems, selectionMenuItems, type EntryAction } from './entryMenu'
+import { EntryMenu, type MenuPoint } from './EntryMenu'
 import { FileGrid } from './FileGrid'
 import { FileList } from './FileList'
 import { newFolderName, validateName } from './newFolder'
@@ -53,6 +54,15 @@ function isEditable(el: Element | null): boolean {
   if (!(el instanceof HTMLElement)) return false
   return el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
 }
+
+/**
+ * The open actions menu: one entry's (from its "Actions for …" button, which is `anchor`, or a
+ * right-click at `at`), a multi-selection's, or the folder's own (a right-click on empty space).
+ */
+type MenuState =
+  | { kind: 'entry'; entry: FileEntry; anchor: HTMLElement | null; at: MenuPoint | null }
+  | { kind: 'selection'; entries: readonly FileEntry[]; at: MenuPoint }
+  | { kind: 'folder'; at: MenuPoint }
 
 /** The first reason any of `reasons` gives, or null when none does. */
 function firstReason(reasons: Iterable<string | null>): string | null {
@@ -82,10 +92,13 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const [quickLook, setQuickLook] = useState(false)
   /** Select mode: the touch way to pick several entries. Taps toggle, checkboxes show, the selection bar has the actions. */
   const [selectMode, setSelectMode] = useState(false)
-  /** The entry whose actions menu is open, and the button it opened from. */
-  const [menu, setMenu] = useState<{ entry: FileEntry; anchor: HTMLElement } | null>(null)
+  /** The actions menu that is open, if any. */
+  const [menu, setMenu] = useState<MenuState | null>(null)
   const [picker, setPicker] = useState<{ op: 'copy' | 'move'; entries: readonly FileEntry[] } | null>(null)
   const phone = usePhone()
+  const tapOpens = useTapOpens()
+  /** A touch screen: a long press keeps the browser's own behavior, so right-click menus are for a mouse. */
+  const coarse = useMediaQuery('(pointer: coarse)')
   const handle = useRef<ViewHandle>(null)
   const columns = useRef(1)
   const [rename, setRename] = useState<RenameState | null>(null)
@@ -109,17 +122,6 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const setColumns = useCallback((n: number) => {
     columns.current = n
   }, [])
-
-  const open = useCallback(
-    (entry: FileEntry) => {
-      if (entry.kind === 'dir') navigate(browseHref(node, entry.path))
-      else if (entry.kind === 'file' && !disabled) {
-        triggerDownload(rawHref(node, entry.path, { download: true }), entry.name)
-        recordRecent(node, entry.path, 'downloaded')
-      }
-    },
-    [node, disabled],
-  )
 
   // Why changes can't be made: the node (offline, read-only paths) or a cached listing.
   const offlineReason = disabled
@@ -348,7 +350,65 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       case 'trash':
         trashEntries([entry])
         break
+      default:
+        runFolderAction(action)
     }
+  }
+
+  /** The right-click menu of a multi-selection: everything in it acts on all of `items`. */
+  const runSelectionAction = (items: readonly FileEntry[], action: EntryAction) => {
+    if (action === 'download') downloadEntries(items)
+    else if (action === 'copyTo') openPicker('copy', items)
+    else if (action === 'moveTo') openPicker('move', items)
+    else if (action === 'trash') trashEntries(items)
+  }
+
+  /** The folder's own right-click menu. */
+  const runFolderAction = (action: EntryAction) => {
+    if (action === 'newFolder') void newFolder()
+    else if (action === 'uploadFiles') pickUpload('files')
+    else if (action === 'uploadFolder') pickUpload('folder')
+    else if (action === 'paste') paste()
+  }
+
+  /**
+   * Opens the right-click menu for `entry` (or the folder, when there is none) at `at`, the way
+   * Drive does: an entry that isn't selected becomes the selection first; one inside a selection of
+   * several keeps it, and the menu acts on all of them.
+   */
+  const openContextMenu = (entry: FileEntry | undefined, at: MenuPoint) => {
+    if (!entry) {
+      setMenu({ kind: 'folder', at })
+    } else if (sel.selected.has(entry.path) && selection.length > 1) {
+      setMenu({ kind: 'selection', entries: selection, at })
+    } else if (sel.selected.has(entry.path)) {
+      setMenu({ kind: 'entry', entry, anchor: null, at })
+    } else {
+      // Selecting moves the keyboard cursor (and with it the quick look entry): ask about unsaved edits first.
+      guarded(() => {
+        dispatch({ type: 'click', path: entry.path, mode: 'replace' })
+        setMenu({ kind: 'entry', entry, anchor: null, at })
+      })
+    }
+  }
+
+  /**
+   * The ContextMenu key and Shift+F10: the menu of the entry under the cursor, under its row, or of
+   * the selection when there are several and the cursor isn't on one of them (a Ctrl-click that
+   * took an item out leaves the cursor there).
+   */
+  const openContextMenuFromKeyboard = () => {
+    const cursor = sorted[focusIndex]
+    const inSelection = cursor !== undefined && sel.selected.has(cursor.path)
+    const entry = selection.length > 1 && !inSelection ? selection[0] : (cursor ?? (selection.length === 1 ? selection[0] : undefined))
+    const scope = document.querySelector<HTMLElement>('[data-focus-scope="files"]')
+    const el = entry
+      ? [...(scope?.querySelectorAll<HTMLElement>('[data-path]') ?? [])].find((r) => r.dataset.path === entry.path)
+      : undefined
+    const box = (el ?? scope)?.getBoundingClientRect()
+    const at = box ? { x: box.left + 24, y: el ? box.bottom : box.top + 24 } : { x: 24, y: 24 }
+    if (selection.length > 1 && !inSelection) setMenu({ kind: 'selection', entries: selection, at })
+    else openContextMenu(entry, at)
   }
 
   const bulkZip = useMemo(
@@ -365,6 +425,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
 
   /** The entry F2 renames: the one under the keyboard cursor, or a lone selected one. */
   const renameTarget = sorted[focusIndex] ?? (selection.length === 1 ? selection[0] : undefined)
+  /** What Cmd/Ctrl+Enter downloads: the selection, or the entry under the cursor when nothing is selected. */
+  const downloadTargets = selection.length > 0 ? selection : renameTarget ? [renameTarget] : []
 
   const runShortcut = (action: FileShortcut): boolean => {
     switch (action) {
@@ -389,6 +451,10 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       case 'newFolder':
         void newFolder()
         return true
+      case 'download':
+        if (downloadTargets.length === 0) return false
+        downloadEntries(downloadTargets)
+        return true
     }
   }
 
@@ -401,6 +467,26 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       else action()
     },
     [quickLook],
+  )
+
+  /**
+   * Double-click and Enter: a folder opens, a file opens in quick look (Cmd/Ctrl+Enter, the
+   * toolbar, the actions menu and quick look's header download it).
+   */
+  const open = useCallback(
+    (entry: FileEntry) => {
+      if (entry.kind === 'dir') navigate(browseHref(node, entry.path))
+      else if (entry.kind === 'file') {
+        guarded(() => {
+          // Quick look shows the keyboard cursor. A file that already has it keeps the selection
+          // it is part of; any other file becomes the selection. (Read from the state update, so
+          // this callback, which every row gets, doesn't change with each cursor move.)
+          setSel((s) => (s.focus === entry.path ? s : reduceSelection(s, { type: 'click', path: entry.path, mode: 'replace' }, order)))
+          setQuickLook(true)
+        })
+      }
+    },
+    [node, guarded, order],
   )
 
   const closeQuickLook = useCallback(() => {
@@ -422,19 +508,20 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const onEntryClick = useCallback(
     (e: MouseEvent, entry: FileEntry) => {
       const mode = clickMode(e, selectMode)
-      const onLink = e.target instanceof Element && e.target.closest('a') !== null
       guarded(() => {
-        // Phones have no double-click: tapping a folder opens it (its name link navigates by itself).
-        if (phone && !selectMode && mode === 'replace' && entry.kind === 'dir') {
-          if (!onLink) navigate(browseHref(node, entry.path))
+        // With a mouse a click only selects, wherever it lands (the name's link never follows a
+        // plain click), and a double-click opens. On a phone or touch screen a tap opens instead,
+        // as in a phone's file app: a folder navigates...
+        if (tapOpens && !selectMode && mode === 'replace' && entry.kind === 'dir') {
+          navigate(browseHref(node, entry.path))
           return
         }
         dispatch({ type: 'click', path: entry.path, mode })
-        // Phones have no Space key: tapping a file previews it.
-        if (phone && !selectMode && mode === 'replace' && entry.kind === 'file') setQuickLook(true)
+        // ...and a file opens in quick look (its header has the download button).
+        if (tapOpens && !selectMode && mode === 'replace' && entry.kind === 'file') setQuickLook(true)
       })
     },
-    [dispatch, phone, guarded, selectMode, node],
+    [dispatch, tapOpens, guarded, selectMode, node],
   )
 
   const onEntryDragStart = useCallback(
@@ -473,6 +560,12 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     if (isEditable(target) || target?.closest('[role="dialog"], [role="menu"]')) return
     const inScope = target === null || target === document.body || target.closest('[data-focus-scope="files"]') !== null
     const plain = !e.ctrlKey && !e.metaKey && !e.altKey
+
+    if (inScope && (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey && plain))) {
+      e.preventDefault()
+      openContextMenuFromKeyboard()
+      return
+    }
 
     const action = inScope ? fileShortcut(e, isApplePlatform()) : null
     // A held key repeats: acting again would trash whatever is selected by then, or paste twice.
@@ -519,11 +612,14 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     } else if (e.key === 'Enter' && plain && inScope) {
       // Links and buttons outside the list (toolbar, breadcrumb) keep their own Enter. Inside it, an
       // element still holding focus is one the user just tabbed to or clicked (navigation keys move
-      // focus back to the list), so it keeps Enter too.
-      if (target?.closest('a, button, summary')) return
+      // focus back to the list), so it keeps Enter too. A name is the exception: a click on it
+      // leaves focus on its link, and Enter there opens the entry like Enter on the list.
+      if (target?.closest('a:not(.entry-name), button, summary')) return
       const entry = sorted[focusIndex] ?? (selection.length === 1 ? selection[0] : undefined)
       if (entry) {
         e.preventDefault()
+        const scope = target?.closest<HTMLElement>('[data-focus-scope="files"]')
+        if (scope && document.activeElement !== scope) scope.focus({ preventScroll: true })
         open(entry)
       }
     } else if (e.key === ' ' && inScope && target?.closest('button') === null) {
@@ -543,7 +639,35 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     return () => window.removeEventListener('keydown', handler)
   }, [])
 
-  const onEntryMenu = useCallback((entry: FileEntry, anchor: HTMLElement) => setMenu({ entry, anchor }), [])
+  // A right-click in the list or grid opens the actions menu at the pointer: an entry's (see
+  // openContextMenu) or, on empty space, the folder's. Shift+right-click keeps the browser's own
+  // menu ("Save link as", "Copy link"), and so do touch screens (a long press) and text fields.
+  const onContextMenu = useEffectEvent((e: globalThis.MouseEvent) => {
+    if (e.defaultPrevented || e.shiftKey || coarse) return
+    const target = e.target instanceof Element ? e.target : null
+    if (!target?.closest('.folder-body') || target.closest('input, textarea, [data-testid="quicklook"], [role="dialog"]')) return
+    e.preventDefault()
+    // The keyboard's menu key already opened the menu (and may still fire this event). The column
+    // headers aren't the folder's empty space.
+    if (menu || target.closest('.list-head')) return
+    const el = target.closest<HTMLElement>('[data-testid="file-row"], [data-testid="file-tile"]')
+    const entry = el ? sorted.find((x) => x.path === el.dataset.path) : undefined
+    // The right-click just blurred this entry's rename field, which is committing the new name:
+    // a menu now would act on the old one.
+    if (entry && rename?.path === entry.path) return
+    openContextMenu(entry, { x: e.clientX, y: e.clientY })
+  })
+
+  useEffect(() => {
+    const handler = (e: globalThis.MouseEvent) => onContextMenu(e)
+    window.addEventListener('contextmenu', handler)
+    return () => window.removeEventListener('contextmenu', handler)
+  }, [])
+
+  const onEntryMenu = useCallback(
+    (entry: FileEntry, anchor: HTMLElement) => setMenu({ kind: 'entry', entry, anchor, at: null }),
+    [],
+  )
 
   const changeView = (mode: ViewMode) => {
     setView(mode)
@@ -569,7 +693,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     onRenameCancel: cancelRename,
     selectMode,
     onEntryMenu,
-    menuPath: menu?.entry.path ?? null,
+    menuPath: menu?.kind === 'entry' && menu.anchor ? menu.entry.path : null,
     ref: handle,
   }
 
@@ -645,10 +769,11 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
           onCancel={exitSelectMode}
         />
       )}
-      {menu && (
+      {menu?.kind === 'entry' && (
         <EntryMenu
           name={menu.entry.name}
           anchor={menu.anchor}
+          at={menu.at}
           items={entryMenuItems(
             menu.entry.kind,
             {
@@ -659,6 +784,37 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
             menu.entry.name,
           )}
           onSelect={(action) => runEntryAction(menu.entry, action)}
+          onClose={() => setMenu(null)}
+        />
+      )}
+      {menu?.kind === 'selection' && (
+        <EntryMenu
+          name={`${menu.entries.length} items`}
+          anchor={null}
+          at={menu.at}
+          items={selectionMenuItems({
+            download: disabled
+              ? offlineTitle(node)
+              : planZip(node, menu.entries, { path, total: entries.length }).ok
+                ? null
+                : ZIP_TOO_LARGE_TITLE,
+            change: firstReason(menu.entries.map(entryReason)),
+            copy: offlineReason,
+          })}
+          onSelect={(action) => runSelectionAction(menu.entries, action)}
+          onClose={() => setMenu(null)}
+        />
+      )}
+      {menu?.kind === 'folder' && (
+        <EntryMenu
+          name="this folder"
+          anchor={null}
+          at={menu.at}
+          items={folderMenuItems(
+            { write: writeReason, paste: clipboard.clip ? (writeReason ?? (decision.ok ? null : decision.reason)) : null },
+            clipboard.clip !== null,
+          )}
+          onSelect={runFolderAction}
           onClose={() => setMenu(null)}
         />
       )}

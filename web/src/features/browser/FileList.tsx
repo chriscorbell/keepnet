@@ -51,8 +51,9 @@ const Row = memo(function Row(p: RowProps) {
       draggable={entry.kind !== 'other' && !p.disabled && !renaming}
       onClick={(e) => p.onEntryClick(e, entry)}
       onDoubleClick={(e) => {
-        // In select mode two quick taps are two toggles, not an "open".
-        if (!p.selectMode && !(e.target as HTMLElement).closest('a, input')) p.onEntryOpen(entry)
+        // In select mode two quick taps are two toggles, not an "open". A double-click in the
+        // rename field selects a word there.
+        if (!p.selectMode && !(e.target as HTMLElement).closest('input')) p.onEntryOpen(entry)
       }}
       onDragStart={(e) => p.onEntryDragStart(e, entry)}
       onDragEnd={p.onEntryDragEnd}
@@ -60,7 +61,7 @@ const Row = memo(function Row(p: RowProps) {
     >
       <div role="gridcell" className={`cell cell-name${renaming ? ' is-renaming' : ''}`}>
         {p.selectMode && <SelectCheck selected={p.selected} />}
-        <EntryName node={p.node} entry={entry} disabled={p.disabled} selecting={p.selectMode} rename={renaming} />
+        <EntryName node={p.node} entry={entry} disabled={p.disabled} rename={renaming} />
       </div>
       <div role="gridcell" className="cell cell-size">
         {entry.kind === 'dir' ? '—' : formatSize(entry.size)}

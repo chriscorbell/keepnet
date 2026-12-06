@@ -95,7 +95,7 @@ async function capabilities(page: Page): Promise<Caps> {
 const row = (page: Page, p: string) => page.locator(`[data-testid="file-row"][data-path="${p}"]`);
 const quickName = (page: Page) => page.getByTestId("quicklook-name");
 
-/** Selects a row without touching its name link (a plain click on the link would start a download). */
+/** Selects a row (a click selects anywhere on it; the name would do too). */
 async function selectRow(page: Page, p: string) {
   await row(page, p).locator(".cell-kind").click();
 }

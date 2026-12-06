@@ -8,6 +8,8 @@ import { BrowserPage } from './BrowserPage'
 import { entry, folder } from './testData'
 
 // The touch paths: the "Actions for …" menu, select mode with its bar, and the Copy to / Move to picker.
+// Also what a click, a double-click and a tap on an entry do (Drive-style: a click selects, a
+// double-click opens, a tap on a phone or touch screen opens).
 const h = vi.hoisted(() => ({
   ops: { paste: vi.fn(), transfer: vi.fn(), trash: vi.fn(), mkdir: vi.fn(), rename: vi.fn() },
   notices: { error: vi.fn(), info: vi.fn() },
@@ -372,10 +374,13 @@ describe('select mode', () => {
     mount()
     await screen.findAllByTestId('file-row')
     fireEvent.doubleClick(rowFor('b.txt').querySelector('.cell-size')!)
-    expect(click).toHaveBeenCalledTimes(1)
+    expect((await screen.findByRole('dialog', { name: 'Quick look' })).textContent).toBe('b.txt')
+    act(() => void fireEvent.keyDown(document.body, { key: 'Escape' }))
+    expect(screen.queryByRole('dialog', { name: 'Quick look' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Select' }))
     fireEvent.doubleClick(rowFor('b.txt').querySelector('.cell-size')!)
-    expect(click).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('dialog', { name: 'Quick look' })).toBeNull()
+    expect(click).not.toHaveBeenCalled()
     click.mockRestore()
   })
 
@@ -545,5 +550,379 @@ describe('Copy to and Move to', () => {
     fireEvent.click(within(d).getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByRole('dialog', { name: 'Move to' })).toBeNull()
     expect(h.ops.transfer).not.toHaveBeenCalled()
+  })
+})
+
+describe('clicks with a mouse', () => {
+  const rowFor = (name: string) => screen.getAllByTestId('file-row').find((r) => r.getAttribute('data-path') === `/data/${name}`)!
+  const nameOf = (name: string) => rowFor(name).querySelector<HTMLAnchorElement>('a.entry-name')!
+  const selectedPaths = () =>
+    screen
+      .getAllByTestId('file-row')
+      .filter((r) => r.getAttribute('aria-selected') === 'true')
+      .map((r) => r.getAttribute('data-path'))
+  const quickLook = () => screen.queryByRole('dialog', { name: 'Quick look' })
+  /** Spies on the anchor clicks triggerDownload makes, and keeps the hrefs it was asked to fetch. */
+  const spyDownloads = () => {
+    const hrefs: string[] = []
+    const spy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      hrefs.push(this.getAttribute('href') ?? '')
+    })
+    return { hrefs, restore: () => spy.mockRestore() }
+  }
+
+  it("a click on a file's name selects it and does not follow the download link", async () => {
+    const dl = spyDownloads()
+    mount()
+    await screen.findAllByTestId('file-row')
+    const link = nameOf('b.txt')
+    // The link is still there for "Save link as", "Copy link" and drag-out.
+    expect(link.getAttribute('href')).toBe('/api/v1/nodes/node-a/raw/data/b.txt?download=1')
+    expect(link.hasAttribute('download')).toBe(true)
+    // fireEvent returns false when the default action (following the link) was prevented.
+    expect(fireEvent.click(link)).toBe(false)
+    expect(selectedPaths()).toEqual(['/data/b.txt'])
+    expect(quickLook()).toBeNull()
+    expect(dl.hrefs).toEqual([])
+    expect(h.recordRecent).not.toHaveBeenCalled()
+    dl.restore()
+  })
+
+  it("a click on a folder's name selects it and stays in this folder", async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    const link = nameOf('docs')
+    expect(link.getAttribute('href')).toBe('/n/node-a/data/docs')
+    expect(fireEvent.click(link)).toBe(false)
+    expect(selectedPaths()).toEqual(['/data/docs'])
+    expect(window.location.pathname).toBe('/n/node-a/data')
+  })
+
+  it('Ctrl/Cmd-click toggles and Shift-click selects a range, on names and rows alike', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    // Sorted by name, folders first: docs, a.png, b.txt.
+    fireEvent.click(nameOf('docs'))
+    fireEvent.click(nameOf('b.txt'), { ctrlKey: true })
+    expect(selectedPaths()).toEqual(['/data/docs', '/data/b.txt'])
+    fireEvent.click(rowFor('docs').querySelector('.cell-size')!, { metaKey: true })
+    expect(selectedPaths()).toEqual(['/data/b.txt'])
+    fireEvent.click(nameOf('docs'))
+    fireEvent.click(nameOf('b.txt'), { shiftKey: true })
+    expect(selectedPaths()).toEqual(['/data/docs', '/data/a.png', '/data/b.txt'])
+    expect(window.location.pathname).toBe('/n/node-a/data')
+  })
+
+  it('a double-click on a file, on its name too, opens quick look and downloads nothing', async () => {
+    const dl = spyDownloads()
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(nameOf('b.txt'))
+    fireEvent.click(nameOf('b.txt'), { detail: 2 })
+    fireEvent.doubleClick(nameOf('b.txt'))
+    expect(quickLook()?.textContent).toBe('b.txt')
+    expect(selectedPaths()).toEqual(['/data/b.txt'])
+    expect(dl.hrefs).toEqual([])
+    dl.restore()
+  })
+
+  it('a double-click on a folder, on its name too, opens it', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(nameOf('docs'))
+    fireEvent.doubleClick(nameOf('docs'))
+    expect(window.location.pathname).toBe('/n/node-a/data/docs')
+  })
+
+  it('a double-click in a selection opens that file and keeps the selection', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(nameOf('a.png'))
+    fireEvent.click(nameOf('b.txt'), { ctrlKey: true })
+    fireEvent.doubleClick(nameOf('b.txt'))
+    expect(quickLook()?.textContent).toBe('b.txt')
+    expect(selectedPaths()).toEqual(['/data/a.png', '/data/b.txt'])
+  })
+
+  it('Enter on a file opens quick look, like a double-click; Enter on a folder opens it', async () => {
+    const dl = spyDownloads()
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(rowFor('b.txt'))
+    act(() => void fireEvent.keyDown(document.body, { key: 'Enter' }))
+    expect(quickLook()?.textContent).toBe('b.txt')
+    expect(dl.hrefs).toEqual([])
+    act(() => void fireEvent.keyDown(document.body, { key: 'Escape' }))
+    expect(quickLook()).toBeNull()
+    fireEvent.click(rowFor('docs'))
+    act(() => void fireEvent.keyDown(document.body, { key: 'Enter' }))
+    expect(window.location.pathname).toBe('/n/node-a/data/docs')
+    dl.restore()
+  })
+
+  it('Enter right after a click on a name, which leaves focus on its link, still opens quick look', async () => {
+    const dl = spyDownloads()
+    mount()
+    await screen.findAllByTestId('file-row')
+    const link = nameOf('b.txt')
+    link.focus()
+    fireEvent.click(link)
+    act(() => void fireEvent.keyDown(link, { key: 'Enter' }))
+    expect(quickLook()?.textContent).toBe('b.txt')
+    expect(document.activeElement).toBe(screen.getByRole('grid', { name: 'Files' }))
+    expect(dl.hrefs).toEqual([])
+    dl.restore()
+  })
+
+  it('Space toggles quick look', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(nameOf('b.txt'))
+    act(() => void fireEvent.keyDown(document.body, { key: ' ' }))
+    expect(quickLook()?.textContent).toBe('b.txt')
+    act(() => void fireEvent.keyDown(document.body, { key: ' ' }))
+    expect(quickLook()).toBeNull()
+  })
+
+  it('Ctrl/Cmd+Enter downloads the file, and a folder or several items as a zip', async () => {
+    const dl = spyDownloads()
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(rowFor('b.txt'))
+    act(() => void fireEvent.keyDown(document.body, { key: 'Enter', ctrlKey: true }))
+    expect(dl.hrefs).toEqual(['/api/v1/nodes/node-a/raw/data/b.txt?download=1'])
+    expect(h.recordRecent).toHaveBeenCalledWith('node-a', '/data/b.txt', 'downloaded')
+    expect(quickLook()).toBeNull()
+    fireEvent.click(rowFor('a.png'), { metaKey: true })
+    act(() => void fireEvent.keyDown(document.body, { key: 'Enter', metaKey: true }))
+    expect(dl.hrefs).toHaveLength(2)
+    expect(dl.hrefs[1]).toMatch(/^\/api\/v1\/nodes\/node-a\/zip\?/)
+    dl.restore()
+  })
+
+  it('the toolbar Download names its shortcut', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(nameOf('b.txt'))
+    expect(screen.getByTestId('download-file').getAttribute('title')).toMatch(/^Download \((⌘|Ctrl\+)Enter\)$/)
+  })
+
+  it('the same in the grid: a click on a name selects, a double-click opens', async () => {
+    window.localStorage.setItem('keepnet:view:node-a:/data', 'grid')
+    const dl = spyDownloads()
+    mount()
+    const tiles = await screen.findAllByTestId('file-tile')
+    const tile = (name: string) => tiles.find((t) => t.getAttribute('data-path') === `/data/${name}`)!
+    const link = tile('b.txt').querySelector('a.entry-name')!
+    expect(fireEvent.click(link)).toBe(false)
+    expect(tile('b.txt').getAttribute('aria-selected')).toBe('true')
+    expect(quickLook()).toBeNull()
+    fireEvent.doubleClick(link)
+    expect(quickLook()?.textContent).toBe('b.txt')
+    act(() => void fireEvent.keyDown(document.body, { key: 'Escape' }))
+    fireEvent.click(tile('docs').querySelector('a.entry-name')!)
+    expect(window.location.pathname).toBe('/n/node-a/data')
+    fireEvent.doubleClick(tile('docs').querySelector('a.entry-name')!)
+    expect(window.location.pathname).toBe('/n/node-a/data/docs')
+    expect(dl.hrefs).toEqual([])
+    dl.restore()
+  })
+})
+
+describe('taps on a touch screen', () => {
+  const rowFor = (name: string) => screen.getAllByTestId('file-row').find((r) => r.getAttribute('data-path') === `/data/${name}`)!
+
+  it('on a phone, a tap on a name opens: a folder navigates, a file opens quick look', async () => {
+    setPhone(true)
+    mount()
+    await screen.findAllByTestId('file-row')
+    expect(fireEvent.click(rowFor('b.txt').querySelector('a.entry-name')!)).toBe(false)
+    expect((await screen.findByRole('dialog', { name: 'Quick look' })).textContent).toBe('b.txt')
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Quick look' })).toBeNull())
+    fireEvent.click(rowFor('docs').querySelector('a.entry-name')!)
+    expect(window.location.pathname).toBe('/n/node-a/data/docs')
+  })
+
+  it('a wide touch screen (pointer: coarse, no phone layout) opens on a tap too', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('pointer: coarse'),
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }))
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(rowFor('b.txt'))
+    expect((await screen.findByRole('dialog', { name: 'Quick look' })).textContent).toBe('b.txt')
+  })
+})
+
+describe('the right-click menu', () => {
+  const rowFor = (name: string) => screen.getAllByTestId('file-row').find((r) => r.getAttribute('data-path') === `/data/${name}`)!
+  const selectedPaths = () =>
+    screen
+      .getAllByTestId('file-row')
+      .filter((r) => r.getAttribute('aria-selected') === 'true')
+      .map((r) => r.getAttribute('data-path'))
+  const labels = (menu: HTMLElement) => within(menu).getAllByRole('menuitem').map((m) => m.getAttribute('aria-label'))
+  const rightClick = (el: Element, init: MouseEventInit = {}) => fireEvent.contextMenu(el, { clientX: 300, clientY: 200, ...init })
+
+  it('on a file that is not selected: selects just it and opens its actions menu at the pointer', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(rowFor('docs'))
+    // false: the browser's own menu was prevented.
+    expect(rightClick(rowFor('b.txt').querySelector('a.entry-name')!)).toBe(false)
+    const menu = await screen.findByRole('menu', { name: 'Actions for b.txt' })
+    expect(labels(menu)).toEqual(['Open', 'Quick look', 'Download', 'Select', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(selectedPaths()).toEqual(['/data/b.txt'])
+    // A popover at the pointer, not a sheet.
+    expect(document.querySelector('.entry-menu')?.classList.contains('is-sheet')).toBe(false)
+    expect((document.querySelector('.entry-menu') as HTMLElement).style.top).not.toBe('')
+    fireEvent.click(item(menu, 'Move to trash'))
+    expect(h.ops.trash).toHaveBeenCalledWith('node-a', [expect.objectContaining({ path: '/data/b.txt' })])
+  })
+
+  it('on a folder: its menu, and Open goes in', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    rightClick(rowFor('docs').querySelector('.cell-size')!)
+    const menu = await screen.findByRole('menu', { name: 'Actions for docs' })
+    expect(labels(menu)[0]).toBe('Open')
+    expect(labels(menu)).not.toContain('Quick look')
+    fireEvent.click(item(menu, 'Open'))
+    expect(window.location.pathname).toBe('/n/node-a/data/docs')
+  })
+
+  it('inside a selection of several: keeps it, and the menu acts on all of them', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(rowFor('a.png'))
+    fireEvent.click(rowFor('b.txt'), { ctrlKey: true })
+    rightClick(rowFor('b.txt'))
+    const menu = await screen.findByRole('menu', { name: 'Actions for 2 items' })
+    expect(labels(menu)).toEqual(['Download as zip', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(selectedPaths()).toEqual(['/data/a.png', '/data/b.txt'])
+    fireEvent.click(item(menu, 'Move to trash'))
+    expect(h.ops.trash).toHaveBeenCalledWith('node-a', [
+      expect.objectContaining({ path: '/data/a.png' }),
+      expect.objectContaining({ path: '/data/b.txt' }),
+    ])
+  })
+
+  it('outside the selection: the clicked entry becomes the selection', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(rowFor('a.png'))
+    fireEvent.click(rowFor('b.txt'), { ctrlKey: true })
+    rightClick(rowFor('docs'))
+    await screen.findByRole('menu', { name: 'Actions for docs' })
+    expect(selectedPaths()).toEqual(['/data/docs'])
+  })
+
+  it("on empty space: the folder's menu, with Paste once something was copied", async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    rightClick(screen.getByTestId('file-list'))
+    let menu = await screen.findByRole('menu', { name: 'Actions for this folder' })
+    expect(labels(menu)).toEqual(['New folder', 'Upload files…', 'Upload folder…'])
+    fireEvent.click(item(menu, 'New folder'))
+    await waitFor(() => expect(h.ops.mkdir).toHaveBeenCalledWith('node-a', '/data', expect.any(String)))
+
+    fireEvent.click(rowFor('b.txt'))
+    act(() => void fireEvent.keyDown(document.body, { key: 'c', ctrlKey: true }))
+    rightClick(screen.getByTestId('file-list'))
+    menu = await screen.findByRole('menu', { name: 'Actions for this folder' })
+    expect(labels(menu)).toContain('Paste')
+  })
+
+  it("Shift+right-click keeps the browser's own menu", async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    expect(rightClick(rowFor('b.txt').querySelector('a.entry-name')!, { shiftKey: true })).toBe(true)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(rightClick(screen.getByTestId('file-list'), { shiftKey: true })).toBe(true)
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('a right-click outside the menu closes it; a click outside too', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    rightClick(rowFor('b.txt'))
+    await screen.findByRole('menu', { name: 'Actions for b.txt' })
+    expect(rightClick(document.querySelector('.entry-menu-backdrop')!)).toBe(false)
+    expect(screen.queryByRole('menu')).toBeNull()
+    rightClick(rowFor('b.txt'))
+    await screen.findByRole('menu', { name: 'Actions for b.txt' })
+    fireEvent.click(document.querySelector('.entry-menu-backdrop')!)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole('grid', { name: 'Files' }))
+  })
+
+  it('the ContextMenu key and Shift+F10 open it for the entry under the cursor; Escape closes it', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(rowFor('b.txt'))
+    act(() => void fireEvent.keyDown(document.body, { key: 'ContextMenu' }))
+    await screen.findByRole('menu', { name: 'Actions for b.txt' })
+    act(() => void fireEvent.keyDown(document.activeElement!, { key: 'Escape' }))
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole('grid', { name: 'Files' }))
+
+    act(() => void fireEvent.keyDown(document.body, { key: 'F10', shiftKey: true }))
+    await screen.findByRole('menu', { name: 'Actions for b.txt' })
+    act(() => void fireEvent.keyDown(document.activeElement!, { key: 'Escape' }))
+
+    fireEvent.click(rowFor('a.png'), { ctrlKey: true })
+    act(() => void fireEvent.keyDown(document.body, { key: 'ContextMenu' }))
+    await screen.findByRole('menu', { name: 'Actions for 2 items' })
+  })
+
+  it("the menu key keeps a selection of several when the cursor was just toggled out of it", async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(rowFor('docs'))
+    fireEvent.click(rowFor('a.png'), { ctrlKey: true })
+    fireEvent.click(rowFor('b.txt'), { ctrlKey: true })
+    fireEvent.click(rowFor('b.txt'), { ctrlKey: true })
+    act(() => void fireEvent.keyDown(document.body, { key: 'ContextMenu' }))
+    await screen.findByRole('menu', { name: 'Actions for 2 items' })
+    expect(selectedPaths()).toEqual(['/data/docs', '/data/a.png'])
+  })
+
+  it('a right-click on a column header opens nothing', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    rightClick(screen.getByRole('button', { name: 'Name' }))
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('a right-click on an already selected file does not ask about unsaved edits', async () => {
+    mount()
+    await screen.findAllByTestId('file-row')
+    fireEvent.click(rowFor('b.txt'))
+    act(() => void fireEvent.keyDown(document.body, { key: ' ' }))
+    await screen.findByRole('dialog', { name: 'Quick look' })
+    h.guard.mockClear()
+    rightClick(rowFor('b.txt'))
+    await screen.findByRole('menu', { name: 'Actions for b.txt' })
+    expect(h.guard).not.toHaveBeenCalled()
+  })
+
+  it('the same in the grid', async () => {
+    window.localStorage.setItem('keepnet:view:node-a:/data', 'grid')
+    mount()
+    const tiles = await screen.findAllByTestId('file-tile')
+    rightClick(tiles.find((t) => t.getAttribute('data-path') === '/data/b.txt')!.querySelector('.tile-meta')!)
+    await screen.findByRole('menu', { name: 'Actions for b.txt' })
+  })
+
+  it('touch screens keep their long press: no menu', async () => {
+    setPhone(true)
+    mount()
+    await screen.findAllByTestId('file-row')
+    expect(rightClick(rowFor('b.txt'))).toBe(true)
+    expect(screen.queryByRole('menu')).toBeNull()
   })
 })

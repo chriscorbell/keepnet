@@ -26,6 +26,14 @@ describe('fileShortcut', () => {
     }
   })
 
+  it('maps Cmd/Ctrl+Enter to download, and leaves a plain or shifted Enter to the list', () => {
+    expect(fileShortcut(k('Enter', { ctrlKey: true }), false)).toBe('download')
+    expect(fileShortcut(k('Enter', { metaKey: true }), true)).toBe('download')
+    expect(fileShortcut(k('Enter'), false)).toBeNull()
+    expect(fileShortcut(k('Enter', { ctrlKey: true, shiftKey: true }), false)).toBeNull()
+    expect(fileShortcut(k('Enter', { ctrlKey: true, altKey: true }), false)).toBeNull()
+  })
+
   it('treats Cmd+Backspace as trash on macOS only', () => {
     expect(fileShortcut(k('Backspace', { metaKey: true }), true)).toBe('trash')
     expect(fileShortcut(k('Backspace', { metaKey: true }), false)).toBeNull()

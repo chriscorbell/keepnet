@@ -38,7 +38,12 @@ phones, Macs and Windows machines. Working today:
   logins, CSRF protection)
 - Node list with online status, last-seen time and disk usage per volume
 - Browsing any folder on an online node, with a virtualized list and grid that
-  handle 100,000-entry folders
+  handle 100,000-entry folders. Clicks work like Google Drive: a click selects
+  (Cmd/Ctrl-click and Shift-click add to it), a double-click or Enter opens a folder
+  or shows a file in quick look, and Cmd/Ctrl+Enter, the toolbar's Download or the
+  actions menu downloads. A right-click (or the menu key, or Shift+F10) opens the
+  actions menu for the item or the whole selection, or on empty space the folder's
+  menu (new folder, upload, paste); Shift+right-click keeps the browser's own menu
 - Downloads relayed through the hub with full HTTP Range support (video seeking
   works), and folders or multi-selections as zips streamed on the fly
 - Drag-out to the desktop in Chrome-family browsers (one file, or a selection as a
@@ -49,13 +54,13 @@ phones, Macs and Windows machines. Working today:
 - Search across every node (Cmd/Ctrl+K), ranked by exact name, prefix, substring
   and path, with node, kind, size and date filters
 - Browsing offline nodes from the index, clearly marked as cached
-- Previews (press Space on a file): thumbnails in the grid (BMP included); images
-  including HEIC, camera RAW, TIFF and PSD; video and audio, played directly when
-  the browser can and otherwise transcoded on demand to HLS (with hardware encoding
-  where available), which plays and seeks in Safari and on iPhone as well; PDF
-  with find and zoom; Word, Excel, PowerPoint and OpenDocument files (through
-  LibreOffice); and text, code and sanitized Markdown. See
-  [docs/previews.md](docs/previews.md)
+- Previews (double-click a file, or press Space): thumbnails in the grid (BMP
+  included); images including HEIC, camera RAW, TIFF and PSD; video and audio,
+  played directly when the browser can and otherwise transcoded on demand to HLS
+  (with hardware encoding where available), which plays and seeks in Safari and
+  on iPhone as well; PDF with find and zoom; Word, Excel, PowerPoint and
+  OpenDocument files (through LibreOffice); and text, code and sanitized Markdown.
+  See [docs/previews.md](docs/previews.md)
 - File management: upload files or whole folders by dropping them anywhere on the
   window or with the Upload button (resumable, with a transfer panel showing
   progress, speed and time left); new folder, inline rename (F2), cut, copy and
@@ -85,10 +90,11 @@ phones, Macs and Windows machines. Working today:
 - Phones (M6): under 768 px wide the layout is one column with a sidebar drawer,
   full-screen search and quick look, bottom-sheet dialogs and transfer panel, 44 px
   touch targets and room for the notch and home indicator. Everything the desktop
-  does with the keyboard, hover or drag has a touch path: an actions menu on every
-  file and folder (open, quick look, download, rename, copy or move to any node, move
-  to the trash), a select mode for several items, and Upload opens the phone's
-  picker
+  does with the keyboard, hover or drag has a touch path: a tap opens a folder or
+  shows a file in quick look (on any touch screen, not only phones), an actions
+  menu on every file and folder (open, quick look, download, rename, copy or move
+  to any node, move to the trash), a select mode for several items, and Upload
+  opens the phone's picker
 - Robustness (M6): hidden partial files that no upload or copy will come back for
   are cleaned up safely (the agent only removes partials it journaled itself, after
   a grace period, and gives back an item a crash left parked mid-move); the hub
