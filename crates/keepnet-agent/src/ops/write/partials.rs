@@ -48,9 +48,15 @@
 //! **A journal from a newer agent is kept, not interpreted.** A line this
 //! agent can't read (an owner kind or an operation added later) is not
 //! discarded: it is carried through every rewrite untouched, so it never
-//! turns into a deletion and an agent upgraded again later still sees it. A
-//! torn last line (not JSON) is dropped. An *older* agent that reads a `held`
-//! line skips it and so never removes the item (it only forgets the entry).
+//! turns into a deletion and an agent upgraded again later still sees it. An
+//! unreadable line never removes a readable `held` entry for the same path
+//! (both are kept). A torn last line (not JSON) is dropped, and a torn line
+//! never swallows the line after it: when the file doesn't end in a newline
+//! (or a write failed), the next append starts on a new line. An *older* agent
+//! that reads a `held` line it doesn't know drops it at its first compaction,
+//! so it forgets the entry (the item itself is never removed, but it is no
+//! longer recovered if it was staged then). Don't run an older agent on a
+//! state folder with a staged item.
 //!
 //! **Upload and receive partials go when no job owns them.** The hub sends
 //! the ids it still considers live on this node ([`sweep`], request
@@ -222,6 +228,10 @@ struct Inner {
     /// Whether the file may be rewritten from what is in memory (not after a
     /// read that failed: the file holds entries this process never saw).
     rewrite: bool,
+    /// Whether the file may end in a partial line (a write failed, or the
+    /// file didn't end in a newline when it was opened): the next append
+    /// starts on a fresh line so it can't be glued onto the fragment.
+    torn: bool,
 }
 
 /// What a sweep did.
@@ -311,7 +321,14 @@ impl PartialJournal {
                             // From a newer format: keep it as it is. A torn
                             // last line (not JSON) is dropped.
                             if let Some(key) = unreadable_line_key(line) {
-                                entries.remove(&key);
+                                // Never drop a held item's entry for it: the
+                                // item is the user's data, so both are kept.
+                                if !entries
+                                    .get(&key)
+                                    .is_some_and(|e| e.record.kind == Kind::Held)
+                                {
+                                    entries.remove(&key);
+                                }
                                 opaque.insert(key, line.to_string());
                             }
                         }
@@ -371,6 +388,7 @@ impl PartialJournal {
                 lines: 0,
                 opaque: HashMap::new(),
                 rewrite: true,
+                torn: false,
             }),
             inherited: Mutex::new(inherited),
             inherited_held: Mutex::new(Vec::new()),
@@ -455,6 +473,19 @@ impl PartialJournal {
             return true;
         }
         let durable = self.append(&mut inner, &Line::Add(record.clone()), true);
+        if !durable && kind == Kind::Held {
+            // The caller won't stage anything: no entry for an item that never
+            // moved (a leftover line on disk finds nothing at the staged name
+            // and is dropped at the next start). Best effort to cancel it.
+            self.append(
+                &mut inner,
+                &Line::Del {
+                    path: path.to_string(),
+                },
+                false,
+            );
+            return false;
+        }
         inner.entries.insert(
             path.to_string(),
             Entry {
@@ -527,13 +558,27 @@ impl PartialJournal {
     fn append(&self, inner: &mut Inner, line: &Line, durable: bool) -> bool {
         let Some(path) = &self.file else { return true };
         if inner.writer.is_none() {
+            let created = !path.exists();
             inner.writer = open_append(path).ok();
+            if inner.writer.is_some() {
+                // The file may end in a fragment (a crash, or a failed write
+                // in an earlier process).
+                inner.torn |= !ends_with_newline(path);
+                if created && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    let _ = fsutil::sync_dir(dir);
+                }
+            }
         }
         let Some(writer) = inner.writer.as_mut() else {
             self.complain(format_args!("cannot open the journal {}", path.display()));
             return false;
         };
-        let mut text = serde_json::to_string(line).unwrap_or_default();
+        let mut text = String::new();
+        if inner.torn {
+            // Blank lines are skipped when reading.
+            text.push('\n');
+        }
+        text.push_str(&serde_json::to_string(line).unwrap_or_default());
         text.push('\n');
         let written = writer
             .write_all(text.as_bytes())
@@ -541,11 +586,13 @@ impl PartialJournal {
         match written {
             Ok(()) => {
                 inner.lines += 1;
+                inner.torn = false;
                 self.complained.store(false, Ordering::Relaxed);
                 true
             }
             Err(e) => {
                 inner.writer = None;
+                inner.torn = true;
                 self.complain(format_args!(
                     "cannot write the journal {}: {e}",
                     path.display()
@@ -603,7 +650,10 @@ impl PartialJournal {
                 f.write_all(text.as_bytes())?;
                 f.sync_all()?;
                 drop(f);
-                std::fs::rename(&tmp, path)
+                std::fs::rename(&tmp, path)?;
+                // Make the rename itself durable.
+                let _ = fsutil::sync_dir(&dir);
+                Ok(())
             })();
             if written.is_err() {
                 let _ = std::fs::remove_file(&tmp);
@@ -614,6 +664,8 @@ impl PartialJournal {
             Ok(()) => {
                 inner.lines = inner.entries.len() + inner.opaque.len();
                 inner.writer = open_append(path).ok();
+                // The new file ends in a newline (or is empty).
+                inner.torn = false;
             }
             Err(e) => {
                 // Back off: without this the next removal would try the whole
@@ -653,9 +705,9 @@ impl PartialJournal {
     /// under a partial name (see [`Owner::Held`]) when an earlier process
     /// died. Call once at startup. Returns what was done.
     ///
-    /// For each staged item that is still there and still the recorded shape
-    /// (never followed through a link: a link where a file or folder was
-    /// recorded is left alone), the first of these that is free and not under
+    /// For each staged item that is still there (whatever its shape now: the
+    /// name is random, so it is the item, and a rename moves a link itself,
+    /// never what it points at), the first of these that is free and not under
     /// a read-only path wins, with a no-replace rename and an fsync of the
     /// folders involved:
     ///
@@ -727,6 +779,24 @@ fn open_append(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
+/// Whether the file is empty or ends with a newline. A file that can't be
+/// read answers `false`: the caller then starts its next line afresh, which
+/// costs one blank line at most.
+fn ends_with_newline(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(len) = f.seek(SeekFrom::End(0)) else {
+        return false;
+    };
+    if len == 0 {
+        return true;
+    }
+    let mut last = [0u8; 1];
+    f.seek(SeekFrom::End(-1)).is_ok() && f.read_exact(&mut last).is_ok() && last[0] == b'\n'
+}
+
 /// The `origin` and `dest` columns of a record for `owner`. `None`: a held
 /// item with a path that isn't UTF-8 (it can't be journaled).
 fn owner_extra(owner: &Owner) -> Option<(Option<String>, Option<String>)> {
@@ -774,8 +844,8 @@ pub struct HeldCounts {
     pub to_dest: u32,
     /// Given a visible `(recovered)` name.
     pub renamed: u32,
-    /// Entries dropped: the item was already gone, or something else is at
-    /// the staged name now (left alone).
+    /// Entries dropped: the item was already gone, or the entry is for a path
+    /// that isn't a partial name (never touched).
     pub dropped: u32,
     /// Still staged: no usable place, or the folder is read-only. Kept
     /// journaled for the next start.
@@ -798,10 +868,13 @@ enum Recovery {
     To(Place),
     /// The staged item is gone (the move had finished).
     Gone,
-    /// Something else is at the staged path (left alone).
+    /// The entry doesn't name a partial (left alone, never touched).
     Changed,
     Kept,
 }
+
+/// The longest file name, in bytes, that filesystems accept.
+const MAX_NAME_BYTES: usize = 255;
 
 /// How many `(recovered N)` names to try.
 const MAX_RECOVERED: u32 = 1000;
@@ -817,10 +890,23 @@ fn recovered_name(name: &str, n: u32, is_dir: bool) -> String {
     } else {
         format!(" (recovered {n})")
     };
-    match numbered.rfind(&tag) {
-        Some(i) => format!("{}{label}{}", &numbered[..i], &numbered[i + tag.len()..]),
-        None => format!("{name}{label}"),
+    let (head, tail) = match numbered.rfind(&tag) {
+        Some(i) => (&numbered[..i], &numbered[i + tag.len()..]),
+        None => (name, ""),
+    };
+    // The stem gives way so the whole name fits (on a char boundary, keeping
+    // the extension); an extension too long to keep goes before the stem does.
+    let tail = if label.len() + tail.len() >= MAX_NAME_BYTES {
+        ""
+    } else {
+        tail
+    };
+    let room = MAX_NAME_BYTES - label.len() - tail.len();
+    let mut end = head.len().min(room);
+    while !head.is_char_boundary(end) {
+        end -= 1;
     }
+    format!("{}{label}{tail}", &head[..end])
 }
 
 /// Renames the staged item to `target` unless that is taken or unusable.
@@ -855,11 +941,13 @@ fn recover_one(staged: &Path, record: &Record, guard: &WriteGuard) -> Recovery {
         record.origin.as_deref().map(PathBuf::from),
         record.dest.as_deref().map(PathBuf::from),
     ) else {
+        // The item may be right there, and the entry is all that says so:
+        // keep it, never forget it.
         tracing::warn!(
             "the held entry for {} has no origin or destination; leaving it",
             staged.display()
         );
-        return Recovery::Changed;
+        return Recovery::Kept;
     };
     if !named_partial {
         tracing::warn!(
@@ -876,13 +964,11 @@ fn recover_one(staged: &Path, record: &Record, guard: &WriteGuard) -> Recovery {
             return Recovery::Kept;
         }
     };
-    if Shape::of(&meta) != record.shape {
-        tracing::warn!(
-            "{} is not what a move left there any more; leaving it alone",
-            staged.display()
-        );
-        return Recovery::Changed;
-    }
+    // Whatever is at the (random) staged name is the user's item: the entry
+    // names it, and a rename moves the entry itself, never what a link points
+    // at. So the journaled shape isn't compared: the item may have been
+    // swapped for another of a different kind, and it is still given back.
+    let shape = Shape::of(&meta);
     if guard.is_read_only_native(staged) {
         tracing::warn!(
             "{} holds one of your items but sits under a read-only path; leaving it",
@@ -909,7 +995,7 @@ fn recover_one(staged: &Path, record: &Record, guard: &WriteGuard) -> Recovery {
         );
         return Recovery::To(Place::Dest);
     }
-    let is_dir = record.shape == Shape::Dir;
+    let is_dir = shape == Shape::Dir;
     let name = origin
         .file_name()
         .or_else(|| dest.file_name())

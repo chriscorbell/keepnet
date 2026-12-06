@@ -41,6 +41,12 @@ fn crossing(err: io::Error) -> io::Error {
 }
 
 /// The portable stand-in: look, then rename.
+///
+/// Used only where the filesystem has no atomic no-replace rename. There is a
+/// window between the look and the rename in which another process could
+/// create `to`; the rename would then replace it (a file) or fail (a folder).
+/// Nothing here can close that window, and every caller already treats `to`
+/// as a name it just made up or one that was checked a moment ago.
 #[cfg_attr(windows, allow(dead_code))]
 fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(to) {
@@ -246,11 +252,21 @@ fn remove_file(path: &Path, meta: &Metadata) -> io::Result<()> {
 
 /// Windows refuses to delete read-only files; the user asked for the delete,
 /// so the attribute goes first.
+///
+/// Never for a link: `set_permissions` opens the path and so follows a
+/// symlink or junction, which would change the attribute of whatever it
+/// points at (the user's data, outside what is being deleted). Deleting a link
+/// removes the link itself and doesn't need its target's attribute cleared,
+/// and where a link's own read-only attribute does get in the way, the delete
+/// fails with an error rather than touching the target.
 #[cfg(windows)]
 fn clear_readonly(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
     let mut perms = meta.permissions();
     if !perms.readonly() {
         return false;

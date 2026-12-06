@@ -305,7 +305,12 @@ fn move_replacing(job: &Job, wire: &str, native: &Path) -> Result<Option<Placed>
     let src = job.src;
     let journal = &job.ctx.partials;
     let staged = job.dest_parent.join(fsutil::partial_name());
-    if !journal.record_held(&staged, &src.native, native, Shape::of(job.src_meta)) {
+    // The shape the item has right now, not when the request was parsed: it
+    // may have been swapped since (recovery gives it back whatever it is, but
+    // the journal should say what was staged).
+    let shape = fs::symlink_metadata(&src.native)
+        .map_or_else(|_| Shape::of(job.src_meta), |m| Shape::of(&m));
+    if !journal.record_held(&staged, &src.native, native, shape) {
         // A configured journal that can't be written: don't hide the user's
         // item where a crash would lose track of it. The copy path never
         // does.

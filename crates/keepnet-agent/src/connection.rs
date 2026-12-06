@@ -156,7 +156,10 @@ pub async fn run_with_timings(
         &ops::write::partials::journal_path(config_path),
         timings.partial_grace,
     ));
-    sweep_inherited_partials(&partials, &config);
+    // Held items are given back before the agent connects, so no request is
+    // served while one of the user's items is still hidden under a partial
+    // name.
+    sweep_inherited_partials(&partials, &config).await;
     let mut backoff = Backoff::new(timings.backoff_min, timings.backoff_max);
     let mut first = true;
     loop {
@@ -251,8 +254,9 @@ pub async fn run_with_timings(
 
 /// On the blocking pool: gives back the items an earlier process had staged
 /// under a partial name in the middle of a move, and removes the scratch
-/// partials it left behind.
-fn sweep_inherited_partials(
+/// partials it left behind. Both finish before this returns, so the agent
+/// doesn't connect (and serve requests) while an item is still staged.
+async fn sweep_inherited_partials(
     partials: &Arc<ops::write::partials::PartialJournal>,
     config: &AgentConfig,
 ) {
@@ -263,7 +267,7 @@ fn sweep_inherited_partials(
         return;
     };
     let partials = partials.clone();
-    tokio::task::spawn_blocking(move || {
+    let done = tokio::task::spawn_blocking(move || {
         // Items first: they are the user's data.
         let held = partials.recover_held(&guard);
         if held.recovered() + held.kept > 0 {
@@ -282,7 +286,11 @@ fn sweep_inherited_partials(
                 "removed {removed} unfinished partial files left by an earlier run ({kept} couldn't be removed)"
             );
         }
-    });
+    })
+    .await;
+    if let Err(e) = done {
+        tracing::warn!("the startup partial recovery stopped early: {e}");
+    }
 }
 
 fn jitter() -> f64 {

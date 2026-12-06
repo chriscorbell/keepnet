@@ -6,7 +6,8 @@ use super::super::guard::WriteGuard;
 use super::super::trash::TrashConfig;
 use super::super::upload::UploadLocks;
 use super::*;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 const STAGED: &str = ".keepnet-partial-00000000000000aa";
@@ -223,7 +224,10 @@ fn a_staged_item_under_a_read_only_path_waits_for_the_next_start() {
 }
 
 #[test]
-fn a_symlink_where_the_item_was_is_left_alone() {
+fn an_item_of_another_shape_than_journaled_is_still_given_back() {
+    // The staged name is random, so whatever is there is the user's item,
+    // even if it isn't the shape that was journaled (it was swapped, or the
+    // source changed between the request's look and the rename).
     let a = area();
     let outside = a.a.join("outside.txt");
     fs::write(&outside, b"not ours").unwrap();
@@ -231,22 +235,44 @@ fn a_symlink_where_the_item_was_is_left_alone() {
     fs::remove_file(a.staged()).unwrap();
     symlink(&outside, a.staged()).unwrap();
     let (journal, counts) = a.restart(&[]);
-    assert_eq!(counts.dropped, 1);
-    assert_eq!(counts.recovered(), 0);
-    assert!(fs::symlink_metadata(a.staged()).unwrap().is_symlink());
+    assert_eq!(counts.to_origin, 1);
+    assert_eq!(counts.dropped, 0);
+    // The link itself moved; what it points at wasn't touched.
+    assert!(!a.staged().exists());
+    assert!(
+        fs::symlink_metadata(a.a.join("doc.txt"))
+            .unwrap()
+            .is_symlink()
+    );
     assert_eq!(fs::read(&outside).unwrap(), b"not ours");
-    assert!(!a.a.join("doc.txt").exists() && !a.b.join("doc.txt").exists());
     assert!(journal.is_empty());
 
     // A folder recorded, a file there now.
-    fs::remove_file(a.staged()).unwrap();
     a.crash_with("tree", Shape::Dir);
     fs::remove_dir_all(a.staged()).unwrap();
     fs::write(a.staged(), b"a file").unwrap();
     let (_, counts) = a.restart(&[]);
-    assert_eq!(counts.dropped, 1);
-    assert_eq!(fs::read(a.staged()).unwrap(), b"a file");
-    assert!(!a.a.join("tree").exists());
+    assert_eq!(counts.to_origin, 1);
+    assert_eq!(fs::read(a.a.join("tree")).unwrap(), b"a file");
+    assert!(!a.staged().exists());
+}
+
+#[test]
+fn an_entry_without_origin_or_destination_is_kept() {
+    let a = area();
+    fs::write(a.staged(), b"mine").unwrap();
+    let line = format!(
+        r#"{{"op":"add","path":{},"kind":"held","shape":"file","at":1}}"#,
+        serde_json::to_string(a.staged().to_str().unwrap()).unwrap()
+    );
+    fs::write(&a.journal_file, format!("{line}\n")).unwrap();
+    for _ in 0..2 {
+        let (journal, counts) = a.restart(&[]);
+        assert_eq!(counts.kept, 1);
+        assert_eq!(counts.dropped, 0);
+        assert!(journal.contains(&a.staged()));
+        assert_eq!(fs::read(a.staged()).unwrap(), b"mine");
+    }
 }
 
 #[test]
@@ -413,4 +439,167 @@ fn a_journal_that_cannot_be_written_refuses_to_hold_anything() {
         &a.b.join("doc.txt"),
         Shape::File
     ));
+}
+
+#[test]
+fn an_unreadable_line_for_a_held_path_does_not_remove_the_held_entry() {
+    let a = area();
+    let journal = a.open();
+    assert!(journal.record_held(
+        &a.staged(),
+        &a.a.join("doc.txt"),
+        &a.b.join("doc.txt"),
+        Shape::File
+    ));
+    fs::write(a.staged(), b"mine").unwrap();
+    drop(journal);
+    // A line from a newer format about the same path, after the held line.
+    let future = format!(
+        r#"{{"op":"add","path":{},"kind":"quarantine","shape":"file","at":9}}"#,
+        serde_json::to_string(a.staged().to_str().unwrap()).unwrap()
+    );
+    let mut text = fs::read_to_string(&a.journal_file).unwrap();
+    text.push_str(&future);
+    text.push('\n');
+    fs::write(&a.journal_file, text).unwrap();
+
+    // It survives several rewrites, and the item is still given back.
+    for _ in 0..2 {
+        let journal = a.open();
+        assert!(journal.contains(&a.staged()));
+    }
+    let text = fs::read_to_string(&a.journal_file).unwrap();
+    assert!(text.lines().any(|l| l == future), "{text}");
+    let (_, counts) = a.restart(&[]);
+    assert_eq!(counts.to_origin, 1);
+    assert_eq!(fs::read(a.a.join("doc.txt")).unwrap(), b"mine");
+}
+
+#[test]
+fn a_held_line_after_a_torn_fragment_is_not_lost() {
+    // A crash (or a full disk) left a fragment with no newline; the next
+    // append must not be glued onto it.
+    let a = area();
+    let first = a.b.join(".keepnet-partial-00000000000000bb");
+    let line = format!(
+        r#"{{"op":"add","path":{},"kind":"local","shape":"file","at":1}}"#,
+        serde_json::to_string(first.to_str().unwrap()).unwrap()
+    );
+    fs::write(&a.journal_file, format!("{line}\n{{\"op\":\"add\",\"pa")).unwrap();
+    // Opened without a rewrite, as after an unreadable read: the fragment is
+    // still in the file when the append happens.
+    let journal =
+        PartialJournal::build(Some(a.journal_file.clone()), GRACE, HashMap::new(), vec![]);
+    assert!(journal.record_held(
+        &a.staged(),
+        &a.a.join("doc.txt"),
+        &a.b.join("doc.txt"),
+        Shape::File
+    ));
+    fs::write(a.staged(), b"mine").unwrap();
+    drop(journal);
+    let (journal, counts) = a.restart(&[]);
+    assert_eq!(counts.to_origin, 1, "the held entry was lost");
+    assert_eq!(fs::read(a.a.join("doc.txt")).unwrap(), b"mine");
+    assert!(!journal.contains(&a.staged()));
+    // The line before the fragment is still there.
+    assert!(journal.contains(&first));
+}
+
+#[test]
+fn a_failed_write_does_not_glue_the_next_line_on() {
+    let a = area();
+    let journal = a.open();
+    journal.record(
+        &a.b.join(".keepnet-partial-00000000000000cc"),
+        &Owner::Local,
+        Shape::File,
+    );
+    // Simulate what a failed write_all leaves: a fragment, and the flag.
+    {
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&a.journal_file)
+            .unwrap();
+        f.write_all(b"{\"op\":\"add\",\"path\":\"/frag").unwrap();
+    }
+    {
+        let mut inner = journal.lock();
+        inner.writer = None;
+        inner.torn = true;
+    }
+    assert!(journal.record_held(
+        &a.staged(),
+        &a.a.join("doc.txt"),
+        &a.b.join("doc.txt"),
+        Shape::File
+    ));
+    fs::write(a.staged(), b"mine").unwrap();
+    drop(journal);
+    let (_, counts) = a.restart(&[]);
+    assert_eq!(counts.to_origin, 1);
+}
+
+#[test]
+fn a_refused_held_entry_leaves_nothing_in_memory() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let a = area();
+    let journal = a.open();
+    fs::set_permissions(&a.journal_file, fs::Permissions::from_mode(0o444)).unwrap();
+    journal.lock().writer = None;
+    assert!(!journal.record_held(
+        &a.staged(),
+        &a.a.join("doc.txt"),
+        &a.b.join("doc.txt"),
+        Shape::File
+    ));
+    assert!(!journal.contains(&a.staged()));
+    assert!(journal.is_empty());
+}
+
+#[test]
+fn the_recovered_name_fits_in_a_file_name() {
+    for (name, dir) in [
+        (format!("{}.txt", "a".repeat(246)), false),
+        (format!("{}.tar.gz", "é".repeat(120)), false),
+        ("b".repeat(255), true),
+        (format!("x.{}", "e".repeat(254)), false),
+    ] {
+        for n in [1, 2, 1000] {
+            let out = recovered_name(&name, n, dir);
+            assert!(out.len() <= 255, "{} bytes: {out}", out.len());
+            assert!(out.contains("(recovered"));
+        }
+    }
+    // A short name is untouched apart from the label.
+    assert_eq!(recovered_name("doc.txt", 1, false), "doc (recovered).txt");
+    assert_eq!(recovered_name("doc.txt", 2, false), "doc (recovered 2).txt");
+    // The extension is kept when the stem is cut.
+    let out = recovered_name(&format!("{}.txt", "a".repeat(250)), 1, false);
+    assert!(
+        out.ends_with(" (recovered).txt") && out.len() == 255,
+        "{out}"
+    );
+}
+
+#[test]
+fn a_250_byte_name_is_recovered_under_a_name_that_fits() {
+    let a = area();
+    let long = "n".repeat(250);
+    a.crash(&long);
+    // Both places are taken.
+    fs::write(a.a.join(&long), b"x").unwrap();
+    fs::write(a.b.join(&long), b"y").unwrap();
+    let (_, counts) = a.restart(&[]);
+    assert_eq!(counts.renamed, 1);
+    let found: Vec<_> = fs::read_dir(&a.a)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains("(recovered"))
+        .collect();
+    assert_eq!(found.len(), 1);
+    assert!(found[0].len() <= 255);
+    assert_eq!(fs::read(a.a.join(&found[0])).unwrap(), b"mine");
 }
