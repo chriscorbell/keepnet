@@ -54,6 +54,7 @@ impl Env {
             },
             uploads: UploadLocks::default(),
             receipts: Default::default(),
+            partials: Default::default(),
         });
         let hub = FakeHub::start(CRED).await;
         let endpoints = hub.endpoints();
@@ -728,6 +729,7 @@ async fn replace_that_cant_trash_changes_nothing() {
         },
         uploads: UploadLocks::default(),
         receipts: Default::default(),
+        partials: Default::default(),
     });
     let env = Env { ctx, ..env };
     std::fs::write(env.root.join("a.txt"), b"old").unwrap();

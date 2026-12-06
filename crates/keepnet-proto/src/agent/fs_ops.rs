@@ -5,6 +5,7 @@
 
 use super::hash::{HashRequest, HashResponse, TreeEntry};
 use super::index::{IndexRequest, IndexResponse};
+use super::partials::{PartialsRequest, PartialsResponse};
 use super::write::{WriteRequest, WriteResponse};
 use crate::fs::{FileEntry, Volume};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,10 @@ pub enum AgentRequest {
     /// listed is reported with `error` and the walk goes on; a `path` that
     /// doesn't exist fails the request (`not_found`).
     Tree { path: String },
+
+    // --- partials ----------------------------------------------------------
+    /// Sweep stale `.keepnet-partial-*` files; see [`super::partials`].
+    Partials(PartialsRequest),
 }
 
 impl AgentRequest {
@@ -71,6 +76,7 @@ impl AgentRequest {
             AgentRequest::Index(_) => super::index::CAP_INDEX,
             AgentRequest::Write(_) => super::write::CAP_FS_WRITE,
             AgentRequest::Hash(_) | AgentRequest::Tree { .. } => super::hash::CAP_HASH,
+            AgentRequest::Partials(_) => super::partials::CAP_PARTIALS,
         }
     }
 }
@@ -109,6 +115,8 @@ pub enum AgentResponse {
     Tree {
         entries: Vec<TreeEntry>,
     },
+    /// An answer to [`AgentRequest::Partials`].
+    Partials(PartialsResponse),
 }
 
 /// Max entries per [`AgentResponse::DirChunk`] frame.

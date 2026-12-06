@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use keepnet_proto::agent::CAP_INDEX;
 use keepnet_proto::agent::hash::CAP_HASH;
+use keepnet_proto::agent::partials::CAP_PARTIALS;
 use keepnet_proto::agent::write::CAP_FS_WRITE;
 use keepnet_proto::agent::{
     AgentEvent, AgentMessage, CAP_FS_READ, CLOSE_INCOMPATIBLE, CLOSE_REPLACED, CLOSE_REVOKED,
@@ -48,6 +49,9 @@ pub struct Timings {
     /// Silence from the hub for this long means the connection is dead.
     pub idle_timeout: Duration,
     pub volumes_interval: Duration,
+    /// How long an upload or receive partial must sit untouched before a
+    /// sweep may remove it (see `ops::write::partials`).
+    pub partial_grace: Duration,
 }
 
 impl Default for Timings {
@@ -61,6 +65,7 @@ impl Default for Timings {
             handshake_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(IDLE_TIMEOUT_SECS),
             volumes_interval: Duration::from_secs(60),
+            partial_grace: ops::write::partials::GRACE,
         }
     }
 }
@@ -144,6 +149,14 @@ pub async fn run_with_timings(
         shutdown.child_token(),
     );
     let _reporter_stop = reporter.finish_on_drop();
+    // Every partial file the agent makes is journaled next to the config; the
+    // ones a previous process left behind (scratch copies nobody can resume)
+    // are removed now, in the background.
+    let partials = Arc::new(ops::write::partials::PartialJournal::open(
+        &ops::write::partials::journal_path(config_path),
+        timings.partial_grace,
+    ));
+    sweep_inherited_partials(&partials, &config);
     let mut backoff = Backoff::new(timings.backoff_min, timings.backoff_max);
     let mut first = true;
     loop {
@@ -172,7 +185,8 @@ pub async fn run_with_timings(
         first = false;
 
         reporter.set_hub_url(&config.hub_url);
-        let outcome = run_session(&config, &shutdown, &timings, &indexer, &reporter).await;
+        let outcome =
+            run_session(&config, &shutdown, &timings, &indexer, &reporter, &partials).await;
         if outcome.up_for.is_some_and(|d| d >= timings.stable_after) {
             backoff.reset();
         }
@@ -235,6 +249,29 @@ pub async fn run_with_timings(
     }
 }
 
+/// Removes, on the blocking pool, the scratch partials a previous process of
+/// this agent left behind.
+fn sweep_inherited_partials(
+    partials: &Arc<ops::write::partials::PartialJournal>,
+    config: &AgentConfig,
+) {
+    if partials.is_empty() {
+        return;
+    }
+    let Ok(guard) = ops::write::guard::WriteGuard::new(&config.read_only_paths) else {
+        return;
+    };
+    let partials = partials.clone();
+    tokio::task::spawn_blocking(move || {
+        let (removed, kept) = partials.sweep_inherited_local(&guard);
+        if removed + kept > 0 {
+            tracing::info!(
+                "removed {removed} unfinished partial files left by an earlier run ({kept} couldn't be removed)"
+            );
+        }
+    });
+}
+
 fn jitter() -> f64 {
     rand::random::<f64>()
 }
@@ -253,9 +290,20 @@ async fn run_session(
     t: &Timings,
     indexer: &Indexer,
     reporter: &StatusReporter,
+    partials: &Arc<ops::write::partials::PartialJournal>,
 ) -> Outcome {
     let mut up_since = None;
-    let end = match session(config, shutdown, t, indexer, reporter, &mut up_since).await {
+    let end = match session(
+        config,
+        shutdown,
+        t,
+        indexer,
+        reporter,
+        partials,
+        &mut up_since,
+    )
+    .await
+    {
         Ok(end) => end,
         Err(e) => End::Failed(e),
     };
@@ -274,13 +322,14 @@ async fn session(
     t: &Timings,
     indexer: &Indexer,
     reporter: &StatusReporter,
+    partials: &Arc<ops::write::partials::PartialJournal>,
     up_since: &mut Option<Instant>,
 ) -> Result<End> {
     let endpoints = config.endpoints()?;
     let tls = tls::client_config(config.ca_cert.as_deref())?;
     let http = tls::http_client(tls.clone())?;
     let write = Arc::new(
-        ops::write::WriteCtx::from_config(config)
+        ops::write::WriteCtx::from_config_with(config, partials.clone())
             .context("invalid write settings in the config")?,
     );
     let connector = if endpoints.is_secure() {
@@ -360,6 +409,7 @@ fn hello(config: &AgentConfig) -> Hello {
             CAP_INDEX.to_string(),
             CAP_FS_WRITE.to_string(),
             CAP_HASH.to_string(),
+            CAP_PARTIALS.to_string(),
         ],
         read_only_paths: ops::write::WriteCtx::read_only_wire_paths(config),
     }

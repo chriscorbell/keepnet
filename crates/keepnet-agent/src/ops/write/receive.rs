@@ -12,6 +12,7 @@
 use super::conflict::{self, Target};
 use super::fsutil::{entry_for, remove_tree, rename_noreplace, set_mtime, sync_dir};
 use super::guard::{self, Checked};
+use super::partials::{Owner, Shape};
 use super::receipt::{Identity, Receipt};
 use super::upload::{
     Puller, create_parents, invalid, open_partial, partial_error, pull_into, pull_url,
@@ -342,27 +343,45 @@ async fn open(
         // receipt for is not what a later finish means.
         ctx.receipts.forget(&id);
         let created = create_parents(target)?;
-        let offset = match kind {
-            EntryKind::Dir => {
-                ensure_stage_dir(&stage)?;
-                0
-            }
-            _ => {
-                let file = open_stage_file(&stage.native, &stage.native, true)
-                    .map_err(|e| partial_error(&e, &target.wire))?;
-                let len = file
-                    .metadata()
-                    .map_err(|e| io_error(&e, &target.wire))?
-                    .len();
-                if len > size {
-                    // Not the file this stage was started for: begin again.
-                    file.set_len(0).map_err(|e| io_error(&e, &target.wire))?;
-                    0
-                } else {
-                    len
+        // Journaled before it exists, so a crash can't leave a stage the
+        // sweep doesn't know about. Opening again (a resume) only refreshes it.
+        let shape = if kind == EntryKind::Dir {
+            Shape::Dir
+        } else {
+            Shape::File
+        };
+        ctx.partials
+            .record(&stage.native, &Owner::Receive(id.clone()), shape);
+        let built = (|| -> Result<u64, ErrorBody> {
+            match kind {
+                EntryKind::Dir => {
+                    ensure_stage_dir(&stage)?;
+                    Ok(0)
+                }
+                _ => {
+                    let file = open_stage_file(&stage.native, &stage.native, true)
+                        .map_err(|e| partial_error(&e, &target.wire))?;
+                    let len = file
+                        .metadata()
+                        .map_err(|e| io_error(&e, &target.wire))?
+                        .len();
+                    if len > size {
+                        // Not the file this stage was started for: begin again.
+                        file.set_len(0).map_err(|e| io_error(&e, &target.wire))?;
+                        Ok(0)
+                    } else {
+                        Ok(len)
+                    }
                 }
             }
-        };
+        })();
+        if built.is_err()
+            && std::fs::symlink_metadata(&stage.native)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            ctx.partials.forget(&stage.native);
+        }
+        let offset = built?;
         Ok((WriteResponse::ReceiveState { offset }, created))
     })
     .await
@@ -467,6 +486,7 @@ async fn chunk(
     );
     let (file, mut hasher, shown) = blocking(move || {
         let stage = Stage::of(&ctx, &id, &wire)?;
+        ctx.partials.touch(&stage.native);
         let native = stage.native_of(&rel)?;
         let shown = stage.shown(&rel);
         if !rel.is_empty() {
@@ -755,10 +775,12 @@ async fn finish(
                 Target::Conflict(existing) => return Ok(WriteResponse::Conflict { existing }),
                 Target::Skip(existing) => {
                     remove_stage(&stage.native, &work)?;
+                    ctx.partials.forget(&stage.native);
                     return Ok(WriteResponse::Skipped { existing });
                 }
                 Target::Free { wire, native } => match rename_noreplace(&stage.native, &native) {
                     Ok(()) => {
+                        ctx.partials.forget(&stage.native);
                         if let Some(parent) = native.parent() {
                             let _ = sync_dir(parent);
                         }
@@ -850,6 +872,7 @@ async fn abort(
     blocking(move || {
         let stage = Stage::of(&ctx, &id, &wire)?;
         remove_stage(&stage.native, &work)?;
+        ctx.partials.forget(&stage.native);
         // The hub is done with this receive: no replay will come.
         ctx.receipts.forget(&id);
         Ok(WriteResponse::Ack)
@@ -860,7 +883,7 @@ async fn abort(
 /// Removes the stage (fine if it's gone). A folder that was given
 /// permissions without write access (copied from the source) is made
 /// writable first, so the removal can't get stuck on it.
-fn remove_stage(native: &Path, work: &Work) -> Result<(), ErrorBody> {
+pub(super) fn remove_stage(native: &Path, work: &Work) -> Result<(), ErrorBody> {
     let shown = native.display().to_string();
     let result = match remove_tree(native, work) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {

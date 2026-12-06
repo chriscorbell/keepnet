@@ -32,6 +32,7 @@
 
 use super::fsutil;
 use super::guard::Checked;
+use super::partials::Shape;
 use super::{Work, WriteCtx, conflict, trash};
 use crate::ops::{fs as opfs, io_error};
 use crate::paths::{self, Flavor};
@@ -364,6 +365,10 @@ fn copy_item(job: &Job, target: (String, PathBuf), durable: bool) -> Result<Plac
     let (src, work) = (job.src, job.work);
     let (wire, native) = target;
     let partial = job.dest_parent.join(fsutil::partial_name());
+    // Journaled before it exists; forgotten when this function ends, by which
+    // time the partial was renamed into place or removed. A crash leaves the
+    // entry for the next start's sweep.
+    let _journaled = job.ctx.partials.local(&partial, Shape::of(job.src_meta));
     let result = (|| {
         let scan = scan_tree(&src.native, job.src_meta, work)?;
         if durable && scan.skipped {
@@ -707,12 +712,18 @@ pub(crate) fn clone_file(_src: &Path, _dst: &Path) -> io::Result<()> {
 /// next to `to`, rename into place, remove `from`. Refuses (`unsupported`,
 /// nothing changed) a tree the copy would leave pieces of behind.
 /// `Ok(false)` means `to` is taken.
-pub(super) fn move_by_copy(from: &Path, to: &Path, work: &Work) -> Result<bool, ErrorBody> {
+pub(super) fn move_by_copy(
+    ctx: &WriteCtx,
+    from: &Path,
+    to: &Path,
+    work: &Work,
+) -> Result<bool, ErrorBody> {
     let meta = fs::symlink_metadata(from).map_err(|e| ioe(&e, from))?;
     let parent = to
         .parent()
         .ok_or_else(|| invalid("the destination has no folder"))?;
     let partial = parent.join(fsutil::partial_name());
+    let _journaled = ctx.partials.local(&partial, Shape::of(&meta));
     let result = (|| {
         let scan = scan_tree(from, &meta, work)?;
         if scan.skipped {
@@ -812,6 +823,7 @@ mod tests {
             },
             uploads: UploadLocks::default(),
             receipts: Default::default(),
+            partials: Default::default(),
         }
     }
 
@@ -1507,6 +1519,7 @@ mod tests {
             },
             uploads: UploadLocks::default(),
             receipts: Default::default(),
+            partials: Default::default(),
         }
     }
 

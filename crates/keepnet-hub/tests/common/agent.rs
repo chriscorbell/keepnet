@@ -98,7 +98,7 @@ impl RealAgent {
             files = files.to_str().unwrap(),
         );
         std::fs::write(&config, text).unwrap();
-        let (shutdown, task) = spawn_agent(&config);
+        let (shutdown, task) = spawn_agent(&config, None);
         let agent = RealAgent {
             name: name.into(),
             config,
@@ -120,8 +120,15 @@ impl RealAgent {
 
     /// Runs the agent again from the same config and waits until it is online.
     pub async fn restart(&mut self, hub: &Hub, cookie: &str) {
+        self.restart_with_grace(hub, cookie, None).await;
+    }
+
+    /// [`RealAgent::restart`] with another grace period for sweeping stale
+    /// partial files (`None`: the agent's own, six hours). A zero grace lets a
+    /// test see a sweep without waiting for hours.
+    pub async fn restart_with_grace(&mut self, hub: &Hub, cookie: &str, grace: Option<Duration>) {
         self.stop_keeping_config().await;
-        let (shutdown, task) = spawn_agent(&self.config);
+        let (shutdown, task) = spawn_agent(&self.config, grace);
         self.shutdown = shutdown;
         self.task = Some(task);
         wait_online(hub, cookie, &self.name).await;
@@ -143,6 +150,7 @@ impl Drop for RealAgent {
 
 fn spawn_agent(
     config: &Path,
+    grace: Option<Duration>,
 ) -> (
     CancellationToken,
     tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -151,7 +159,13 @@ fn spawn_agent(
     let task = tokio::spawn({
         let shutdown = shutdown.clone();
         let config = config.to_path_buf();
-        async move { keepnet_agent::run(&config, shutdown).await }
+        async move {
+            let mut timings = keepnet_agent::Timings::default();
+            if let Some(grace) = grace {
+                timings.partial_grace = grace;
+            }
+            keepnet_agent::run_with_timings(&config, shutdown, timings).await
+        }
     });
     (shutdown, task)
 }

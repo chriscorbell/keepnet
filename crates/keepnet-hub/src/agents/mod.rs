@@ -3,6 +3,7 @@
 //! loop itself.
 
 pub mod connection;
+pub mod partials;
 pub mod pull;
 pub mod read;
 pub mod registry;

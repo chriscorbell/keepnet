@@ -6,6 +6,8 @@
 //!   created, changed or removed goes through [`guard::WriteGuard::check`].
 //! - [`fsutil`]: rename without overwriting, fsync, mtimes, tree removal.
 //! - [`conflict`]: picks the destination under a `ConflictMode`.
+//! - [`partials`]: the journal of every partial file the agent makes, and
+//!   the sweep that removes the ones no job owns any more.
 //! - [`upload`]: resumable uploads and whole-file writes, pulling bytes from
 //!   the hub.
 //! - [`basic`]: mkdir, rename, permanent delete.
@@ -22,6 +24,7 @@ pub mod conflict;
 pub mod copy;
 pub mod fsutil;
 pub mod guard;
+pub mod partials;
 pub mod receipt;
 pub mod receive;
 pub mod trash;
@@ -51,11 +54,23 @@ pub struct WriteCtx {
     /// Finished copies from other nodes, shared by every connection of the
     /// process (see [`receipt`]).
     pub receipts: Arc<receipt::Receipts>,
+    /// Every partial file this agent has made and not yet finished or
+    /// removed, for the sweep (see [`partials`]).
+    pub partials: Arc<partials::PartialJournal>,
 }
 
 impl WriteCtx {
     /// Read-only paths and trash settings from the agent config.
     pub fn from_config(cfg: &AgentConfig) -> anyhow::Result<WriteCtx> {
+        Self::from_config_with(cfg, Arc::default())
+    }
+
+    /// Like [`Self::from_config`], journaling partial files in `partials`
+    /// (one journal for the whole agent process).
+    pub fn from_config_with(
+        cfg: &AgentConfig,
+        partials: Arc<partials::PartialJournal>,
+    ) -> anyhow::Result<WriteCtx> {
         let guard =
             guard::WriteGuard::new(&cfg.read_only_paths).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(WriteCtx {
@@ -67,6 +82,7 @@ impl WriteCtx {
             },
             uploads: upload::UploadLocks::default(),
             receipts: receipt::Receipts::process_wide(),
+            partials,
         })
     }
 

@@ -218,11 +218,17 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
     let maint = tokio::spawn(maintenance(state.clone(), handle.clone()));
 
     // Abandoned uploads whose partial files couldn't be removed while the
-    // node was away are retried now that it is back.
+    // node was away are retried now that it is back. Then the agent is told
+    // which upload and copy ids are still live, so it can remove the partial
+    // files whose job is gone for good (see `partials`); that list is read
+    // after the cleanup above had its say.
     if crate::fileops::node_writable(&state, &node.id) {
         let (state, node_id) = (state.clone(), node.id.clone());
         tokio::spawn(async move {
             crate::http::upload::cleanup_node(&state, &node_id).await;
+            if let Err(e) = super::partials::sweep_node(&state, &node_id).await {
+                tracing::debug!(node = %node_id, "sweeping stale partial files failed: {e}");
+            }
         });
     }
 

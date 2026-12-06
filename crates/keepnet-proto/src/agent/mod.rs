@@ -26,11 +26,13 @@
 mod fs_ops;
 pub mod hash;
 pub mod index;
+pub mod partials;
 pub mod write;
 
 pub use fs_ops::*;
 pub use hash::CAP_HASH;
 pub use index::CAP_INDEX;
+pub use partials::CAP_PARTIALS;
 pub use write::CAP_FS_WRITE;
 
 use crate::error::ErrorBody;
@@ -47,6 +49,8 @@ pub const CAP_FS_READ: &str = "fs.read";
 // [`index::CAP_INDEX`].
 // Capability "fs.write" (uploads, edits, mkdir, rename, copy/move in the
 // node, trash): see [`write::CAP_FS_WRITE`].
+// Capability "partials" (sweeping stale partial files): see
+// [`partials::CAP_PARTIALS`].
 // Capability "hash" (M5: BLAKE3, the source side of copies between nodes,
 // and with "fs.write" the receiving side): see [`hash::CAP_HASH`].
 

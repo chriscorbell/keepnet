@@ -176,6 +176,7 @@ impl Env {
             },
             uploads: UploadLocks::default(),
             receipts: Default::default(),
+            partials: Default::default(),
         });
         let hub = FakeHub::start(CRED).await;
         let endpoints = hub.endpoints();
@@ -729,6 +730,7 @@ async fn finish_without_a_trash_keeps_everything_when_replacing() {
         },
         uploads: UploadLocks::default(),
         receipts: Default::default(),
+        partials: Default::default(),
     });
     std::fs::write(env.root.join("a.txt"), b"old").unwrap();
     env.hub.offer("t", Offer::Bytes(b"new".to_vec()));

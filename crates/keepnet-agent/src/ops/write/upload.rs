@@ -12,6 +12,7 @@
 use super::conflict::{self, Target};
 use super::fsutil::{self, entry_for, rename_noreplace, set_mtime, sync_dir};
 use super::guard::{self, Checked};
+use super::partials::{Owner, Shape};
 use super::{Work, WriteCtx, blocking};
 use crate::endpoint::HubEndpoints;
 use crate::ops::{fs as opfs, io_error};
@@ -71,9 +72,28 @@ impl UploadLocks {
         }
     }
 
+    /// Takes the lock of `upload_id` unless a request holds it or waits for
+    /// it (`None`): what the sweep of stale partials uses, so it never waits
+    /// behind (or in front of) a live upload.
+    pub fn try_acquire(&self, upload_id: &str) -> Option<UploadGuard> {
+        let lock = {
+            let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+            map.entry(upload_id.to_string()).or_default().clone()
+        };
+        // A lock that isn't held was just created or is about to be dropped
+        // by its last guard; a held one keeps its owner's entry.
+        let held = lock.clone().try_lock_owned().ok()?;
+        Some(UploadGuard {
+            held: Some(held),
+            lock,
+            map: self.map.clone(),
+            id: upload_id.to_string(),
+        })
+    }
+
     /// How many uploads have a lock entry (tests).
     #[cfg(all(test, unix))]
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.map
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -235,7 +255,21 @@ pub async fn open(
         }
         let created = create_parents(&target)?;
         let partial = partial_path(&target, &upload_id);
-        let file = open_partial(&partial, true).map_err(|e| partial_error(&e, &target.wire))?;
+        // Journaled before it exists, so a crash can't leave one the sweep
+        // doesn't know about. Opening again (a resume) only refreshes it.
+        ctx.partials
+            .record(&partial, &Owner::Upload(upload_id.clone()), Shape::File);
+        let file = match open_partial(&partial, true) {
+            Ok(f) => f,
+            Err(e) => {
+                if std::fs::symlink_metadata(&partial)
+                    .is_err_and(|m| m.kind() == io::ErrorKind::NotFound)
+                {
+                    ctx.partials.forget(&partial);
+                }
+                return Err(partial_error(&e, &target.wire));
+            }
+        };
         let mut len = file
             .metadata()
             .map_err(|e| io_error(&e, &target.wire))?
@@ -305,6 +339,7 @@ pub async fn chunk(
         let partial = partial_path(&target, &id);
         let mut file =
             open_partial(&partial, false).map_err(|e| partial_error(&e, &target.wire))?;
+        ctx.partials.touch(&partial);
         let len = file
             .metadata()
             .map_err(|e| io_error(&e, &target.wire))?
@@ -486,10 +521,12 @@ pub async fn finish(
                 Target::Conflict(existing) => return Ok(WriteResponse::Conflict { existing }),
                 Target::Skip(existing) => {
                     remove_quietly(&partial);
+                    ctx.partials.forget(&partial);
                     return Ok(WriteResponse::Skipped { existing });
                 }
                 Target::Free { wire, native } => match rename_noreplace(&partial, &native) {
                     Ok(()) => {
+                        ctx.partials.forget(&partial);
                         if let Some(parent) = native.parent() {
                             let _ = sync_dir(parent);
                         }
@@ -525,9 +562,16 @@ pub async fn abort(
     let (ctx, upload_id, wire) = (ctx.clone(), upload_id.to_string(), wire.to_string());
     blocking(move || {
         let target = ctx.guard.check(&wire)?;
-        match std::fs::remove_file(partial_path(&target, &upload_id)) {
-            Ok(()) => Ok(WriteResponse::Ack),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WriteResponse::Ack),
+        let partial = partial_path(&target, &upload_id);
+        match std::fs::remove_file(&partial) {
+            Ok(()) => {
+                ctx.partials.forget(&partial);
+                Ok(WriteResponse::Ack)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                ctx.partials.forget(&partial);
+                Ok(WriteResponse::Ack)
+            }
             Err(e) => Err(io_error(&e, &target.wire)),
         }
     })
@@ -562,6 +606,7 @@ pub async fn write_file(
 ) -> Result<WriteResponse, ErrorBody> {
     work.check()?;
     let url = pull_url(pull.endpoints, transfer_id)?;
+    let journal = ctx.partials.clone();
     let (ctx, w) = (ctx.clone(), wire.to_string());
     let (shown, edit) = blocking(move || {
         let shown = ctx.guard.check(&w)?;
@@ -579,14 +624,18 @@ pub async fn write_file(
         .ok_or_else(|| invalid("the root can't be written"))?
         .to_path_buf();
     let partial_path = parent.join(fsutil::partial_name());
-    let created = {
-        let p = partial_path.clone();
+    let (created, _journaled) = {
+        let (p, journal) = (partial_path.clone(), journal.clone());
         blocking(move || {
-            OpenOptions::new()
+            // Journaled first; forgotten again once the partial is renamed
+            // or removed (the guard outlives `partial` below).
+            let journaled = journal.local(&p, Shape::File);
+            let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&p)
-                .map_err(|e| io_error(&e, "the new file"))
+                .map_err(|e| io_error(&e, "the new file"))?;
+            Ok((file, journaled))
         })
         .await?
     };

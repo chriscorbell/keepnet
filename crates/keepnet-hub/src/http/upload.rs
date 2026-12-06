@@ -556,6 +556,9 @@ pub fn spawn_cleanup(state: Shared) {
             if n > 0 {
                 tracing::info!("removed {n} abandoned upload sessions");
             }
+            // Agents that stay connected for weeks are swept too, not only
+            // when they (re)connect.
+            crate::agents::partials::sweep_online(&state).await;
             wait = SWEEP_EVERY;
         }
     });

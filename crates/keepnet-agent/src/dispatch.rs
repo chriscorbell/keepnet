@@ -121,6 +121,9 @@ pub async fn handle(ctx: Arc<Ctx>, out: Out, id: u64, request: AgentRequest) {
         AgentRequest::Write(request) => ops::write::handle(&ctx, &out, id, request).await,
         AgentRequest::Hash(request) => ops::hash::handle(&ctx, &out, id, request).await,
         AgentRequest::Tree { path } => ops::hash::tree(&ctx, &out, id, path).await,
+        AgentRequest::Partials(request) => {
+            ops::write::partials::handle(&ctx, &out, id, request).await
+        }
     }
 }
 

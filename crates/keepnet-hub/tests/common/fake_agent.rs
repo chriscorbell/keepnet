@@ -54,6 +54,14 @@ impl FakeOpts {
         self
     }
 
+    /// Advertises the `partials` capability: the fake answers a sweep with
+    /// zero counts and records it in [`FakeAgent::requests`].
+    pub fn with_partials(mut self) -> Self {
+        self.capabilities
+            .push(keepnet_proto::agent::CAP_PARTIALS.to_string());
+        self
+    }
+
     /// Advertises the `index` capability.
     pub fn with_index(mut self) -> Self {
         self.capabilities.push(CAP_INDEX.to_string());
@@ -402,6 +410,27 @@ impl FakeAgent {
         self.shared.writes_done.lock().unwrap().clone()
     }
 
+    /// The id lists of every partial-file sweep the hub asked for:
+    /// `(live uploads, live receives)`, each sorted.
+    pub fn sweeps(&self) -> Vec<(Vec<String>, Vec<String>)> {
+        self.requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                AgentRequest::Partials(
+                    keepnet_proto::agent::partials::PartialsRequest::Sweep {
+                        mut live_uploads,
+                        mut live_receives,
+                    },
+                ) => {
+                    live_uploads.sort();
+                    live_receives.sort();
+                    Some((live_uploads, live_receives))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn read_requests(&self) -> usize {
         self.requests()
             .iter()
@@ -598,6 +627,18 @@ impl Ctx {
             } => {
                 self.read_range(id, transfer_id, path, offset, length).await;
             }
+            AgentRequest::Partials(_) => self.reply(
+                id,
+                false,
+                Ok(AgentResponse::Partials(
+                    keepnet_proto::agent::partials::PartialsResponse::Swept {
+                        removed_uploads: 0,
+                        removed_receives: 0,
+                        forgotten: 0,
+                        kept: 0,
+                    },
+                )),
+            ),
             // The fake agent never advertises `hash`.
             AgentRequest::Hash(_) | AgentRequest::Tree { .. } => self.reply(
                 id,

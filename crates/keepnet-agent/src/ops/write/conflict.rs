@@ -105,6 +105,7 @@ mod tests {
             trash,
             uploads: UploadLocks::default(),
             receipts: Default::default(),
+            partials: Default::default(),
         }
     }
 

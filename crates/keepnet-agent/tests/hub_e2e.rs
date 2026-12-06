@@ -4,6 +4,7 @@ mod support;
 
 use keepnet_agent::{AgentConfig, JoinOptions, Timings};
 use keepnet_proto::agent::hash::CAP_HASH;
+use keepnet_proto::agent::partials::CAP_PARTIALS;
 use keepnet_proto::agent::write::CAP_FS_WRITE;
 use keepnet_proto::agent::{
     AgentEvent, AgentMessage, AgentRequest, CAP_FS_READ, CAP_INDEX, DIR_CHUNK_ENTRIES, HubMessage,
@@ -42,6 +43,7 @@ fn fast_timings() -> Timings {
         handshake_timeout: Duration::from_secs(5),
         idle_timeout: Duration::from_secs(60),
         volumes_interval: Duration::from_secs(60),
+        partial_grace: keepnet_agent::ops::write::partials::GRACE,
     }
 }
 
@@ -215,7 +217,7 @@ async fn hello_and_liveness() {
     assert_eq!(conn.hello.protocol_version, PROTOCOL_VERSION);
     assert_eq!(
         conn.hello.capabilities,
-        [CAP_FS_READ, CAP_INDEX, CAP_FS_WRITE, CAP_HASH]
+        [CAP_FS_READ, CAP_INDEX, CAP_FS_WRITE, CAP_HASH, CAP_PARTIALS]
     );
     assert_eq!(conn.hello.os, std::env::consts::OS);
     assert_eq!(conn.hello.arch, std::env::consts::ARCH);

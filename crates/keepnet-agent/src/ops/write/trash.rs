@@ -197,7 +197,7 @@ pub fn restore(ctx: &WriteCtx, id: &str, work: &Work) -> Result<FileEntry, Error
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-                move_by_copy(&item, &native, work)?
+                move_by_copy(ctx, &item, &native, work)?
             }
             Err(e) => return Err(ioe(&e, &item)),
         };
@@ -829,6 +829,7 @@ mod tests {
             },
             uploads: UploadLocks::default(),
             receipts: Default::default(),
+            partials: Default::default(),
         }
     }
 
@@ -1197,6 +1198,7 @@ mod tests {
             },
             uploads: UploadLocks::default(),
             receipts: Default::default(),
+            partials: Default::default(),
         }
     }
 

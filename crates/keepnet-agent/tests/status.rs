@@ -25,6 +25,7 @@ fn slow_retry() -> Timings {
         handshake_timeout: Duration::from_secs(5),
         idle_timeout: Duration::from_secs(60),
         volumes_interval: Duration::from_secs(60),
+        partial_grace: keepnet_agent::ops::write::partials::GRACE,
     }
 }
 
