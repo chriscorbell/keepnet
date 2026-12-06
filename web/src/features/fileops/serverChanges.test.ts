@@ -43,6 +43,7 @@ function setup(initial: TransferJob[]) {
       return () => void listeners.delete(l)
     },
     publish: (c) => changes.push(c),
+    loaded: () => true,
   })
   return {
     changes,
@@ -67,11 +68,18 @@ describe('startServerJobChanges', () => {
     t.stop()
   })
 
-  it('says nothing about finished jobs it sees for the first time (the history after a reload)', () => {
+  it('says nothing about finished jobs in the first list (the history after a reload)', () => {
     const t = setup([job('move', 'done', [item('a.txt', 'done', 'dir')])])
     expect(t.changes).toEqual([])
     t.set([job('move', 'done', [item('a.txt', 'done', 'dir')])])
     expect(t.changes).toEqual([])
+    t.stop()
+  })
+
+  it('refreshes for a job that is first seen finished later (done elsewhere between two polls)', () => {
+    const t = setup([])
+    t.set([{ ...job('copy', 'done', [item('a.txt', 'done')]), id: 'j2' }])
+    expect(t.changes).toEqual([{ kind: 'folder', node: 'node-b', dir: '/srv/dest' }])
     t.stop()
   })
 

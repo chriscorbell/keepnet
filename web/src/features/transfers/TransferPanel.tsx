@@ -135,15 +135,21 @@ export function TransferPanel() {
     if (newest !== null && isActive(newest)) setCollapsed(false)
     else if (newest !== null && seenNewest === null && newest.serverId !== null) setCollapsed(true)
   }
-  // Only jobs that finish while the page is open are announced, not the history.
-  const [openedAt] = useState(() => Date.now())
+  // Only jobs that finish while the page is open are announced, not the history: hub jobs that
+  // were already finished when the panel first saw them. (Kept in a set that only grows.)
+  const [history] = useState(() => ({ known: new Set<string>(), finished: new Set<string>() }))
+  for (const j of jobs) {
+    if (history.known.has(j.id)) continue
+    history.known.add(j.id)
+    if (j.serverId !== null && isFinished(j)) history.finished.add(j.id)
+  }
 
   if (jobs.length === 0) return null
 
   const active = jobs.filter(isActive)
   const finished = jobs.filter(isFinished)
   const lastFinished = finished
-    .filter((j) => (j.finishedAt ?? 0) >= openedAt)
+    .filter((j) => !history.finished.has(j.id))
     .reduce<Job | null>((a, j) => (a === null || (j.finishedAt ?? 0) > (a.finishedAt ?? 0) ? j : a), null)
   const announcement = lastFinished
     ? `${lastFinished.status === 'done' ? 'Finished' : lastFinished.status === 'cancelled' ? 'Cancelled' : 'Failed'}: ${lastFinished.title}`

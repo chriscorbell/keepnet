@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { describeError } from '../../api/client'
-import { cancelTransfer, getServerJobs, refreshServerJobs, resolveTransfer, subscribeServerJobs } from '../transfers/server'
+import { cancelTransfer, getServerJobs, refreshServerJobs, resolveTransfer, serverJobsLoaded, subscribeServerJobs } from '../transfers/server'
 import { publishChange } from './changes'
 import { useConflictResolver, useNotices } from './FileOpsProvider'
 import { startServerConflicts } from './serverConflicts'
@@ -27,6 +27,6 @@ export function ServerConflicts() {
       }),
     [resolver, notices],
   )
-  useEffect(() => startServerJobChanges({ getJobs: getServerJobs, subscribe: subscribeServerJobs, publish: publishChange }), [])
+  useEffect(() => startServerJobChanges({ getJobs: getServerJobs, subscribe: subscribeServerJobs, publish: publishChange, loaded: serverJobsLoaded }), [])
   return null
 }

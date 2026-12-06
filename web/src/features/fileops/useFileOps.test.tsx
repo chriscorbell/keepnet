@@ -23,6 +23,7 @@ vi.mock('../transfers/server', () => ({
   getServerJobs: () => [],
   subscribeServerJobs: () => () => undefined,
   refreshServerJobs: () => Promise.resolve(),
+  serverJobsLoaded: () => true,
 }))
 let nodeList: NodeSummary[] = []
 vi.mock('../nodes/nodes', () => ({ getKnownNodes: () => nodeList }))

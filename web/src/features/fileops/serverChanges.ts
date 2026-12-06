@@ -12,18 +12,25 @@ export function startServerJobChanges(deps: {
   getJobs(): readonly TransferJob[]
   subscribe(listener: () => void): () => void
   publish(change: Change): void
+  /** True once the list came from the hub (a poll answered), not only from this tab's own requests. */
+  loaded(): boolean
 }): () => void {
   /** Per job: the sources already reported as done, and the last state. */
   const seen = new Map<string, { done: Set<string>; state: string }>()
+  /** Set after the first list from the hub was taken in: finished jobs in it are history. */
+  let baselined = false
 
   const check = () => {
+    const history = !baselined
+    if (deps.loaded()) baselined = true
     const changes = new Map<string, Change>()
     const add = (c: Change) => changes.set(c.kind === 'trash' ? `t:${c.node}` : c.kind === 'node' ? `n:${c.node}` : `f:${c.node}:${c.dir}`, c)
     for (const job of deps.getJobs()) {
       const before = seen.get(job.id)
       const finished = job.state === 'done' || job.state === 'failed' || job.state === 'cancelled'
-      if (before === undefined && finished) {
-        // History (the first list after a reload): nothing changed just now.
+      if (before === undefined && finished && history) {
+        // History (the first list after a reload): nothing changed just now. A job first seen
+        // finished later (started and done elsewhere between two polls) did change things.
         seen.set(job.id, { done: new Set(job.items.filter((i) => i.status === 'done').map((i) => i.source)), state: job.state })
         continue
       }

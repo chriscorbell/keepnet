@@ -254,6 +254,7 @@ vi.mock('../transfers/server', () => ({
     return () => void serverMock.listeners.delete(l)
   },
   pollFailures: vi.fn(() => 0),
+  serverJobsLoaded: () => true,
   refreshServerJobs: vi.fn(async () => undefined),
 }))
 

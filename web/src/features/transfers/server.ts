@@ -20,6 +20,8 @@ let inflight: Promise<void> | null = null
 let again = false
 /** Polls that failed in a row (the hub is unreachable or erroring); 0 after one that worked. */
 let failures = 0
+/** True once a poll answered since the last reset: the list is the hub's, not just what this tab started. */
+let loaded = false
 const listeners = new Set<() => void>()
 
 function notify() {
@@ -30,9 +32,10 @@ function jobUrl(template: string, id: string): string {
   return template.replace('{id}', encodeURIComponent(id))
 }
 
-/** Replaces the list (a poll's answer). Keeps the old array when nothing changed. */
+/** Replaces the list (a poll's answer). Keeps the old array when nothing changed (but the first answer is always news). */
 function setJobs(next: readonly TransferJob[]) {
-  if (JSON.stringify(next) === JSON.stringify(jobs)) return
+  if (loaded && JSON.stringify(next) === JSON.stringify(jobs)) return
+  loaded = true
   jobs = next
   notify()
 }
@@ -106,6 +109,11 @@ export function getServerJobs(): readonly TransferJob[] {
   return jobs
 }
 
+/** True once the hub answered a poll (since the last reset). */
+export function serverJobsLoaded(): boolean {
+  return loaded
+}
+
 /** Polls that failed in a row since the last one that worked. */
 export function pollFailures(): number {
   return failures
@@ -158,6 +166,7 @@ export function resetServerJobs(): void {
   version++
   epoch++
   failures = 0
+  loaded = false
   if (jobs.length === 0) return
   jobs = []
   notify()
