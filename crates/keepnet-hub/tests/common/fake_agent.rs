@@ -28,6 +28,8 @@ pub struct FakeOpts {
     pub slow_ms: Option<u64>,
     pub volumes: Vec<Volume>,
     pub hostname: String,
+    /// Reads behave as if the file had shrunk to nothing after the stat.
+    pub read_as_empty: bool,
 }
 
 impl Default for FakeOpts {
@@ -39,6 +41,7 @@ impl Default for FakeOpts {
             slow_ms: None,
             volumes: vec![],
             hostname: "fake-host".into(),
+            read_as_empty: false,
         }
     }
 }
@@ -427,7 +430,7 @@ impl Ctx {
                 Err(ErrorBody::new(ErrorCode::IsADirectory, "is a directory")),
             );
         }
-        let size = md.len();
+        let size = if self.opts.read_as_empty { 0 } else { md.len() };
         if offset > size {
             return self.reply(
                 id,

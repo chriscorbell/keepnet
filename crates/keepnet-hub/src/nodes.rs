@@ -98,3 +98,49 @@ pub fn touch_last_seen(conn: &Connection, id: &str, now: i64) -> rusqlite::Resul
     )?;
     Ok(())
 }
+
+/// Deletes join tokens that expired or were used more than a day ago.
+pub fn purge_join_tokens(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    let cutoff = now - 24 * 3600 * 1000;
+    conn.execute(
+        "DELETE FROM join_tokens WHERE expires_at < ?1 OR (used_at IS NOT NULL AND used_at < ?1)",
+        [cutoff],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+
+    #[tokio::test]
+    async fn old_join_tokens_are_purged() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("k.db")).unwrap();
+        let day = 24 * 3600 * 1000i64;
+        let now = 100 * day;
+        let left: Vec<String> = db
+            .call(move |c| {
+                // (hash, expires_at, used_at)
+                let rows = [
+                    ("live", now + 1000, None),
+                    ("just-expired", now - 1000, None),
+                    ("old-expired", now - 2 * day, None),
+                    ("old-used", now + 1000, Some(now - 2 * day)),
+                    ("recently-used", now + 1000, Some(now - 1000)),
+                ];
+                for (hash, exp, used) in rows {
+                    c.execute(
+                        "INSERT INTO join_tokens(token_hash, created_at, expires_at, used_at) VALUES (?1, 0, ?2, ?3)",
+                        rusqlite::params![hash, exp, used],
+                    )?;
+                }
+                assert_eq!(purge_join_tokens(c, now)?, 2);
+                let mut stmt = c.prepare("SELECT token_hash FROM join_tokens ORDER BY token_hash")?;
+                stmt.query_map([], |r| r.get(0))?.collect()
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, ["just-expired", "live", "recently-used"]);
+    }
+}

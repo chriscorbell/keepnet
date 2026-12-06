@@ -1,4 +1,4 @@
-const TYPES: Record<string, string> = {
+const TYPES = new Map<string, string>(Object.entries({
   txt: 'text/plain',
   md: 'text/markdown',
   csv: 'text/csv',
@@ -33,11 +33,11 @@ const TYPES: Record<string, string> = {
   webm: 'video/webm',
   mov: 'video/quicktime',
   avi: 'video/x-msvideo',
-}
+}))
 
 /** A MIME type from the file name's extension, or `application/octet-stream`. */
 export function mimeFromName(name: string): string {
   const dot = name.lastIndexOf('.')
   if (dot <= 0) return 'application/octet-stream'
-  return TYPES[name.slice(dot + 1).toLowerCase()] ?? 'application/octet-stream'
+  return TYPES.get(name.slice(dot + 1).toLowerCase()) ?? 'application/octet-stream'
 }

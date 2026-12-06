@@ -3,7 +3,7 @@
 use super::extract::ApiJson;
 use crate::audit;
 use crate::auth::guard::OptionalUser;
-use crate::auth::password::{dummy_hash, hash_password_async, verify_password_async};
+use crate::auth::password::{dummy_hash_async, hash_password_async, verify_password_async};
 use crate::auth::session;
 use crate::auth::{AuthUser, ClientInfo};
 use crate::error::{ApiErr, ApiResult};
@@ -150,19 +150,21 @@ async fn login(
     let user_key = format!("user:{}", username.to_lowercase());
     let keys = [ip_key.as_str(), user_key.as_str()];
 
-    if let Err(wait) = state.limiter.check(&keys) {
+    if !state.setup_done().await? {
+        return Err(ApiErr::new(
+            ErrorCode::SetupRequired,
+            "create the owner account first",
+        ));
+    }
+    // Check and count the attempt in one step so a parallel burst cannot all
+    // pass the check before any failure is recorded; a success clears it.
+    if let Err(wait) = state.limiter.reserve(&keys) {
         let mut err = ApiErr::new(
             ErrorCode::RateLimited,
             "too many failed sign-in attempts; wait before trying again",
         );
         err.0.retry_after_ms = Some(wait.as_millis().max(1) as u64);
         return Err(err);
-    }
-    if !state.setup_done().await? {
-        return Err(ApiErr::new(
-            ErrorCode::SetupRequired,
-            "create the owner account first",
-        ));
     }
 
     let lookup = username.clone();
@@ -180,12 +182,18 @@ async fn login(
 
     let (stored, found) = match &user {
         Some((_, _, hash)) => (hash.clone(), true),
-        None => (dummy_hash().to_string(), false),
+        None => (dummy_hash_async().await, false),
     };
-    let ok = verify_password_async(req.password, stored).await && found;
+    let ok = {
+        let _slot = state
+            .verify_slots
+            .acquire()
+            .await
+            .map_err(|_| ApiErr::internal("password verification unavailable"))?;
+        verify_password_async(req.password, stored).await && found
+    };
 
     let Some((user_id, canonical, _)) = user.filter(|_| ok) else {
-        state.limiter.record_failure(&keys);
         audit::record(
             &state.db,
             "anonymous",

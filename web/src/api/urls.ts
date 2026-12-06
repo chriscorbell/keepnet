@@ -51,7 +51,8 @@ export function browseHref(node: string, wirePath: string): string {
 function fill(template: string, params: Record<string, string>): string {
   let out = template
   for (const [key, value] of Object.entries(params)) {
-    out = out.replace(`{${key}}`, value).replace(`{*${key}}`, value)
+    // Function replacers: a string replacement would interpret `$$`, `$&`, `$'` in values.
+    out = out.replace(`{${key}}`, () => value).replace(`{*${key}}`, () => value)
   }
   return out
 }

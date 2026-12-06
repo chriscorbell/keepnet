@@ -5,6 +5,7 @@ mod support;
 use keepnet_agent::{AgentConfig, JoinOptions, Timings};
 use keepnet_proto::agent::{
     AgentEvent, AgentMessage, AgentRequest, CAP_FS_READ, DIR_CHUNK_ENTRIES, HubMessage,
+    RequestFrame, ResponseResult,
 };
 use keepnet_proto::{EntryKind, ErrorCode, PROTOCOL_VERSION};
 use std::path::Path;
@@ -475,6 +476,39 @@ async fn a_slow_read_does_not_block_listing_and_can_be_cancelled() {
 
     // The connection is still healthy afterwards.
     assert!(conn.stat(s(&file)).await.is_ok());
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn a_reused_request_id_is_rejected_without_disturbing_the_first() {
+    let (hub, sb, agent, mut conn) = connected(None).await;
+    let file = sb.data().join("big.bin");
+    std::fs::write(&file, vec![1u8; 8 << 20]).unwrap();
+    hub.shared.chunk_delay_ms.store(30, Ordering::SeqCst);
+
+    let (read_id, pending) = conn.start_read(s(&file), 0, None);
+    let started = conn.next_frame().await;
+    assert_eq!(started.id, read_id);
+
+    // The same id again while the first is still uploading.
+    conn.send(ToAgent::Msg(HubMessage::Request(RequestFrame {
+        id: read_id,
+        request: AgentRequest::Stat {
+            path: s(&sb.data()).to_string(),
+        },
+    })));
+    let rejected = conn.next_frame().await;
+    assert_eq!((rejected.id, rejected.more), (read_id, false));
+    match rejected.result {
+        ResponseResult::Err(e) => assert_eq!(e.code, ErrorCode::InvalidRequest),
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+
+    // The first request carries on and finishes.
+    hub.shared.chunk_delay_ms.store(0, Ordering::SeqCst);
+    let result = pending.finish().await;
+    assert!(result.complete);
+    assert_eq!(result.bytes.len(), 8 << 20);
     agent.stop().await;
 }
 

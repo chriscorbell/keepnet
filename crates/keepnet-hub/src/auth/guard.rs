@@ -11,8 +11,14 @@ use axum::http::{HeaderMap, HeaderValue, Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use keepnet_proto::ErrorCode;
-use keepnet_proto::routes::{CSRF_HEADER, CSRF_HEADER_VALUE, LOGIN, SESSION, SETUP};
+use keepnet_proto::routes::{
+    CSRF_HEADER, CSRF_HEADER_VALUE, LOGIN, SESSION, SESSION_COOKIE, SETUP,
+};
 use std::net::SocketAddr;
+
+fn session_cookie_prefix() -> String {
+    format!("{SESSION_COOKIE}=")
+}
 
 /// Routes reachable without a session.
 fn is_public(path: &str) -> bool {
@@ -156,7 +162,15 @@ pub async fn api_guard(State(state): State<Shared>, mut req: Request, next: Next
         .map(|s| s.token.clone());
     req.extensions_mut().insert(MaybeSession(session));
     let mut resp = next.run(req).await;
+    // A handler that already set the session cookie (logout clears it) wins:
+    // never follow a clearing cookie with a renewed live one.
+    let sets_session_cookie = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|v| v.as_bytes().starts_with(session_cookie_prefix().as_bytes()));
     if let Some(token) = renewed_token
+        && !sets_session_cookie
         && let Ok(v) = HeaderValue::from_str(&session::set_cookie(&token, state.cookie_secure))
     {
         resp.headers_mut().append(header::SET_COOKIE, v);

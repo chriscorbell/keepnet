@@ -1,9 +1,11 @@
 import { useState, type FormEvent } from 'react'
-import { describeError } from '../../api/client'
+import { ApiError, describeError } from '../../api/client'
 import * as api from '../../api/endpoints'
 import { MIN_PASSWORD_LEN } from '../../proto/generated'
+import type { SessionInfo } from '../../proto/generated'
 import { Button } from '../../ui/Button'
 import { AuthCard } from './AuthCard'
+import { COOKIE_DROPPED } from './messages'
 
 /** Returns a message when the form isn't valid yet, else null. */
 export function validateSetup(username: string, password: string, confirm: string): string | null {
@@ -14,7 +16,7 @@ export function validateSetup(username: string, password: string, confirm: strin
   return null
 }
 
-export function SetupScreen({ onDone }: { onDone: () => void }) {
+export function SetupScreen({ onDone }: { onDone: () => Promise<SessionInfo | null> }) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
@@ -32,9 +34,16 @@ export function SetupScreen({ onDone }: { onDone: () => void }) {
     setError(null)
     try {
       await api.setup({ username: username.trim(), password })
-      onDone()
+      const info = await onDone()
+      if (info && !info.user) setError(COOKIE_DROPPED)
     } catch (err) {
-      setError(describeError(err))
+      if (err instanceof ApiError && err.code === 'already_set_up') {
+        // Someone else created the owner first: recheck, which moves on to the login screen.
+        await onDone()
+      } else {
+        setError(describeError(err))
+      }
+    } finally {
       setBusy(false)
     }
   }

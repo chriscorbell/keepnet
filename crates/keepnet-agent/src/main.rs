@@ -83,7 +83,7 @@ fn real_main(cli: Cli) -> Result<()> {
             token,
             allow_insecure_http,
             ca_cert,
-        } => runtime()?.block_on(async {
+        } => run_async(async {
             let opts = keepnet_agent::JoinOptions {
                 allow_insecure_http,
                 ca_cert,
@@ -97,7 +97,7 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("Start the agent with: keepnet-agent run");
             Ok(())
         }),
-        Command::Run => runtime()?.block_on(async {
+        Command::Run => run_async(async {
             let shutdown = CancellationToken::new();
             tokio::spawn(wait_for_signal(shutdown.clone()));
             keepnet_agent::run(&config_path, shutdown).await
@@ -105,14 +105,28 @@ fn real_main(cli: Cli) -> Result<()> {
     }
 }
 
-/// A small runtime: the agent is idle most of the time.
+/// A small runtime: the agent is idle most of the time. The blocking pool is
+/// generous because file system calls on a hung network mount block their
+/// thread until the OS gives up; a few dead mounts must not starve everything
+/// else. Idle threads exit after a few seconds, so the cap costs nothing when
+/// unused.
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(16)
+        .max_blocking_threads(128)
         .thread_keep_alive(Duration::from_secs(5))
         .enable_all()
         .build()?)
+}
+
+/// Runs `fut` to completion on a fresh runtime, then shuts the runtime down
+/// without waiting more than 2 s for blocking tasks: dropping a runtime waits
+/// for them, and one stuck on a dead mount would hang the exit forever.
+fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> {
+    let rt = runtime()?;
+    let result = rt.block_on(fut);
+    rt.shutdown_timeout(Duration::from_secs(2));
+    result
 }
 
 #[cfg(unix)]

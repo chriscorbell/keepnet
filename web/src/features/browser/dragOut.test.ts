@@ -110,3 +110,28 @@ describe('mimeFromName', () => {
     expect(mimeFromName('README')).toBe('application/octet-stream')
   })
 })
+
+describe('mimeFromName with prototype-chain names', () => {
+  it.each(['a.constructor', 'a.__proto__', 'a.toString', 'a.hasOwnProperty', 'a.valueOf'])('%s is octet-stream', (name) => {
+    expect(mimeFromName(name)).toBe('application/octet-stream')
+  })
+})
+
+describe('buildDragPayload with a whole folder or a huge selection', () => {
+  const many = Array.from({ length: 3000 }, (_, i) => entry(`file-${i}.txt`, { path: `/home/me/big/file-${i}.txt` }))
+  const folder = { path: '/home/me/big', total: many.length }
+
+  it('zips the folder itself when every entry is selected', () => {
+    const p = buildDragPayload({ origin, node: 'n', dragged: many[0]!, selected: many, folder })
+    expect(p.tooLarge).toBeUndefined()
+    expect(p.fileName).toBe('big.zip')
+    expect(p.url).toBe('http://hub.example.lan:7340/api/v1/nodes/n/zip?path=%2Fhome%2Fme%2Fbig&name=big.zip')
+  })
+
+  it('refuses a zip URL that would be too long', () => {
+    const p = buildDragPayload({ origin, node: 'n', dragged: many[0]!, selected: many.slice(0, 2000), folder })
+    expect(p.tooLarge).toBe(true)
+    expect(p.url).toBe('')
+    expect(p.downloadUrl).toBe('')
+  })
+})

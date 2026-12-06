@@ -1,5 +1,6 @@
+import { useMemo } from 'react'
 import { ArrowUp, Download, FileArchive, LayoutGrid, List, RefreshCw } from 'lucide-react'
-import { rawHref, zipHref } from '../../api/urls'
+import { rawHref } from '../../api/urls'
 import type { FileEntry } from '../../proto/generated'
 import { Link } from '../../ui/Link'
 import { browseHref } from '../../api/urls'
@@ -7,10 +8,7 @@ import { parentPath } from '../../app/paths'
 import type { SortKey, SortState } from './sort'
 import type { ViewMode } from './viewPrefs'
 import { OFFLINE_TITLE } from './viewTypes'
-
-export function zipName(node: string, items: readonly FileEntry[]): string {
-  return items.length === 1 && items[0] ? `${items[0].name}.zip` : `${node}-files.zip`
-}
+import { planZip, ZIP_TOO_LARGE_TITLE } from './zipPlan'
 
 interface Props {
   node: string
@@ -29,6 +27,11 @@ interface Props {
 export function Toolbar({ node, path, total, selection, view, onView, sort, onSortKey, onSortDir, onReload, disabled }: Props) {
   const only = selection.length === 1 ? selection[0] : undefined
   const asZip = selection.length > 1 || only?.kind === 'dir'
+  // Rebuilding a multi-thousand-path URL on every render is wasteful, so keep it until the selection changes.
+  const zip = useMemo(
+    () => (asZip ? planZip(node, selection, { path, total }) : null),
+    [asZip, node, selection, path, total],
+  )
   const count =
     selection.length > 0 ? `${selection.length} of ${total} selected` : `${total.toLocaleString()} ${total === 1 ? 'item' : 'items'}`
 
@@ -83,22 +86,18 @@ export function Toolbar({ node, path, total, selection, view, onView, sort, onSo
 
       {selection.length > 0 &&
         (asZip ? (
-          disabled ? (
-            <span className="tool-link is-disabled" data-testid="download-zip" aria-disabled="true" title={OFFLINE_TITLE}>
+          disabled || zip === null || !zip.ok ? (
+            <span
+              className="tool-link is-disabled"
+              data-testid="download-zip"
+              aria-disabled="true"
+              title={disabled ? OFFLINE_TITLE : ZIP_TOO_LARGE_TITLE}
+            >
               <FileArchive size={16} aria-hidden="true" />
               Download as zip
             </span>
           ) : (
-            <a
-              className="tool-link"
-              data-testid="download-zip"
-              href={zipHref(
-                node,
-                selection.map((e) => e.path),
-                zipName(node, selection),
-              )}
-              download={zipName(node, selection)}
-            >
+            <a className="tool-link" data-testid="download-zip" href={zip.href} download={zip.name}>
               <FileArchive size={16} aria-hidden="true" />
               Download as zip
             </a>

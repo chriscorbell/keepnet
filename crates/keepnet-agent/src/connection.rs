@@ -376,10 +376,13 @@ async fn serve(ws: Ws, ctx: Arc<Ctx>, shutdown: &CancellationToken, t: &Timings)
         tokio::select! {
             _ = shutdown.cancelled() => {
                 inflight.abort_all();
-                let _ = tx.send(Message::Close(Some(CloseFrame {
+                // Bounded: if the writer is stuck the queue stays full, and
+                // shutdown must not wait for room in it.
+                let close = Message::Close(Some(CloseFrame {
                     code: CloseCode::Away,
                     reason: "agent shutting down".into(),
-                }))).await;
+                }));
+                let _ = tokio::time::timeout(CLOSE_QUEUE_WAIT, tx.send(close)).await;
                 break End::Shutdown;
             }
             _ = &mut idle => {
@@ -420,10 +423,7 @@ async fn serve(ws: Ws, ctx: Arc<Ctx>, shutdown: &CancellationToken, t: &Timings)
     drop(stop_volumes);
     drop(tx);
     // Let the writer flush the close frame (and our reply to the hub's).
-    if tokio::time::timeout(Duration::from_secs(2), writer)
-        .await
-        .is_err()
-    {
+    if !stop_writer(writer, WRITER_GRACE).await {
         tracing::debug!("the connection didn't close cleanly");
     }
     if matches!(end, End::Shutdown) {
@@ -441,6 +441,22 @@ async fn serve(ws: Ws, ctx: Arc<Ctx>, shutdown: &CancellationToken, t: &Timings)
     Ok(end)
 }
 
+/// How long shutdown waits for room in the writer's queue for the close frame.
+const CLOSE_QUEUE_WAIT: Duration = Duration::from_secs(1);
+/// How long the writer gets to flush and close before it is aborted.
+const WRITER_GRACE: Duration = Duration::from_secs(2);
+
+/// Waits up to `grace` for the writer to finish; aborts it if it doesn't, so a
+/// writer stuck on a dead socket doesn't outlive the connection. Returns
+/// whether it finished by itself.
+async fn stop_writer(mut writer: tokio::task::JoinHandle<()>, grace: Duration) -> bool {
+    if tokio::time::timeout(grace, &mut writer).await.is_ok() {
+        return true;
+    }
+    writer.abort();
+    false
+}
+
 fn handle_text(
     text: &str,
     ctx: &Arc<Ctx>,
@@ -451,10 +467,13 @@ fn handle_text(
     match serde_json::from_str::<HubMessage>(text) {
         Ok(HubMessage::Request(frame)) => {
             let (ctx, out) = (ctx.clone(), tx.clone());
-            inflight.spawn(
-                frame.id,
-                dispatch::handle(ctx, out, frame.id, frame.request),
-            );
+            let id = frame.id;
+            if inflight
+                .spawn(id, dispatch::handle(ctx, out, id, frame.request))
+                .is_err()
+            {
+                reject_duplicate(tx, id);
+            }
         }
         Ok(HubMessage::Cancel { id }) => {
             if inflight.cancel(id) {
@@ -471,7 +490,12 @@ fn handle_text(
             // answer so the hub doesn't wait for it.
             match keepnet_proto::agent::peek_type_and_id(text) {
                 (Some(ty), Some(id)) if ty == "request" => {
-                    inflight.spawn(id, dispatch::respond_unsupported(tx.clone(), id));
+                    if inflight
+                        .spawn(id, dispatch::respond_unsupported(tx.clone(), id))
+                        .is_err()
+                    {
+                        reject_duplicate(tx, id);
+                    }
                 }
                 (ty, _) => tracing::debug!("ignoring an unknown message (type {ty:?})"),
             }
@@ -479,14 +503,38 @@ fn handle_text(
     }
 }
 
+/// Answers a request whose id is already being served with `InvalidRequest`.
+/// The running request is not disturbed. (The answer carries the reused id, so
+/// a hub that matches responses by id sees it as the reply to its first
+/// request; reusing an id is a hub bug.)
+fn reject_duplicate(tx: &Out, id: u64) {
+    tracing::warn!("the hub reused request id {id} while it was still running; rejecting");
+    let err = ErrorBody::new(
+        ErrorCode::InvalidRequest,
+        format!("request id {id} is already in use"),
+    );
+    tokio::spawn(dispatch::respond_error(tx.clone(), id, err));
+}
+
 /// Pushes `AgentEvent::Volumes` when mounts change or free space moves 1 %.
+///
+/// A scan can hang on a dead network mount. Scans never stack: a tick that
+/// finds the previous scan still running is skipped, and each scan is waited
+/// for at most [`dispatch::OP_TIMEOUT`].
 async fn watch_volumes(tx: Out, every: Duration) {
-    let mut last = ops::volumes::collect().await;
+    let mut last = scan_volumes().await.unwrap_or_default();
     let mut tick = tokio::time::interval_at(Instant::now() + every, every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let now = ops::volumes::collect().await;
+        if ops::volumes::scan_in_progress() {
+            tracing::debug!("the previous volume scan is still running; skipping this check");
+            continue;
+        }
+        let Some(now) = scan_volumes().await else {
+            tracing::warn!("scanning the volumes is taking too long (an unresponsive mount?)");
+            continue;
+        };
         if ops::volumes::volumes_changed(&last, &now) {
             let event = AgentMessage::Event(AgentEvent::Volumes {
                 volumes: now.clone(),
@@ -497,6 +545,12 @@ async fn watch_volumes(tx: Out, every: Duration) {
             last = now;
         }
     }
+}
+
+async fn scan_volumes() -> Option<Vec<keepnet_proto::Volume>> {
+    tokio::time::timeout(dispatch::OP_TIMEOUT, ops::volumes::collect())
+        .await
+        .ok()
 }
 
 struct AbortOnDrop(tokio::task::AbortHandle);
@@ -531,6 +585,32 @@ mod tests {
             let d = b.next_delay(jitter()).as_secs_f64();
             assert!((8.0..=12.0).contains(&d), "{d}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_stuck_writer_is_aborted() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = SetOnDrop(dropped.clone());
+        let stuck = tokio::spawn(async move {
+            let _flag = flag;
+            std::future::pending::<()>().await;
+        });
+        assert!(!stop_writer(stuck, Duration::from_millis(30)).await);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the writer task was aborted"
+        );
+
+        let quick = tokio::spawn(async {});
+        assert!(stop_writer(quick, Duration::from_secs(1)).await);
     }
 
     #[test]

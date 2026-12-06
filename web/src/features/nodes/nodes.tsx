@@ -30,20 +30,22 @@ export function NodesProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let timer: number | undefined
-    let ac: AbortController | null = null
+    let current: AbortController | null = null
     let stopped = false
 
     const load = async () => {
-      ac?.abort()
-      ac = new AbortController()
+      // Each call owns its controller, so a superseded call can only abort itself.
+      current?.abort()
+      const ac = new AbortController()
+      current = ac
       try {
         const list = await api.listNodes(ac.signal)
-        if (stopped) return
+        if (stopped || ac.signal.aborted) return
         setNodes(list.nodes)
         setStatus('ready')
         setError(null)
       } catch (e) {
-        if (stopped || ac.signal.aborted) return
+        if (stopped || ac.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
         setError(describeError(e))
         setStatus((s) => (s === 'ready' ? s : 'error'))
       }
@@ -65,7 +67,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
       stopped = true
-      ac?.abort()
+      current?.abort()
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }

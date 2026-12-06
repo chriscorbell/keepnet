@@ -735,7 +735,8 @@ async fn raw_head_and_conditional_requests_do_not_read() {
         .unwrap();
     assert_eq!(resp.status(), 304);
 
-    // If-Range: a matching validator honors the range, a stale one resends everything.
+    // If-Range: only the date validator honors the range (our ETags are weak,
+    // which If-Range may not match); anything else resends everything.
     let resp = e
         .hub
         .req(Method::GET, &Env::raw_url("/big.bin"), Some(&e.cookie))
@@ -744,7 +745,7 @@ async fn raw_head_and_conditional_requests_do_not_read() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.status(), 200, "a weak ETag cannot validate a range");
     drop(resp);
     let resp = e
         .hub
@@ -768,8 +769,8 @@ async fn raw_head_and_conditional_requests_do_not_read() {
     drop(resp);
 
     // Only the four real reads reached the agent (the 200 with a different
-    // If-None-Match, two If-Range 206s, one stale If-Range 200); HEAD and the
-    // 304s never did.
+    // If-None-Match, the weak-ETag and stale If-Range 200s, one date If-Range
+    // 206); HEAD and the 304s never did.
     let reads = e.agent.read_requests() - reads_before;
     assert_eq!(reads, 4, "reads: {:?}", e.agent.requests());
     e.hub.shutdown().await;
@@ -1148,4 +1149,163 @@ async fn axum_body_bytes(body: axum::body::Body) -> Vec<u8> {
         .await
         .unwrap()
         .to_vec()
+}
+
+// ---- review fixes ----
+
+#[tokio::test]
+async fn completed_downloads_report_success_to_the_agent() {
+    let e = env().await;
+    let big = pattern(BIG_LEN);
+    let resp = e.raw("/big.bin", None).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), big.as_slice());
+    let resp = e.raw("/big.bin", Some("bytes=1000-99999")).await;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.bytes().await.unwrap().len(), 99_000);
+    let resp = e.raw("/hello.txt", Some("bytes=0-4")).await;
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"hello");
+
+    eventually(5, "agent POSTs finish", || {
+        e.agent.shared.transfer_statuses.lock().unwrap().len() == 3
+    })
+    .await;
+    assert_eq!(
+        *e.agent.shared.transfer_statuses.lock().unwrap(),
+        [204, 204, 204],
+        "every completed transfer is acknowledged, none is gone"
+    );
+    // Give a stray cancel time to show up before asserting there is none.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        e.agent.shared.cancels.lock().unwrap().is_empty(),
+        "no Cancel for a finished download"
+    );
+    e.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn losing_the_agent_mid_download_ends_the_body() {
+    let e = env_with(FakeOpts {
+        slow_ms: Some(40),
+        ..FakeOpts::default()
+    })
+    .await;
+    let mut resp = e.raw("/big.bin", None).await;
+    assert_eq!(resp.status(), 200);
+    assert!(!resp.chunk().await.unwrap().unwrap().is_empty());
+    e.agent.kill();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            match resp.chunk().await {
+                Ok(Some(_)) => continue,
+                other => return other.is_err(),
+            }
+        }
+    })
+    .await
+    .expect("the body ends instead of hanging");
+    assert!(
+        outcome,
+        "the browser sees a failed download, not a short file"
+    );
+    eventually(5, "transfer slot cleared", || {
+        e.hub.hub.state().transfers.pending_count() == 0
+    })
+    .await;
+    e.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn if_range_only_honors_the_last_modified_date() {
+    let e = env().await;
+    let first = e.raw("/hello.txt", None).await;
+    let etag = h(&first, "etag");
+    let last_modified = h(&first, "last-modified");
+    assert!(etag.starts_with("W/"), "{etag}");
+    assert!(!last_modified.is_empty());
+    drop(first);
+
+    let ranged = |validator: String| {
+        let hub = &e.hub;
+        let req = hub
+            .req(Method::GET, &Env::raw_url("/hello.txt"), Some(&e.cookie))
+            .header("range", "bytes=0-4")
+            .header("if-range", validator);
+        async move { req.send().await.unwrap() }
+    };
+    // A weak ETag never validates a range: full 200.
+    let resp = ranged(etag).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"hello world\n");
+    // A matching date does.
+    let resp = ranged(last_modified).await;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"hello");
+    // A different date does not.
+    let resp = ranged("Thu, 01 Jan 1970 00:00:00 GMT".to_string()).await;
+    assert_eq!(resp.status(), 200);
+    e.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_range_past_a_shrunken_file_is_a_416_not_a_bogus_content_range() {
+    let e = env_with(FakeOpts {
+        read_as_empty: true,
+        ..FakeOpts::default()
+    })
+    .await;
+    let resp = e.raw("/hello.txt", Some("bytes=0-4")).await;
+    assert_eq!(resp.status(), 416);
+    assert_eq!(h(&resp, "content-range"), "bytes */0");
+    e.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn xml_flavored_types_are_always_attachments() {
+    let e = env().await;
+    for name in ["style.xsl", "doc.xhtml", "feed.rss", "map.kml"] {
+        std::fs::write(e._root.path().join(name), b"<x/>").unwrap();
+        let resp = e.raw(&format!("/{name}"), None).await;
+        assert_eq!(resp.status(), 200, "{name}");
+        assert!(
+            h(&resp, "content-disposition").starts_with("attachment;"),
+            "{name}: {}",
+            h(&resp, "content-disposition")
+        );
+    }
+    e.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn zip_errors_entry_never_collides_and_empty_folders_survive() {
+    let e = env().await;
+    let root = e._root.path();
+    std::fs::write(root.join("KEEPNET-ERRORS.txt"), b"mine").unwrap();
+    std::fs::create_dir_all(root.join("only-denied/inner")).unwrap();
+    std::fs::write(root.join("only-denied/denied.bin"), b"nope").unwrap();
+    std::fs::write(root.join("only-denied/inner/denied.bin"), b"nope").unwrap();
+
+    let entries = read_zip(
+        e.zip("path=/KEEPNET-ERRORS.txt&path=/only-denied")
+            .await
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec(),
+    );
+    let names: Vec<_> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "KEEPNET-ERRORS.txt",
+            "only-denied/inner/",
+            "KEEPNET-ERRORS (2).txt"
+        ],
+        "the user's file keeps its name, the unreadable-only folders stay as entries"
+    );
+    assert_eq!(entries[0].1, b"mine");
+    let text = String::from_utf8(entries[2].1.clone()).unwrap();
+    assert!(text.contains("/only-denied/denied.bin"), "{text}");
+    e.hub.shutdown().await;
 }

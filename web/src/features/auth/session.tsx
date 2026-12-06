@@ -46,15 +46,20 @@ export function AuthGate({ children }: { children: ReactNode }) {
     return () => ac.abort()
   }, [attempt])
 
-  const recheck = useCallback(() => {
-    api
-      .getSession()
-      .then((info) => setState({ status: 'ready', info }))
-      .catch((e: unknown) => setState({ status: 'error', message: describeError(e) }))
+  /** Re-reads the session. Resolves with it, or null when the hub couldn't be reached. */
+  const recheck = useCallback(async (): Promise<SessionInfo | null> => {
+    try {
+      const info = await api.getSession()
+      setState({ status: 'ready', info })
+      return info
+    } catch (e) {
+      setState({ status: 'error', message: describeError(e) })
+      return null
+    }
   }, [])
 
   useEffect(() => {
-    setSessionLostHandler(recheck)
+    setSessionLostHandler(() => void recheck())
     return () => setSessionLostHandler(null)
   }, [recheck])
 
@@ -72,11 +77,11 @@ export function AuthGate({ children }: { children: ReactNode }) {
             version,
             signOut: async () => {
               await api.logout().catch(() => undefined)
-              recheck()
+              await recheck()
             },
             signOutAll: async () => {
               await api.logoutAll().catch(() => undefined)
-              recheck()
+              await recheck()
             },
           }
         : null,

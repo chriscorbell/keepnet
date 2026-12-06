@@ -26,6 +26,20 @@ const MAX_SELECTION: usize = 10_000;
 /// Name of the entry that lists files that could not be added.
 pub const ERRORS_ENTRY: &str = "KEEPNET-ERRORS.txt";
 
+/// The name for the errors entry: [`ERRORS_ENTRY`] unless a selected
+/// top-level item already uses it (then `KEEPNET-ERRORS (2).txt`, ...).
+pub fn errors_entry_name(top_names: &HashSet<String>) -> String {
+    let taken = |n: &str| top_names.contains(n) || top_names.contains(&format!("{n}/"));
+    if !taken(ERRORS_ENTRY) {
+        return ERRORS_ENTRY.to_string();
+    }
+    let stem = ERRORS_ENTRY.trim_end_matches(".txt");
+    (2..)
+        .map(|n| format!("{stem} ({n}).txt"))
+        .find(|n| !taken(n))
+        .expect("an unused name exists")
+}
+
 pub fn routes() -> Router<Shared> {
     Router::new().route(keepnet_proto::routes::NODE_ZIP, get(zip))
 }
@@ -43,6 +57,18 @@ struct Work {
     zip_name: String,
     entry: FileEntry,
     top: bool,
+}
+
+/// Work for the zip walk: visit an item, or finish a folder once everything
+/// inside it has been handled.
+enum Task {
+    Visit(Work),
+    Close {
+        zip_name: String,
+        mtime_ms: Option<i64>,
+        /// Entries in the archive when the folder was expanded.
+        mark: usize,
+    },
 }
 
 type Chunk = Result<Bytes, std::io::Error>;
@@ -137,6 +163,7 @@ async fn zip(
         None if entries.len() == 1 => clean_zip_name(&raw_names[0]),
         None => format!("{}-files.zip", row.name),
     };
+    let top_names: HashSet<String> = names.iter().cloned().collect();
     let work: Vec<Work> = entries
         .into_iter()
         .zip(names)
@@ -152,7 +179,7 @@ async fn zip(
         Body::empty()
     } else {
         let (tx, rx) = mpsc::channel::<Chunk>(4);
-        tokio::spawn(produce(state.clone(), row.id.clone(), work, tx));
+        tokio::spawn(produce(state.clone(), row.id.clone(), work, top_names, tx));
         Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         }))
@@ -196,7 +223,13 @@ async fn send(tx: &mpsc::Sender<Chunk>, bytes: impl Into<Bytes>) -> Result<(), S
     tx.send(Ok(bytes.into())).await.map_err(|_| Stop::Closed)
 }
 
-async fn produce(state: Shared, node_id: String, items: Vec<Work>, tx: mpsc::Sender<Chunk>) {
+async fn produce(
+    state: Shared,
+    node_id: String,
+    items: Vec<Work>,
+    top_names: HashSet<String>,
+    tx: mpsc::Sender<Chunk>,
+) {
     let mut zip = ZipWriter::new();
     let mut errors: Vec<String> = Vec::new();
     let result = walk(&state, &node_id, items, &tx, &mut zip, &mut errors).await;
@@ -211,7 +244,7 @@ async fn produce(state: Shared, node_id: String, items: Vec<Work>, tx: mpsc::Sen
                         text.push_str("\r\n");
                     }
                     let h = zip
-                        .start_file(ERRORS_ENTRY, None, false)
+                        .start_file(&errors_entry_name(&top_names), None, false)
                         .map_err(|e| Stop::Fatal(e.to_string()))?;
                     send(&tx, h).await?;
                     zip.data_written(text.len() as u64);
@@ -245,11 +278,28 @@ async fn walk(
     zip: &mut ZipWriter,
     errors: &mut Vec<String>,
 ) -> Result<(), Stop> {
-    let mut stack: Vec<Work> = items.into_iter().rev().collect();
-    while let Some(w) = stack.pop() {
+    let mut stack: Vec<Task> = items.into_iter().rev().map(Task::Visit).collect();
+    while let Some(task) = stack.pop() {
         if tx.is_closed() {
             return Err(Stop::Closed);
         }
+        let w = match task {
+            Task::Visit(w) => w,
+            Task::Close {
+                zip_name,
+                mtime_ms,
+                mark,
+            } => {
+                // Every child was skipped or failed: keep the folder itself.
+                if zip.entry_count() == mark {
+                    let h = zip
+                        .add_dir(&zip_name, mtime_ms)
+                        .map_err(|e| Stop::Fatal(e.to_string()))?;
+                    send(tx, h).await?;
+                }
+                continue;
+            }
+        };
         match w.entry.kind {
             EntryKind::Dir => {
                 if w.entry.is_symlink && !w.top {
@@ -263,6 +313,11 @@ async fn walk(
                         send(tx, h).await?;
                     }
                     Ok(mut children) => {
+                        stack.push(Task::Close {
+                            zip_name: w.zip_name.clone(),
+                            mtime_ms: w.entry.mtime_ms,
+                            mark: zip.entry_count(),
+                        });
                         children.sort_by(|a, b| a.name.cmp(&b.name));
                         for c in children.into_iter().rev() {
                             if !path::is_valid_name(&c.name) {
@@ -272,12 +327,12 @@ async fn walk(
                                 ));
                                 continue;
                             }
-                            stack.push(Work {
+                            stack.push(Task::Visit(Work {
                                 wire: path::join(&w.wire, &c.name),
                                 zip_name: format!("{}/{}", w.zip_name, c.name),
                                 entry: c,
                                 top: false,
-                            });
+                            }));
                         }
                     }
                     Err(e) if fatal_code(e.code) => return Err(Stop::Fatal(e.message)),
@@ -374,6 +429,20 @@ mod tests {
                 "noext",
                 "noext (2)"
             ])
+        );
+    }
+
+    #[test]
+    fn errors_entry_avoids_selected_names() {
+        let set = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        assert_eq!(errors_entry_name(&set(&["a.txt"])), "KEEPNET-ERRORS.txt");
+        assert_eq!(
+            errors_entry_name(&set(&["KEEPNET-ERRORS.txt"])),
+            "KEEPNET-ERRORS (2).txt"
+        );
+        assert_eq!(
+            errors_entry_name(&set(&["KEEPNET-ERRORS.txt", "KEEPNET-ERRORS (2).txt"])),
+            "KEEPNET-ERRORS (3).txt"
         );
     }
 

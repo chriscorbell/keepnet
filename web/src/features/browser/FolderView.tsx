@@ -91,10 +91,15 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
         node,
         dragged: entry,
         selected: sorted.filter((x) => sel.selected.has(x.path)),
+        folder: { path, total: sorted.length },
       })
+      if (payload.tooLarge) {
+        e.preventDefault()
+        return
+      }
       applyDragPayload(e.dataTransfer, payload)
     },
-    [disabled, node, sorted, sel.selected],
+    [disabled, node, path, sorted, sel.selected],
   )
 
   const onKey = useEffectEvent((e: KeyboardEvent) => {
@@ -116,6 +121,10 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
       navigate(browseHref(node, parentPath(path)))
     } else if (NAV_KEYS.has(e.key) && plain && inScope) {
       e.preventDefault()
+      // A click on a name link or sort header leaves DOM focus there. Pull it back to the list so a
+      // later Enter or Space acts on the keyboard cursor, not on whatever was clicked last.
+      const scope = target?.closest<HTMLElement>('[data-focus-scope="files"]')
+      if (scope && document.activeElement !== scope) scope.focus({ preventScroll: true })
       const next = nextIndex(e.key as NavKey, focusIndex, {
         count: sorted.length,
         columns: view === 'grid' ? columns.current : 1,
@@ -125,6 +134,9 @@ export function FolderView({ node, path, entries, disabled, banner, onReload }: 
       dispatch({ type: 'moveTo', index: next, extend: e.shiftKey })
       handle.current?.scrollToIndex(next)
     } else if (e.key === 'Enter' && plain && inScope) {
+      // Links and buttons outside the list (toolbar, breadcrumb) keep their own Enter. Inside it, an
+      // element still holding focus is one the user just tabbed to or clicked (navigation keys move
+      // focus back to the list), so it keeps Enter too.
       if (target?.closest('a, button, summary')) return
       const entry = sorted[focusIndex] ?? (selection.length === 1 ? selection[0] : undefined)
       if (entry) {

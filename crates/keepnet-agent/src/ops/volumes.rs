@@ -2,8 +2,12 @@
 //! to push an `AgentEvent::Volumes`.
 
 use crate::paths::{self, Flavor};
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use keepnet_proto::Volume;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Filesystem types that aren't real storage. Matched case-insensitively.
 const PSEUDO_FS: &[&str] = &[
@@ -130,11 +134,94 @@ pub fn collect_blocking() -> Vec<Volume> {
     filter_disks(Flavor::CURRENT, raw, |m| std::path::Path::new(m).is_dir())
 }
 
-/// Async wrapper around [`collect_blocking`].
+/// Async wrapper around [`collect_blocking`]. At most one scan runs at a time
+/// (see [`SingleFlight`]): `statvfs` on a hung network mount blocks forever,
+/// and callers that time out and retry must not pile up blocked threads.
 pub async fn collect() -> Vec<Volume> {
-    tokio::task::spawn_blocking(collect_blocking)
-        .await
-        .unwrap_or_default()
+    SCANS.run(collect_blocking).await
+}
+
+/// True while a scan started by [`collect`] hasn't finished yet.
+pub fn scan_in_progress() -> bool {
+    SCANS.in_progress()
+}
+
+static SCANS: SingleFlight = SingleFlight::new();
+
+type Scan = Shared<BoxFuture<'static, Vec<Volume>>>;
+
+struct Running {
+    done: Arc<AtomicBool>,
+    result: Scan,
+}
+
+/// Runs one blocking volume scan at a time. A caller that arrives while a scan
+/// is running waits for that scan's result instead of starting another. The
+/// scan itself keeps running if every waiter gives up (a timed-out request),
+/// and counts as running until the blocking call really returns.
+pub struct SingleFlight {
+    current: Mutex<Option<Running>>,
+}
+
+/// Marks a scan done when the blocking closure ends, even by panic.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl SingleFlight {
+    pub const fn new() -> Self {
+        Self {
+            current: Mutex::new(None),
+        }
+    }
+
+    pub fn in_progress(&self) -> bool {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|r| !r.done.load(Ordering::Acquire))
+    }
+
+    /// Joins the scan in progress, or starts `scan` on the blocking pool.
+    pub async fn run<F>(&self, scan: F) -> Vec<Volume>
+    where
+        F: FnOnce() -> Vec<Volume> + Send + 'static,
+    {
+        let result = {
+            let mut slot = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+            match slot.as_ref().filter(|r| !r.done.load(Ordering::Acquire)) {
+                Some(running) => running.result.clone(),
+                None => {
+                    let done = Arc::new(AtomicBool::new(false));
+                    let guard = SetOnDrop(done.clone());
+                    let handle = tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        scan()
+                    });
+                    let result: Scan = async move { handle.await.unwrap_or_default() }
+                        .boxed()
+                        .shared();
+                    *slot = Some(Running {
+                        done,
+                        result: result.clone(),
+                    });
+                    result
+                }
+            }
+        };
+        result.await
+    }
+}
+
+impl Default for SingleFlight {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// True when the set of mounts differs, or any volume's free space moved by at
@@ -161,6 +248,76 @@ pub fn volumes_changed(old: &[Volume], new: &[Volume]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    fn one_volume() -> Vec<Volume> {
+        filter_disks(
+            Flavor::Unix,
+            vec![RawDisk {
+                mount_point: "/".into(),
+                name: "dev".into(),
+                fs_type: "ext4".into(),
+                total: 1000,
+                available: 500,
+                removable: false,
+                read_only: false,
+            }],
+            |_| true,
+        )
+    }
+
+    #[tokio::test]
+    async fn scans_never_stack_and_waiters_share_the_result() {
+        let flight = Arc::new(SingleFlight::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let (f1, r1) = (flight.clone(), runs.clone());
+        let first = tokio::spawn(async move {
+            f1.run(move || {
+                r1.fetch_add(1, Ordering::SeqCst);
+                let _ = release_rx.recv(); // a hung mount
+                one_volume()
+            })
+            .await
+        });
+        while !flight.in_progress() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // A second caller joins the running scan; its closure never runs.
+        let (f2, r2) = (flight.clone(), runs.clone());
+        let second = tokio::spawn(async move {
+            f2.run(move || {
+                r2.fetch_add(100, Ordering::SeqCst);
+                Vec::new()
+            })
+            .await
+        });
+        // A caller that gives up (a timed-out request) leaves the scan running.
+        let r3 = runs.clone();
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(30),
+            flight.run(move || {
+                r3.fetch_add(1000, Ordering::SeqCst);
+                Vec::new()
+            }),
+        )
+        .await;
+        assert!(abandoned.is_err());
+        assert!(flight.in_progress());
+
+        release_tx.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), one_volume());
+        assert_eq!(second.await.unwrap(), one_volume());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(!flight.in_progress());
+
+        // Once finished, the next call scans again.
+        let again = flight.run(one_volume).await;
+        assert_eq!(again, one_volume());
+    }
 
     fn raw(mount: &str, fs: &str, total: u64) -> RawDisk {
         RawDisk {

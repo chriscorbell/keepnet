@@ -55,6 +55,9 @@ pub async fn join(
         .map_err(|e| anyhow!(e).context(format!("cannot reach the hub at {base}")))?;
 
     let status = response.status();
+    if status.is_redirection() {
+        return Err(tls::redirect_error(status, &response));
+    }
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();
         let message = serde_json::from_str::<ApiError>(&text)

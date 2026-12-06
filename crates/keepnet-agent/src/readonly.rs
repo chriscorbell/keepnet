@@ -53,9 +53,20 @@ impl ReadOnlyPaths {
     }
 }
 
-/// Accepts wire paths (`/srv/data`) and native Windows paths (`C:\data`).
+/// Accepts wire paths (`/srv/data`) everywhere, and native Windows paths
+/// (`C:\data`, `\\server\share`) on Windows only. On Unix a leading `//` is
+/// just a path (normalized to `/srv/data`), not a UNC share, so it must not
+/// become `/UNC/srv/data`, which would protect nothing.
 pub(crate) fn to_wire(p: &str) -> Option<String> {
-    path::windows_to_wire(p).or_else(|| path::normalize(p).ok())
+    to_wire_for(cfg!(windows), p)
+}
+
+fn to_wire_for(windows: bool, p: &str) -> Option<String> {
+    if windows {
+        path::windows_to_wire(p).or_else(|| path::normalize(p).ok())
+    } else {
+        path::normalize(p).ok()
+    }
 }
 
 fn fold(p: &str, case_insensitive: bool) -> String {
@@ -106,11 +117,40 @@ mod tests {
     #[test]
     fn root_and_windows_forms() {
         assert!(ro(&["/"], false).is_read_only("/anything/at/all"));
-        let m = ro(&[r"C:\Backups", "/d:/photos"], true);
+        // Native `C:\Backups` is only understood on Windows; the wire form
+        // works everywhere.
+        let first = if cfg!(windows) {
+            r"C:\Backups"
+        } else {
+            "/C:/Backups"
+        };
+        let m = ro(&[first, "/d:/photos"], true);
         assert!(m.is_read_only("/C:/Backups/2024"));
         assert!(m.is_read_only("/c:/backups"));
         assert!(m.is_read_only("/D:/Photos/x.jpg"));
         assert!(!m.is_read_only("/C:/Users"));
+    }
+
+    #[test]
+    fn unix_double_slash_is_not_unc() {
+        assert_eq!(
+            to_wire_for(false, "//srv/data").as_deref(),
+            Some("/srv/data")
+        );
+        assert_eq!(
+            to_wire_for(false, "/srv//data/").as_deref(),
+            Some("/srv/data")
+        );
+        // Windows keeps reading it as a UNC share.
+        assert_eq!(
+            to_wire_for(true, "//srv/data").as_deref(),
+            Some("/UNC/srv/data")
+        );
+        if !cfg!(windows) {
+            let m = ro(&["//srv/data"], false);
+            assert!(m.is_read_only("/srv/data/x"));
+            assert!(!m.is_read_only("/UNC/srv/data/x"));
+        }
     }
 
     #[test]

@@ -62,7 +62,8 @@ pub fn client_config(ca_cert: Option<&Path>) -> Result<ClientConfig> {
 }
 
 /// An HTTP client that uses [`client_config`]. No overall timeout: transfers
-/// can run for a long time and are cancelled by dropping them.
+/// can run for a long time and are cancelled by dropping them. Redirects are
+/// not followed (see [`redirect_error`]).
 pub fn http_client(config: ClientConfig) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .tls_backend_preconfigured(config)
@@ -72,8 +73,28 @@ pub fn http_client(config: ClientConfig) -> Result<reqwest::Client> {
         // The hub is reached directly: WebSocket dialing ignores proxy
         // variables, so HTTP shouldn't use them either.
         .no_proxy()
+        // Never follow redirects: a 307/308 to `http://` would re-send the
+        // join token or credential in plaintext. A redirect is an error.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("cannot create the HTTP client")
+}
+
+/// The error for a 3xx answer from the hub. The agent only talks to the URL it
+/// enrolled with and never follows a redirect, so the hub's address must be
+/// configured directly.
+pub fn redirect_error(status: reqwest::StatusCode, response: &reqwest::Response) -> anyhow::Error {
+    let target = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|l| format!(" to {}", l.chars().take(200).collect::<String>()))
+        .unwrap_or_default();
+    anyhow::anyhow!(
+        "the hub answered with a redirect{target} (HTTP {status}); redirects are never followed \
+         because they could send credentials over an insecure connection. Use the hub's final \
+         address instead"
+    )
 }
 
 #[cfg(test)]

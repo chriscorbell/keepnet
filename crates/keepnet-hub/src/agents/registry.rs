@@ -344,9 +344,15 @@ impl AgentRegistry {
             .collect()
     }
 
-    /// Disconnects a node's live connection, if any.
+    /// Disconnects a node's live connection, if any. The node stops counting
+    /// as online immediately, not once its socket task notices the close.
     pub fn disconnect(&self, node_id: &str, goodbye: Option<ErrorBody>, code: u16, reason: &str) {
-        if let Some(h) = self.get(node_id) {
+        let removed = self
+            .online
+            .lock()
+            .expect("registry poisoned")
+            .remove(node_id);
+        if let Some(h) = removed {
             h.close(goodbye, code, reason);
         }
     }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { absoluteUrl, listHref, rawHref, zipHref } from './urls'
+import { absoluteUrl, decodePath, encodeSegment, listHref, rawHref, zipHref } from './urls'
 
 describe('rawHref', () => {
   it('has no leading slash after raw/ and encodes per segment', () => {
@@ -13,6 +13,20 @@ describe('rawHref', () => {
   })
   it('escapes characters that would change the URL', () => {
     expect(rawHref('n', '/a#b/c?d/e%f.txt')).toBe('/api/v1/nodes/n/raw/a%23b/c%3Fd/e%25f.txt')
+  })
+})
+
+describe('names with `$` (String.replace patterns)', () => {
+  it.each(['cost$$.txt', 'a$&b.txt', "x$'y.txt", 'p$`q.txt', '$1.txt', '$<n>.txt'])('rawHref keeps %s intact', (name) => {
+    const href = rawHref('node-a', `/home/me/${name}`)
+    expect(href).toBe(`/api/v1/nodes/node-a/raw/home/me/${encodeSegment(name)}`)
+    expect(decodePath(href.slice('/api/v1/nodes/node-a/raw'.length))).toBe(`/home/me/${name}`)
+    expect(href).not.toContain('{')
+  })
+  it('also protects the node name', () => {
+    expect(rawHref('n$&1', '/a')).toBe('/api/v1/nodes/n%24%261/raw/a')
+    expect(zipHref('n$$', ['/a'])).toBe('/api/v1/nodes/n%24%24/zip?path=%2Fa')
+    expect(listHref('n$&', '/a')).toBe('/api/v1/nodes/n%24%26/list?path=%2Fa')
   })
 })
 

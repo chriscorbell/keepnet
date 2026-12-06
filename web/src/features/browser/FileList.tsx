@@ -134,7 +134,7 @@ export function FileList({
               className={`cell ${c.className}`}
               aria-sort={active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
             >
-              <button type="button" className="sort-btn" tabIndex={-1} onClick={() => onSort(c.key)}>
+              <button type="button" className="sort-btn" onClick={() => onSort(c.key)}>
                 {c.label}
                 {active && (sort.dir === 'asc' ? <ArrowUp size={13} aria-hidden="true" /> : <ArrowDown size={13} aria-hidden="true" />)}
               </button>

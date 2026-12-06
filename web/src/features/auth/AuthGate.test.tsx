@@ -108,6 +108,37 @@ describe('AuthGate', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy())
   })
 
+  it('re-enables the form and explains when the session cookie was not kept', async () => {
+    mockHub((url, init) =>
+      url.endsWith('/login') && init?.method === 'POST' ? json(200, session()) : json(200, session()),
+    )
+    render(<AuthGate>the app</AuthGate>)
+    fireEvent.change(await screen.findByLabelText('Username'), { target: { value: 'owner' } })
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'right-password' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      "Signed in, but the browser didn't keep the session cookie. Keepnet needs HTTPS (or localhost).",
+    )
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Sign in' }) as HTMLButtonElement).disabled).toBe(false))
+  })
+
+  it('moves to the login screen when setup says the hub is already set up', async () => {
+    let setUp = false
+    mockHub((url, init) => {
+      if (url.endsWith('/setup') && init?.method === 'POST') {
+        setUp = true
+        return json(409, { error: { code: 'already_set_up', message: 'Already set up.' } })
+      }
+      return json(200, setUp ? session() : session({ setup_required: true }))
+    })
+    render(<AuthGate>the app</AuthGate>)
+    fireEvent.change(await screen.findByLabelText('Username'), { target: { value: 'owner' } })
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'long-enough-password' } })
+    fireEvent.change(screen.getByLabelText('Confirm password'), { target: { value: 'long-enough-password' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy())
+  })
+
   it('offers a retry when the hub is unreachable', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')))
     render(<AuthGate>app</AuthGate>)

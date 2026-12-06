@@ -45,11 +45,12 @@ fn add_security_headers(resp: &mut Response, is_asset: bool) {
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
-    let cache = if is_asset && resp.status().is_success() {
-        "public, max-age=31536000, immutable"
-    } else {
-        "no-cache"
-    };
+    let cache =
+        if is_asset && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED) {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
 }
@@ -123,6 +124,18 @@ mod tests {
                 .unwrap()
                 .contains("frame-ancestors 'none'")
         );
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = StatusCode::NOT_MODIFIED;
+        add_security_headers(&mut r, true);
+        assert_eq!(
+            r.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable",
+            "a 304 keeps the asset's cache headers"
+        );
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = StatusCode::NOT_FOUND;
+        add_security_headers(&mut r, true);
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-cache");
         let mut r = Response::new(Body::empty());
         add_security_headers(&mut r, false);
         assert_eq!(r.headers()[header::CACHE_CONTROL], "no-cache");

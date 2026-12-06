@@ -8,12 +8,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 
+/// Concurrent password verifications allowed (each costs real CPU and memory).
+const MAX_CONCURRENT_VERIFIES: usize = 4;
+
 pub struct AppState {
     pub config: Config,
     /// Whether session cookies carry `Secure` (decided once at startup).
     pub cookie_secure: bool,
     pub db: Db,
     pub limiter: RateLimiter,
+    /// Bounds concurrent Argon2 password verifications.
+    pub verify_slots: tokio::sync::Semaphore,
     pub agents: AgentRegistry,
     pub transfers: Transfers,
     /// Cancelled when the hub is shutting down.
@@ -34,6 +39,7 @@ impl AppState {
             cookie_secure,
             db,
             limiter: RateLimiter::new(),
+            verify_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFIES),
             agents: AgentRegistry::new(),
             transfers: Transfers::new(),
             shutdown: CancellationToken::new(),

@@ -88,6 +88,34 @@ fn unreadable_entry(name: &str, wire: &str, file_type: Option<std::fs::FileType>
     entry
 }
 
+/// Turns the result of an entry's `lstat` into a listing entry.
+///
+/// * Success: a normal entry.
+/// * `NotFound`: the entry was deleted between readdir and lstat; it no longer
+///   exists, so it is skipped (`None`).
+/// * Any other error (permission denied, I/O error, ...): the entry is kept,
+///   with the kind the directory read gave us, and flagged `unreadable`, so the
+///   UI shows it as inaccessible rather than hiding that it exists.
+fn entry_from_metadata(
+    name: &str,
+    wire: &str,
+    native: &Path,
+    meta: io::Result<Metadata>,
+    file_type: Option<std::fs::FileType>,
+) -> Option<FileEntry> {
+    match meta {
+        Ok(meta) => Some(build_entry(name, wire, native, &meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            tracing::debug!("{wire} vanished while listing; skipping");
+            None
+        }
+        Err(e) => {
+            tracing::debug!("cannot read metadata of {wire}: {e}");
+            Some(unreadable_entry(name, wire, file_type))
+        }
+    }
+}
+
 /// `Stat`: one entry, following symlinks.
 pub async fn stat(wire: String) -> Result<FileEntry, ErrorBody> {
     let target = paths::resolve_current(&wire)?;
@@ -177,12 +205,14 @@ fn list_blocking(target: &Target, tx: &mpsc::Sender<Result<Vec<FileEntry>, Error
             continue;
         };
         let child_wire = path::join(wire, name);
-        let entry = match item.metadata() {
-            Ok(meta) => build_entry(name, &child_wire, &item.path(), &meta),
-            Err(e) => {
-                tracing::debug!("cannot read metadata of {child_wire}: {e}");
-                unreadable_entry(name, &child_wire, item.file_type().ok())
-            }
+        let Some(entry) = entry_from_metadata(
+            name,
+            &child_wire,
+            &item.path(),
+            item.metadata(),
+            item.file_type().ok(),
+        ) else {
+            continue;
         };
         chunk.push(entry);
         if chunk.len() >= DIR_CHUNK_ENTRIES {
@@ -288,6 +318,32 @@ mod tests {
         }
         let chunks = list_all(dir2.path().to_str().unwrap()).await.unwrap();
         assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn vanished_entries_are_skipped_and_failed_ones_flagged() {
+        let p = Path::new("/x/gone");
+        let gone = entry_from_metadata(
+            "gone",
+            "/x/gone",
+            p,
+            Err(io::ErrorKind::NotFound.into()),
+            None,
+        );
+        assert!(gone.is_none());
+        let denied = entry_from_metadata(
+            "locked",
+            "/x/locked",
+            p,
+            Err(io::ErrorKind::PermissionDenied.into()),
+            None,
+        )
+        .unwrap();
+        assert!(denied.unreadable);
+        assert_eq!(denied.kind, EntryKind::Other);
+        let io_err =
+            entry_from_metadata("bad", "/x/bad", p, Err(io::Error::other("EIO")), None).unwrap();
+        assert!(io_err.unreadable);
     }
 
     #[tokio::test]

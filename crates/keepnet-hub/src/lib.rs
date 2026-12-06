@@ -79,6 +79,7 @@ pub async fn start(config: Config) -> Result<RunningHub> {
         tracing::warn!("dev_mode is on: /api/v1/dev/* is enabled");
     }
 
+    auth::password::warm_dummy_hash();
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
@@ -90,7 +91,8 @@ pub async fn start(config: Config) -> Result<RunningHub> {
     }
     let app = http::router(state.clone());
 
-    // Housekeeping: drop expired sessions now and then.
+    // Housekeeping: drop expired sessions and stale join tokens (also once
+    // at startup, since the first interval tick fires immediately).
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -100,7 +102,13 @@ pub async fn start(config: Config) -> Result<RunningHub> {
                     _ = state.shutdown.cancelled() => return,
                     _ = tick.tick() => {
                         let now = util::now_ms();
-                        let _ = state.db.call(move |c| auth::session::purge_expired(c, now)).await;
+                        let _ = state
+                            .db
+                            .call(move |c| {
+                                auth::session::purge_expired(c, now)?;
+                                nodes::purge_join_tokens(c, now)
+                            })
+                            .await;
                     }
                 }
             }

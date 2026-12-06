@@ -60,12 +60,45 @@ impl RateLimiter {
         if worst.is_zero() { Ok(()) } else { Err(worst) }
     }
 
+    /// Checks and, when the attempt is allowed, immediately counts it as a
+    /// failure under the same lock. A burst of parallel attempts therefore
+    /// cannot all slip through the check before any failure is recorded.
+    /// Call [`RateLimiter::reset`] when the attempt turns out to be a success.
+    pub fn reserve(&self, keys: &[&str]) -> Result<(), Duration> {
+        self.reserve_at(keys, Instant::now())
+    }
+
+    pub fn reserve_at(&self, keys: &[&str], now: Instant) -> Result<(), Duration> {
+        let mut map = self.entries.lock().expect("rate limiter poisoned");
+        let mut worst = Duration::ZERO;
+        for key in keys {
+            let Some(e) = map.get(*key) else { continue };
+            let since = now.saturating_duration_since(e.last_failure);
+            if since >= WINDOW {
+                continue;
+            }
+            let wait = required_wait(e.failures);
+            if since < wait {
+                worst = worst.max(wait - since);
+            }
+        }
+        if !worst.is_zero() {
+            return Err(worst);
+        }
+        Self::record_locked(&mut map, keys, now);
+        Ok(())
+    }
+
     pub fn record_failure(&self, keys: &[&str]) {
         self.record_failure_at(keys, Instant::now());
     }
 
     pub fn record_failure_at(&self, keys: &[&str], now: Instant) {
         let mut map = self.entries.lock().expect("rate limiter poisoned");
+        Self::record_locked(&mut map, keys, now);
+    }
+
+    fn record_locked(map: &mut HashMap<String, Entry>, keys: &[&str], now: Instant) {
         if map.len() > 10_000 {
             map.retain(|_, e| now.saturating_duration_since(e.last_failure) < WINDOW);
         }
@@ -128,6 +161,19 @@ mod tests {
         assert!(rl.check_at(&keys, t1).is_ok());
         rl.record_failure_at(&keys, t1);
         assert_eq!(rl.check_at(&keys, t1).unwrap_err(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reserve_counts_attempts_atomically() {
+        let rl = RateLimiter::new();
+        let t0 = Instant::now();
+        let keys = ["ip:1.2.3.4", "user:owner"];
+        // Nothing is ever reset, as with a burst of wrong passwords.
+        let allowed = (0..60).filter(|_| rl.reserve_at(&keys, t0).is_ok()).count();
+        assert_eq!(allowed, FREE_FAILURES as usize);
+        // A success clears the reservation.
+        rl.reset(&keys);
+        assert!(rl.reserve_at(&keys, t0).is_ok());
     }
 
     #[test]

@@ -116,16 +116,18 @@ pub fn if_none_match_hits(header: &str, etag: &str) -> bool {
 
 /// MIME types a browser may run script from when it renders them.
 pub fn is_script_capable(mime: &str) -> bool {
-    matches!(
-        mime,
-        "text/html"
-            | "application/xhtml+xml"
-            | "image/svg+xml"
-            | "text/xml"
-            | "application/xml"
-            | "application/javascript"
-            | "text/javascript"
-    )
+    let mime = mime.trim().to_ascii_lowercase();
+    // Any `+xml` type (xhtml, svg, xslt, ...) can carry script when rendered.
+    mime.ends_with("+xml")
+        || matches!(
+            mime.as_str(),
+            "text/html"
+                | "text/xml"
+                | "text/xsl"
+                | "application/xml"
+                | "application/javascript"
+                | "text/javascript"
+        )
 }
 
 const ATTR_CHAR_ESCAPES: &AsciiSet = &CONTROLS
@@ -184,6 +186,22 @@ fn set(headers: &mut HeaderMap, name: HeaderName, value: &str) {
 }
 
 const RAW_CSP: &str = "sandbox; default-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'unsafe-inline'";
+
+/// 416 with `Content-Range: bytes */size`.
+fn range_not_satisfiable(size: u64) -> Response {
+    let mut resp = ApiErr::new(
+        ErrorCode::RangeNotSatisfiable,
+        "the requested range is outside the file",
+    )
+    .into_response();
+    set(
+        resp.headers_mut(),
+        header::CONTENT_RANGE,
+        &format!("bytes */{size}"),
+    );
+    set(resp.headers_mut(), header::ACCEPT_RANGES, "bytes");
+    resp
+}
 
 async fn raw(
     State(state): State<Shared>,
@@ -256,12 +274,13 @@ async fn raw(
         return Ok(resp);
     }
 
-    // Range, honoring If-Range (compared literally against our validators).
+    // Range, honoring If-Range (against the Last-Modified date only).
     let mut range_header = header_str(header::RANGE);
     if let (Some(_), Some(if_range)) = (range_header, header_str(header::IF_RANGE)) {
+        // Our ETags are weak, which If-Range may not match against (RFC 9110
+        // section 13.1.5), so only the Last-Modified date can validate it.
         let if_range = if_range.trim();
-        let matches = if_range == etag || last_modified.as_deref() == Some(if_range);
-        if !matches {
+        if last_modified.as_deref() != Some(if_range) {
             range_header = None;
         }
     }
@@ -269,20 +288,7 @@ async fn raw(
     let (status, start, length) = match parse_range(range_header, size) {
         RangeSpec::Full => (StatusCode::OK, 0, size),
         RangeSpec::Partial { start, end } => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
-        RangeSpec::Unsatisfiable => {
-            let mut resp = ApiErr::new(
-                ErrorCode::RangeNotSatisfiable,
-                "the requested range is outside the file",
-            )
-            .into_response();
-            set(
-                resp.headers_mut(),
-                header::CONTENT_RANGE,
-                &format!("bytes */{size}"),
-            );
-            set(resp.headers_mut(), header::ACCEPT_RANGES, "bytes");
-            return Ok(resp);
-        }
+        RangeSpec::Unsatisfiable => return Ok(range_not_satisfiable(size)),
     };
 
     if method == Method::HEAD || length == 0 {
@@ -300,6 +306,10 @@ async fn raw(
     let open = open_read(&state, &row.id, &entry.path, start, Some(length)).await?;
     // The agent's answer is the truth if the file changed since the stat.
     let actual = open.length;
+    if actual == 0 && status == StatusCode::PARTIAL_CONTENT {
+        // The file shrank after the stat: the range now lies past its end.
+        return Ok(range_not_satisfiable(open.size));
+    }
     set(&mut headers, header::CONTENT_LENGTH, &actual.to_string());
     if status == StatusCode::PARTIAL_CONTENT {
         let end = (start + actual).saturating_sub(1);
@@ -401,6 +411,11 @@ mod tests {
             "image/svg+xml",
             "application/xml",
             "text/javascript",
+            "text/xsl",
+            "application/xslt+xml",
+            "application/rss+xml",
+            "application/vnd.example+xml",
+            "IMAGE/SVG+XML",
         ] {
             assert!(is_script_capable(m), "{m}");
         }

@@ -17,7 +17,7 @@ use keepnet_proto::api::{
     AuditList, CreateJoinTokenRequest, JoinTokenResponse, NodeSummary, RenameNodeRequest,
 };
 use keepnet_proto::{ErrorBody, ErrorCode, path, routes};
-use rusqlite::params;
+use rusqlite::{TransactionBehavior, params};
 use serde::Deserialize;
 
 /// Join tokens live one hour and work once.
@@ -67,7 +67,7 @@ async fn create_join_token(
     let outcome: Result<String, ErrorBody> = state
         .db
         .call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let target = if let Some(id) = &re {
                 match nodes::by_id(&tx, id)? {
                     Some(n) => n.name,
@@ -140,7 +140,7 @@ async fn rename_node(
     let outcome: Result<String, ErrorBody> = state
         .db
         .call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(old) = nodes::by_id(&tx, &nid)? else {
                 return Ok(Err(ErrorBody::new(ErrorCode::NodeNotFound, "no such node")));
             };
@@ -182,7 +182,7 @@ async fn revoke_node(
     let outcome: Result<String, ErrorBody> = state
         .db
         .call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(n) = nodes::by_id(&tx, &nid)? else {
                 return Ok(Err(ErrorBody::new(ErrorCode::NodeNotFound, "no such node")));
             };
@@ -217,7 +217,7 @@ async fn delete_node(
     let outcome: Result<String, ErrorBody> = state
         .db
         .call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(n) = nodes::by_id(&tx, &nid)? else {
                 return Ok(Err(ErrorBody::new(ErrorCode::NodeNotFound, "no such node")));
             };

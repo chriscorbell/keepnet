@@ -7,13 +7,14 @@ use crate::nodes;
 use crate::state::Shared;
 use crate::util::now_ms;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use futures_util::stream::SplitStream;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use keepnet_proto::agent::{
     AgentEvent, AgentMessage, AgentRequest, AgentResponse, CLOSE_INCOMPATIBLE, CLOSE_REPLACED,
-    HEARTBEAT_SECS, Hello, HubMessage, IDLE_TIMEOUT_SECS, Welcome, peek_type_and_id,
+    CLOSE_REVOKED, HEARTBEAT_SECS, Hello, HubMessage, IDLE_TIMEOUT_SECS, Welcome, peek_type_and_id,
 };
 use keepnet_proto::{ErrorBody, ErrorCode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use rusqlite::OptionalExtension;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -80,25 +81,34 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
         return;
     }
 
-    // Record what the agent told us; fails if the node was deleted meanwhile.
+    // Record what the agent told us; matches nothing if the node was deleted
+    // or revoked since the connection was authenticated.
     let (id, h) = (node.id.clone(), hello.clone());
     let known = state
         .db
         .call(move |c| {
             c.execute(
-                "UPDATE nodes SET os = ?2, arch = ?3, hostname = ?4, agent_version = ?5, last_seen_at = ?6 WHERE id = ?1",
+                "UPDATE nodes SET os = ?2, arch = ?3, hostname = ?4, agent_version = ?5, last_seen_at = ?6 WHERE id = ?1 AND revoked_at IS NULL",
                 rusqlite::params![id, h.os, h.arch, h.hostname, h.agent_version, now_ms()],
             )
         })
         .await;
-    if !matches!(known, Ok(n) if n > 0) {
-        let _ = sink
-            .send(Message::Close(Some(CloseFrame {
-                code: keepnet_proto::agent::CLOSE_REVOKED,
-                reason: "unknown node".into(),
-            })))
-            .await;
-        return;
+    match known {
+        Ok(n) if n > 0 => {}
+        Ok(_) => {
+            send_revoked(&mut sink).await;
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(node = %node.name, "recording hello failed: {e}");
+            let _ = sink
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1011,
+                    reason: "internal error".into(),
+                })))
+                .await;
+            return;
+        }
     }
 
     let welcome = HubMessage::Welcome(Welcome {
@@ -126,6 +136,29 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
             CLOSE_REPLACED,
             "replaced",
         );
+    }
+
+    // A revoke that landed between the update above and registering would
+    // have found nothing to disconnect; look again now that we are
+    // registered (any later revoke will find and close this connection).
+    let id = node.id.clone();
+    let still_valid = state
+        .db
+        .call(move |c| {
+            c.query_row(
+                "SELECT revoked_at IS NULL FROM nodes WHERE id = ?1",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+        })
+        .await;
+    if !matches!(still_valid, Ok(Some(true))) {
+        state.agents.unregister(&node.id, conn_id);
+        handle.close_pending();
+        handle.cancel.cancel();
+        send_revoked(&mut sink).await;
+        return;
     }
     tracing::info!(node = %node.name, conn = conn_id, "agent connected");
 
@@ -193,6 +226,22 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
         .call(move |c| nodes::touch_last_seen(c, &id, now_ms()))
         .await;
     tracing::info!(node = %node.name, conn = conn_id, "agent disconnected");
+}
+
+/// Tells the agent its credential no longer works and closes with 4001.
+async fn send_revoked(sink: &mut SplitSink<WebSocket, Message>) {
+    if let Ok(text) = serde_json::to_string(&HubMessage::Goodbye(ErrorBody::new(
+        ErrorCode::Forbidden,
+        "this agent's credential was revoked or the node was removed",
+    ))) {
+        let _ = sink.send(Message::Text(text.into())).await;
+    }
+    let _ = sink
+        .send(Message::Close(Some(CloseFrame {
+            code: CLOSE_REVOKED,
+            reason: "revoked".into(),
+        })))
+        .await;
 }
 
 fn on_text(state: &Shared, handle: &Arc<AgentHandle>, text: &str) {

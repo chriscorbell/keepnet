@@ -58,6 +58,10 @@ pub async fn open_range(
         .await
         .map_err(|e| io_error(&e, &wire))?;
     let meta = file.metadata().await.map_err(|e| io_error(&e, &wire))?;
+    // Known limitation: special files that report a size of 0 but produce
+    // data when read (procfs, sysfs, some FUSE files) are served as empty,
+    // because the range is clamped to this reported size. That is deliberate:
+    // the hub needs an exact length up front, and these files have none.
     let size = meta.len();
     if offset > size {
         return Err(ErrorBody::new(
@@ -119,6 +123,7 @@ pub async fn upload(
         .await?;
     match response.status().as_u16() {
         200..=299 => Ok(UploadOutcome::Done),
+        300..=399 => Err(crate::tls::redirect_error(response.status(), &response)),
         410 => Ok(UploadOutcome::Abandoned),
         other => anyhow::bail!("the hub answered the transfer with HTTP {other}"),
     }

@@ -1,10 +1,12 @@
 import { useState, type FormEvent } from 'react'
 import { describeError } from '../../api/client'
 import * as api from '../../api/endpoints'
+import type { SessionInfo } from '../../proto/generated'
 import { Button } from '../../ui/Button'
 import { AuthCard } from './AuthCard'
+import { COOKIE_DROPPED } from './messages'
 
-export function LoginScreen({ onDone }: { onDone: () => void }) {
+export function LoginScreen({ onDone }: { onDone: () => Promise<SessionInfo | null> }) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
@@ -16,9 +18,11 @@ export function LoginScreen({ onDone }: { onDone: () => void }) {
     setError(null)
     try {
       await api.login({ username: username.trim(), password })
-      onDone()
+      const info = await onDone()
+      if (info && !info.user) setError(COOKIE_DROPPED)
     } catch (err) {
       setError(describeError(err))
+    } finally {
       setBusy(false)
     }
   }

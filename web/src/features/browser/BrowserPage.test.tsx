@@ -144,6 +144,42 @@ describe('BrowserPage', () => {
     )
   })
 
+  it('zips the folder itself when every entry is selected', async () => {
+    mockHub()
+    mount()
+    await screen.findAllByTestId('file-row')
+    press('a', { ctrlKey: true })
+    expect(screen.getByTestId('download-zip').getAttribute('href')).toBe('/api/v1/nodes/node-a/zip?path=%2Fdata&name=data.zip')
+    expect(screen.getByTestId('download-zip').getAttribute('download')).toBe('data.zip')
+  })
+
+  it('disables the zip link with an explanation when the selection is too large', async () => {
+    const big = Array.from({ length: 400 }, (_, i) => entry(`file-number-${String(i).padStart(4, '0')}.txt`, {}, '/data'))
+    mockHub({ list: () => json(200, { node: 'node-a', path: '/data', entries: big, cached: false }) })
+    mount()
+    const rows = await screen.findAllByTestId('file-row')
+    // 399 of 400 entries: no folder shortcut, and the URL is far past the limit.
+    press('a', { ctrlKey: true })
+    fireEvent.click(rows[0]!, { ctrlKey: true })
+    expect(screen.getByTestId('item-count').textContent).toBe('399 of 400 selected')
+    const zip = screen.getByTestId('download-zip')
+    expect(zip.tagName).toBe('SPAN')
+    expect(zip.getAttribute('aria-disabled')).toBe('true')
+    expect(zip.getAttribute('title')).toMatch(/too large to zip/)
+  })
+
+  it('keeps sort headers in the tab order and returns focus to the list on arrow keys', async () => {
+    mockHub()
+    mount()
+    await screen.findAllByTestId('file-row')
+    const header = screen.getByRole('button', { name: 'Name' })
+    expect(header.tabIndex).toBe(0)
+    header.focus()
+    fireEvent.keyDown(header, { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(screen.getByRole('grid', { name: 'Files' }))
+    expect(selectedPaths()).toEqual(['/data/docs'])
+  })
+
   it('Enter opens a folder (router), Backspace goes up', async () => {
     mockHub()
     mount()

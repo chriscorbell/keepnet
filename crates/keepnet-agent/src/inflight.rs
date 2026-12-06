@@ -15,6 +15,10 @@ pub struct Inflight {
     tasks: Map,
 }
 
+/// A request id that is already being served.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DuplicateId;
+
 /// Removes a finished task's entry, whichever way the task ends.
 struct Done {
     id: u64,
@@ -30,23 +34,30 @@ impl Drop for Done {
 }
 
 impl Inflight {
-    /// Runs `fut` as the task for request `id`. Ids are unique per connection.
-    pub fn spawn<F>(&self, id: u64, fut: F)
+    /// Runs `fut` as the task for request `id`. Ids are unique per connection:
+    /// if `id` is already running, `fut` is dropped unstarted, the running task
+    /// is left alone and `Err(DuplicateId)` is returned.
+    pub fn spawn<F>(&self, id: u64, fut: F) -> Result<(), DuplicateId>
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        // Hold the lock across check + spawn + insert so a task that finishes
+        // at once can't remove its entry before it exists, and two spawns of
+        // one id can't both pass the check.
+        let mut map = self.tasks.lock().expect("inflight lock");
+        if map.contains_key(&id) {
+            return Err(DuplicateId);
+        }
         let done = Done {
             id,
             tasks: self.tasks.clone(),
         };
-        // Hold the lock across spawn + insert so a task that finishes at once
-        // can't remove its entry before it exists.
-        let mut map = self.tasks.lock().expect("inflight lock");
         let handle = tokio::spawn(async move {
             let _done = done;
             fut.await;
         });
         map.insert(id, handle.abort_handle());
+        Ok(())
     }
 
     /// Aborts request `id` if it is still running. Returns whether it was.
@@ -108,9 +119,11 @@ mod tests {
     async fn finished_tasks_are_forgotten() {
         let inflight = Inflight::default();
         let (tx, rx) = oneshot::channel();
-        inflight.spawn(1, async move {
-            let _ = tx.send(());
-        });
+        inflight
+            .spawn(1, async move {
+                let _ = tx.send(());
+            })
+            .unwrap();
         rx.await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(inflight.is_empty());
@@ -121,11 +134,13 @@ mod tests {
         let inflight = Inflight::default();
         let dropped = Arc::new(AtomicBool::new(false));
         let flag = SetOnDrop(dropped.clone());
-        inflight.spawn(7, async move {
-            let _flag = flag;
-            std::future::pending::<()>().await;
-        });
-        inflight.spawn(8, std::future::pending());
+        inflight
+            .spawn(7, async move {
+                let _flag = flag;
+                std::future::pending::<()>().await;
+            })
+            .unwrap();
+        inflight.spawn(8, std::future::pending()).unwrap();
         assert_eq!(inflight.len(), 2);
         assert!(inflight.cancel(7));
         assert!(!inflight.cancel(7));
@@ -143,12 +158,39 @@ mod tests {
         let flag = SetOnDrop(dropped.clone());
         {
             let inflight = Inflight::default();
-            inflight.spawn(1, async move {
-                let _flag = flag;
-                std::future::pending::<()>().await;
-            });
+            inflight
+                .spawn(1, async move {
+                    let _flag = flag;
+                    std::future::pending::<()>().await;
+                })
+                .unwrap();
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn duplicate_ids_are_rejected_and_leave_the_first_alone() {
+        let inflight = Inflight::default();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = SetOnDrop(dropped.clone());
+        inflight
+            .spawn(5, async move {
+                let _flag = flag;
+                std::future::pending::<()>().await;
+            })
+            .unwrap();
+        let second_ran = Arc::new(AtomicBool::new(false));
+        let ran = second_ran.clone();
+        let dup = inflight.spawn(5, async move {
+            ran.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(dup, Err(DuplicateId));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!second_ran.load(Ordering::SeqCst));
+        assert!(!dropped.load(Ordering::SeqCst), "the first task survives");
+        assert_eq!(inflight.len(), 1);
+        // The first is still cancellable by its id.
+        assert!(inflight.cancel(5));
     }
 }
