@@ -297,11 +297,17 @@ async fn unacknowledged_batches_stop_at_the_window() {
         }
     })
     .await;
-    let (_, mode) = env.conn.index_start(settings(&[]), None).await;
+    let (epoch, mode) = env.conn.index_start(settings(&[]), None).await;
     assert_eq!(mode, IndexSyncMode::Full);
     let first = env.conn.batches_until(INDEX_WINDOW).await;
     let seqs: Vec<u64> = first.iter().map(|b| b.seq).collect();
     assert_eq!(seqs, (1..=INDEX_WINDOW as u64).collect::<Vec<_>>());
+    // The walk has a ninth batch ready and is refused room for it: from here
+    // a window that let it through would send it at once.
+    until("the walk waiting with a full window", || {
+        test_hooks::walk_waited_for_acks_at(&epoch, INDEX_WINDOW as u64)
+    })
+    .await;
     let stray = env.conn.batches_within(QUIET).await;
     assert!(stray.is_empty(), "no acks, no more: {stray:?}");
     // Acknowledging three opens room for exactly three more.
@@ -309,6 +315,10 @@ async fn unacknowledged_batches_stop_at_the_window() {
     let more = env.conn.batches_until(3).await;
     let seqs: Vec<u64> = more.iter().map(|b| b.seq).collect();
     assert_eq!(seqs, [9, 10, 11]);
+    until("the walk waiting with a full window again", || {
+        test_hooks::walk_waited_for_acks_at(&epoch, 11)
+    })
+    .await;
     let stray = env.conn.batches_within(QUIET).await;
     assert!(stray.is_empty(), "no more room, no more: {stray:?}");
     // Then acknowledge everything and let it finish.
@@ -335,24 +345,27 @@ async fn dir_stamps_stream_every_folder_in_chunks() {
 
     let id = env.conn.start(AgentRequest::Index(IndexRequest::DirStamps));
     let frames = env.conn.collect(id).await;
-    assert!(frames.len() >= 2, "{}", frames.len());
     assert!(frames[..frames.len() - 1].iter().all(|f| f.more));
     assert!(!frames.last().unwrap().more);
     let mut stamps = Vec::new();
-    for (i, f) in frames.iter().enumerate() {
+    // An empty chunk before the last is a keepalive (sent when the walker
+    // is slow), so only the full ones are counted.
+    let mut filled = 0;
+    for f in &frames {
         match &f.result {
             ResponseResult::Ok(keepnet_proto::agent::AgentResponse::Index(
                 IndexResponse::DirStamps { stamps: chunk },
             )) => {
                 assert!(chunk.len() <= DIR_STAMPS_CHUNK);
-                if i + 1 < frames.len() {
-                    assert!(!chunk.is_empty());
+                if !chunk.is_empty() {
+                    filled += 1;
                 }
                 stamps.extend(chunk.clone());
             }
             other => panic!("unexpected frame {other:?}"),
         }
     }
+    assert!(filled >= 2, "{filled} chunks with stamps");
     // Every listed folder is stamped with the mtime its listing recorded.
     let stamped: std::collections::BTreeSet<_> = stamps.iter().map(|s| s.path.clone()).collect();
     assert_eq!(stamped.len(), stamps.len());
@@ -510,9 +523,14 @@ async fn a_reconnect_with_a_cursor_resumes_from_the_journal() {
     // The hub drops; the agent keeps watching and journaling.
     env.conn.send(ToAgent::Drop);
     let away = s(&env.root.join("while-away.txt"));
+    let folder = s(&env.root);
     write(&env.root.join("while-away.txt"), b"offline change");
-    until("the watcher journaling the change made while away", || {
+    // Journaled directly, or (when a job happened to be running) queued as a
+    // fresh listing of its folder behind that job: either way it is held for
+    // the hub before it comes back.
+    until("the watcher taking in the change made while away", || {
         test_hooks::paths_journaled_by_the_watcher().contains(&away)
+            || test_hooks::folders_relisted_behind_a_walk().contains(&folder)
     })
     .await;
     let mut conn = env.hub.accept().await;

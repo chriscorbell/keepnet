@@ -862,8 +862,6 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    /// The most a speed guard lets a slow machine take (see its use).
-    const SLOW_MACHINE: Duration = Duration::from_secs(30);
     /// How long a wait for the watcher may last before it is a hang.
     #[cfg(target_os = "linux")]
     const HANG: Duration = Duration::from_secs(60);
@@ -1137,41 +1135,68 @@ mod tests {
         assert!(p.rescan.is_empty());
     }
 
+    /// The fastest of three runs of `process_events` on what `make` builds,
+    /// with its result. Taking the fastest keeps a busy machine's pauses out.
+    fn fastest(sc: &Scope, make: impl Fn() -> HashMap<PathBuf, u8>) -> (Duration, Processed) {
+        let mut best: Option<(Duration, Processed)> = None;
+        for _ in 0..3 {
+            let events = make();
+            let started = std::time::Instant::now();
+            let p = process_events(sc, None, events, false);
+            let took = started.elapsed();
+            if best.as_ref().is_none_or(|(b, _)| took < *b) {
+                best = Some((took, p));
+            }
+        }
+        best.expect("three runs")
+    }
+
+    /// How much longer ten times the events may take. Linear work takes
+    /// about 10 times as long, quadratic work about 100 times.
+    const MAX_GROWTH: f64 = 35.0;
+
+    fn growth(small: Duration, big: Duration) -> f64 {
+        big.as_secs_f64() / small.as_secs_f64().max(1e-6)
+    }
+
     #[test]
     fn fifty_thousand_deletes_are_processed_in_linear_time() {
         let t = tempfile::tempdir().unwrap();
         let r = t.path();
         let sc = scope_for(r);
-        let mut events = HashMap::new();
-        events.insert(r.join("gone"), REMOVED);
-        for d in 0..50 {
-            for f in 0..1000 {
-                events.insert(r.join(format!("gone/d{d}/f{f}")), REMOVED);
+        // The guard is against quadratic work, not a speed test: it compares
+        // 5,000 events with 50,000, so a slow machine is slow at both.
+        let under_gone = |folders: usize| {
+            let mut events = HashMap::new();
+            events.insert(r.join("gone"), REMOVED);
+            for d in 0..folders {
+                for f in 0..1000 {
+                    events.insert(r.join(format!("gone/d{d}/f{f}")), REMOVED);
+                }
             }
-        }
-        events.insert(r.join("gone-not"), REMOVED);
-        // The guard is against quadratic work (minutes at this size), not a
-        // speed test: it takes well under a second, and a slow machine gets
-        // far more time than that.
-        let started = std::time::Instant::now();
-        let p = process_events(&sc, None, events, false);
-        let took = started.elapsed();
+            events.insert(r.join("gone-not"), REMOVED);
+            events
+        };
+        let (small, _) = fastest(&sc, || under_gone(5));
+        let (big, p) = fastest(&sc, || under_gone(50));
         // Everything below `gone` is covered by its removal.
         assert_eq!(removes(&p), [w(&r.join("gone")), w(&r.join("gone-not"))]);
-        assert!(took < SLOW_MACHINE, "{took:?}");
+        assert!(growth(small, big) < MAX_GROWTH, "{small:?} -> {big:?}");
 
-        // Spread over many folders: still one removal each, still quick.
-        let mut events = HashMap::new();
-        for d in 0..500 {
-            for f in 0..100 {
-                events.insert(r.join(format!("d{d}/f{f}")), REMOVED);
+        // Spread over many folders: still one removal each, still linear.
+        let spread = |folders: usize| {
+            let mut events = HashMap::new();
+            for d in 0..folders {
+                for f in 0..100 {
+                    events.insert(r.join(format!("d{d}/f{f}")), REMOVED);
+                }
             }
-        }
-        let started = std::time::Instant::now();
-        let p = process_events(&sc, None, events, false);
-        let took = started.elapsed();
+            events
+        };
+        let (small, _) = fastest(&sc, || spread(50));
+        let (big, p) = fastest(&sc, || spread(500));
         assert_eq!(removes(&p).len(), 50_000);
-        assert!(took < SLOW_MACHINE, "{took:?}");
+        assert!(growth(small, big) < MAX_GROWTH, "{small:?} -> {big:?}");
     }
 
     #[test]

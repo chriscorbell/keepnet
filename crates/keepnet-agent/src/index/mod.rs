@@ -287,7 +287,7 @@ impl Sink for JournalSink {
                 Err(back) => {
                     changes = back;
                     #[cfg(feature = "test-hooks")]
-                    test_hooks::walk_waits_for_acks(j.epoch());
+                    test_hooks::walk_waits_for_acks(j.epoch(), j.last_seq());
                     // Backpressure: the hub hasn't acknowledged enough yet.
                     j = self
                         .shared

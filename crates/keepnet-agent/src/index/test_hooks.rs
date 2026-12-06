@@ -59,10 +59,10 @@ pub(super) fn reconcile_settled(epoch: &str) {
     SETTLED.add([epoch.to_string()]);
 }
 
-/// A walk that fills journal `epoch` is holding changes it can't hand over
-/// until the hub acknowledges some batches.
-pub(super) fn walk_waits_for_acks(epoch: &str) {
-    BLOCKED.add([epoch.to_string()]);
+/// A walk that fills journal `epoch`, whose last batch is `last_seq`, is
+/// holding changes it can't hand over until the hub acknowledges some.
+pub(super) fn walk_waits_for_acks(epoch: &str, last_seq: u64) {
+    BLOCKED.add([format!("{epoch} {last_seq}")]);
 }
 
 /// Makes every save of a *finished* index state to `path` take `delay` longer
@@ -104,7 +104,19 @@ pub fn paths_journaled_by_the_watcher() -> Vec<String> {
 /// The epochs of journals whose walk has had to wait for acknowledgements,
 /// so far.
 pub fn walks_waiting_for_acks() -> Vec<String> {
-    BLOCKED.all()
+    let mut epochs: Vec<String> = BLOCKED
+        .all()
+        .into_iter()
+        .filter_map(|e| e.split_once(' ').map(|(epoch, _)| epoch.to_string()))
+        .collect();
+    epochs.dedup();
+    epochs
+}
+
+/// The walk filling journal `epoch` has had to wait for acknowledgements
+/// with `last_seq` as its last batch: it tried to add the one after.
+pub fn walk_waited_for_acks_at(epoch: &str, last_seq: u64) -> bool {
+    BLOCKED.all().contains(&format!("{epoch} {last_seq}"))
 }
 
 /// The epochs of journals whose reconcile was settled, so far.
