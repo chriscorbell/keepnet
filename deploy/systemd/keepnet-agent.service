@@ -1,0 +1,17 @@
+# User unit: ~/.config/systemd/user/keepnet-agent.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now keepnet-agent
+#   loginctl enable-linger "$USER"   # keep running after logout
+[Unit]
+Description=Keepnet agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/keepnet-agent run
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=default.target
