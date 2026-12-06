@@ -9,9 +9,12 @@
 
 mod common;
 
+use common::fake_agent::{FakeAgent, FakeOpts};
 use common::transfers::*;
+use keepnet_proto::agent::CAP_HASH;
 use keepnet_proto::api::{
-    ConflictMode, TransferItemStatus, TransferJob, TransferKind, TransferList, TransferState,
+    ConflictMode, MAX_BATCH_ITEMS, TransferItemStatus, TransferJob, TransferKind, TransferList,
+    TransferState,
 };
 use keepnet_proto::fs::EntryKind;
 use keepnet_proto::routes;
@@ -232,6 +235,137 @@ async fn a_move_keeps_a_source_that_cannot_be_trashed() {
     assert!(
         rows[0].detail.to_lowercase().contains("source kept"),
         "the audit row says the source stayed: {rows:?}"
+    );
+    p.stop().await;
+}
+
+/// A folder with links and a named pipe in it: only the regular files and
+/// folders are copied, and the item counts what it left out.
+#[cfg(unix)]
+fn folder_with_links(p: &Pair) {
+    use std::os::unix::fs::symlink;
+    let base = p.files_a.join("mix");
+    put(&base, "real.txt", b"real file\n");
+    put(&base, "sub/inner.txt", &pattern(40_000, 4));
+    symlink("real.txt", base.join("link-to-file")).unwrap();
+    symlink("..", base.join("sub/link-to-folder")).unwrap();
+    symlink("no-such-file", base.join("dangling")).unwrap();
+    let fifo = std::ffi::CString::new(base.join("pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0, "mkfifo");
+}
+
+/// Every entry below `root` as `path: what it is` (links not followed, their
+/// targets included), for comparing a tree that holds links.
+#[cfg(unix)]
+fn shape(root: &std::path::Path) -> Vec<String> {
+    fn walk(dir: &std::path::Path, rel: &str, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let path = if rel.is_empty() {
+                e.file_name().to_string_lossy().into_owned()
+            } else {
+                format!("{rel}/{}", e.file_name().to_string_lossy())
+            };
+            let t = e.file_type().unwrap();
+            let what = if t.is_symlink() {
+                format!(
+                    "link to {}",
+                    std::fs::read_link(e.path()).unwrap().display()
+                )
+            } else if t.is_dir() {
+                "folder".to_string()
+            } else if t.is_file() {
+                format!("file {}", std::fs::metadata(e.path()).unwrap().len())
+            } else {
+                "special".to_string()
+            };
+            out.push(format!("{path}: {what}"));
+            if t.is_dir() {
+                walk(&e.path(), &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, "", &mut out);
+    out.sort();
+    out
+}
+
+/// Of the entries in [`folder_with_links`], the four that aren't regular.
+#[cfg(unix)]
+const LEFT_OUT: u64 = 4;
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn links_and_special_files_in_a_folder_are_left_out() {
+    let p = Pair::start().await;
+    folder_with_links(&p);
+    std::fs::create_dir_all(p.db("inbox")).unwrap();
+
+    let created = p.copy(&["mix"], "inbox").await;
+    let job = p.wait_done(&created.id).await;
+    let it = item(&job, 0);
+    assert_eq!(it.status, TransferItemStatus::Done, "{it:?}");
+    assert_eq!(it.left_out, LEFT_OUT, "{it:?}");
+    assert_eq!(it.files_total, 2, "{it:?}");
+    assert_eq!(it.files_done, 2, "{it:?}");
+    assert!(it.source_kept.is_none(), "a copy keeps its source anyway");
+
+    let copied = snapshot(&p.db("inbox/mix"));
+    let names: Vec<&str> = copied.keys().map(String::as_str).collect();
+    assert_eq!(names, ["", "real.txt", "sub", "sub/inner.txt"], "{names:?}");
+    assert_eq!(
+        std::fs::read(p.db("inbox/mix/sub/inner.txt")).unwrap(),
+        pattern(40_000, 4)
+    );
+    assert!(stages(&p.db("inbox")).is_empty());
+    let rows = p.audit("transfer.copy").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].result, "ok");
+    assert!(
+        rows[0].detail.contains(&LEFT_OUT.to_string()) && rows[0].detail.contains("left out"),
+        "the audit row counts what was left out: {rows:?}"
+    );
+    p.stop().await;
+}
+
+/// Moving that folder copies what can be copied, then keeps the source: the
+/// links and the pipe would be lost in the trash otherwise. Nothing of the
+/// source is touched, and the item says why.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_a_folder_with_links_keeps_the_source() {
+    let p = Pair::start().await;
+    folder_with_links(&p);
+    std::fs::create_dir_all(p.db("inbox")).unwrap();
+    let before = shape(&p.da("mix"));
+    assert_eq!(before.len(), 7, "{before:?}");
+
+    let created = p.start_job("move", &["mix"], "inbox", None).await;
+    let job = p.wait_done(&created.id).await;
+    let it = item(&job, 0);
+    assert_eq!(it.status, TransferItemStatus::Done, "{it:?}");
+    assert_eq!(it.left_out, LEFT_OUT, "{it:?}");
+    let kept = it.source_kept.as_ref().expect("source_kept");
+    assert_eq!(code_of(kept), "invalid_request", "{kept:?}");
+    assert!(
+        kept.message.contains("4 links or special files") && kept.message.contains("node-a"),
+        "{}",
+        kept.message
+    );
+
+    // The copy is there; the source is exactly as it was, links included.
+    assert_eq!(shape(&p.da("mix")), before, "the source is untouched");
+    assert_eq!(
+        std::fs::read(p.db("inbox/mix/real.txt")).unwrap(),
+        b"real file\n"
+    );
+    assert!(p.trash_items("node-a").await.is_empty());
+    let rows = p.audit("transfer.move").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].detail.to_lowercase().contains("source kept"),
+        "{rows:?}"
     );
     p.stop().await;
 }
@@ -524,6 +658,103 @@ async fn create_errors() {
     p.wait_done(&job.id).await;
     assert_eq!(std::fs::read(p.db("a.txt")).unwrap(), b"hello");
     p.stop().await;
+}
+
+/// What the capability, size and name checks answer. Two extra nodes join as
+/// fake agents: one without the `hash` capability, one that runs Windows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_errors_for_capabilities_sources_and_names() {
+    let p = Pair::start().await;
+    put(&p.files_a, "a.txt", b"hello");
+    put(&p.files_a, "colon:name.txt", b"hello");
+    let code = |v: &serde_json::Value| v["error"]["code"].as_str().unwrap_or("").to_string();
+
+    let old_root = tempfile::tempdir().unwrap();
+    let old_cred = p.hub.enroll(&p.cookie, Some("node-old")).await;
+    // Reads and writes files, but can't hash: an agent from before M5.
+    let mut old_opts = FakeOpts::default().with_writes(0);
+    old_opts.hostname = "old-host".into();
+    let _old = FakeAgent::connect(&p.hub, &old_cred.credential, old_root.path(), old_opts).await;
+    let win_root = tempfile::tempdir().unwrap();
+    let win_cred = p.hub.enroll(&p.cookie, Some("node-win")).await;
+    let mut win_opts = FakeOpts::default().with_writes(0);
+    win_opts.capabilities.push(CAP_HASH.to_string());
+    win_opts.os = "windows".into();
+    let _win = FakeAgent::connect(&p.hub, &win_cred.credential, win_root.path(), win_opts).await;
+    common::eventually(10, "the fake nodes to be online", || {
+        p.hub.hub.state().agents.is_online(&old_cred.node_id)
+            && p.hub.hub.state().agents.is_online(&win_cred.node_id)
+    })
+    .await;
+
+    // The destination can't receive (no `hash`): 501, naming the node.
+    let mut body = p.body("copy", &["a.txt"], "", None);
+    body["dest_node"] = json!("node-old");
+    body["dest_dir"] = json!("/srv/data");
+    let (status, v) = p.create_raw(body).await;
+    assert_eq!((status, code(&v).as_str()), (501, "unsupported"), "{v}");
+    let message = v["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("node-old") && message.contains("receive"),
+        "{message}"
+    );
+
+    // The source can't send: 501 too.
+    let mut body = p.body("copy", &["a.txt"], "", None);
+    body["source_node"] = json!("node-old");
+    body["sources"] = json!(["/srv/data/a.txt"]);
+    let (status, v) = p.create_raw(body).await;
+    assert_eq!((status, code(&v).as_str()), (501, "unsupported"), "{v}");
+    let message = v["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("node-old") && message.contains("send"),
+        "{message}"
+    );
+
+    // Too many sources: refused before anything else.
+    let mut body = p.body("copy", &["a.txt"], "", None);
+    let many: Vec<String> = (0..=MAX_BATCH_ITEMS)
+        .map(|i| p.pa(&format!("many/f{i}.txt")))
+        .collect();
+    body["sources"] = json!(many);
+    let (status, v) = p.create_raw(body).await;
+    assert_eq!((status, code(&v).as_str()), (400, "invalid_request"), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("too many"),
+        "{v}"
+    );
+    // A name the destination's OS can't hold: Windows has no ":" in names.
+    let jobs_before = jobs_listed(&p).await;
+    let mut body = p.body("copy", &["colon:name.txt"], "", None);
+    body["dest_node"] = json!("node-win");
+    body["dest_dir"] = json!("/data");
+    let (status, v) = p.create_raw(body).await;
+    assert_eq!((status, code(&v).as_str()), (400, "invalid_request"), "{v}");
+    let message = v["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("colon:name.txt") && message.contains("node-win"),
+        "{message}"
+    );
+    assert_eq!(jobs_listed(&p).await, jobs_before, "no job was created");
+    // The same name is fine for a Linux destination.
+    let job = p.copy(&["colon:name.txt"], "").await;
+    p.wait_done(&job.id).await;
+    assert_eq!(std::fs::read(p.db("colon:name.txt")).unwrap(), b"hello");
+    p.stop().await;
+}
+
+async fn jobs_listed(p: &Pair) -> usize {
+    let list: TransferList = p
+        .hub
+        .get(routes::TRANSFERS, &p.cookie)
+        .await
+        .json()
+        .await
+        .unwrap();
+    list.jobs.len()
 }
 
 /// Controls on jobs in the wrong state answer 409, `ask` is no answer, and

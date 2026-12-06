@@ -386,6 +386,58 @@ async fn a_mismatch_in_one_file_of_a_folder_fails_only_that_file() {
     p.stop().await;
 }
 
+/// The user cancels while the destination node is offline: the stage can't
+/// be removed yet, so the hub remembers it and sends `ReceiveAbort` when the
+/// node reconnects. The job stays cancelled and no stage is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_while_the_destination_is_offline_cleans_up_on_reconnect() {
+    let mut big = big_pair().await;
+    let id = big.start().await;
+
+    big.p.b.stop_keeping_config().await;
+    big.p
+        .wait_job(&id, 30, "the job to wait for node-b", |j| {
+            j.state == TransferState::WaitingNode
+        })
+        .await;
+    let job = big.p.cancel(&id).await;
+    assert_eq!(job.state, TransferState::Cancelled, "{job:#?}");
+    // Node-b can't be told: its stage is still on disk, and stays there for
+    // as long as the node is away.
+    assert!(
+        !stages(&big.inbox).is_empty(),
+        "the stage is on node-b's disk"
+    );
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!stages(&big.inbox).is_empty(), "nothing can remove it yet");
+    assert_eq!(big.p.job(&id).await.state, TransferState::Cancelled);
+
+    // The node returns: the hub sends the abort by itself.
+    big.p.b.restart(&big.p.hub, &big.p.cookie).await;
+    let inbox = big.inbox.clone();
+    common::eventually(
+        30,
+        "the stage to be removed after the reconnect",
+        move || stages(&inbox).is_empty(),
+    )
+    .await;
+    assert!(
+        names_in(&big.inbox).is_empty(),
+        "{:?}",
+        names_in(&big.inbox)
+    );
+    let job = big.p.job(&id).await;
+    assert_eq!(job.state, TransferState::Cancelled, "{job:#?}");
+    let rows = big.p.audit("transfer.copy").await;
+    assert!(rows.iter().any(|r| r.result == "cancelled"), "{rows:?}");
+
+    // And the job can be retried from scratch.
+    big.p.retry(&id).await;
+    big.p.wait_done(&id).await;
+    big.assert_identical();
+    big.p.stop().await;
+}
+
 /// The destination's connection is cut mid-copy. The agent reconnects, the
 /// job carries on from what the destination had confirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

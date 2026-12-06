@@ -33,6 +33,8 @@ pub struct FakeOpts {
     pub slow_ms: Option<u64>,
     pub volumes: Vec<Volume>,
     pub hostname: String,
+    /// The `os` the agent announces (`linux`, `windows`, ...).
+    pub os: String,
     /// Reads behave as if the file had shrunk to nothing after the stat.
     pub read_as_empty: bool,
     /// The initial answers to index requests (see [`FakeAgent::script`]).
@@ -68,6 +70,7 @@ impl Default for FakeOpts {
             slow_ms: None,
             volumes: vec![],
             hostname: "fake-host".into(),
+            os: "linux".into(),
             read_as_empty: false,
             index: IndexScript::default(),
             write_delay_ms: 0,
@@ -173,7 +176,7 @@ impl FakeAgent {
         let hello = AgentMessage::Hello(Hello {
             protocol_version: opts.protocol_version,
             agent_version: "0.0.0-fake".into(),
-            os: "linux".into(),
+            os: opts.os.clone(),
             arch: "x86_64".into(),
             hostname: opts.hostname.clone(),
             capabilities: opts.capabilities.clone(),
