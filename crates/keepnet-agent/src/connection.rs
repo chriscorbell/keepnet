@@ -11,6 +11,7 @@ use crate::tls;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use keepnet_proto::agent::CAP_INDEX;
+use keepnet_proto::agent::hash::CAP_HASH;
 use keepnet_proto::agent::write::CAP_FS_WRITE;
 use keepnet_proto::agent::{
     AgentEvent, AgentMessage, CAP_FS_READ, CLOSE_INCOMPATIBLE, CLOSE_REPLACED, CLOSE_REVOKED,
@@ -358,6 +359,7 @@ fn hello(config: &AgentConfig) -> Hello {
             CAP_FS_READ.to_string(),
             CAP_INDEX.to_string(),
             CAP_FS_WRITE.to_string(),
+            CAP_HASH.to_string(),
         ],
         read_only_paths: ops::write::WriteCtx::read_only_wire_paths(config),
     }

@@ -120,7 +120,7 @@ pub fn pull_url(endpoints: &HubEndpoints, transfer_id: &str) -> Result<reqwest::
         .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("bad pull URL: {e}")))
 }
 
-fn invalid(message: impl Into<String>) -> ErrorBody {
+pub(super) fn invalid(message: impl Into<String>) -> ErrorBody {
     ErrorBody::new(ErrorCode::InvalidRequest, message)
 }
 
@@ -133,7 +133,7 @@ fn check_upload_id(id: &str) -> Result<(), ErrorBody> {
 }
 
 /// `<folder of target>/.keepnet-partial-<upload id>`.
-fn partial_path(target: &Checked, upload_id: &str) -> PathBuf {
+pub(super) fn partial_path(target: &Checked, upload_id: &str) -> PathBuf {
     target
         .native
         .with_file_name(format!("{}-{upload_id}", names::PARTIAL_PREFIX))
@@ -142,7 +142,7 @@ fn partial_path(target: &Checked, upload_id: &str) -> PathBuf {
 /// Opens the partial for reading and writing. A symlink at that name is
 /// refused (someone with write access to the folder could point it
 /// elsewhere).
-fn open_partial(path: &Path, create: bool) -> io::Result<File> {
+pub(super) fn open_partial(path: &Path, create: bool) -> io::Result<File> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -166,7 +166,7 @@ fn open_partial(path: &Path, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn partial_error(err: &io::Error, wire: &str) -> ErrorBody {
+pub(super) fn partial_error(err: &io::Error, wire: &str) -> ErrorBody {
     if err.kind() == io::ErrorKind::InvalidInput {
         invalid(format!("{wire}: {err}"))
     } else {
@@ -230,7 +230,7 @@ pub async fn open(
 
 /// Creates the folders above `target` that don't exist yet (after checking
 /// their names). Returns the topmost one, as a wire path.
-fn create_parents(target: &Checked) -> Result<Option<String>, ErrorBody> {
+pub(super) fn create_parents(target: &Checked) -> Result<Option<String>, ErrorBody> {
     let missing = guard::missing_parents(target);
     for wire in &missing {
         guard::validate_new_name(wire)?;
@@ -303,7 +303,7 @@ pub async fn chunk(
     }
     work.set_total(length);
     let mut file = tokio::fs::File::from_std(file);
-    let (received, failure) = pull_into(pull, &url, &mut file, length, work, &shown).await;
+    let (received, failure) = pull_into(pull, &url, &mut file, length, work, &shown, None).await;
     if let Some(e) = failure {
         return Err(e);
     }
@@ -322,16 +322,17 @@ pub async fn chunk(
 /// at most `length` of them, then flushes and fsyncs. What arrived stays in
 /// the file whatever happens; the result says how much arrived and what, if
 /// anything, went wrong.
-async fn pull_into(
+pub(super) async fn pull_into(
     pull: &Puller<'_>,
     url: &reqwest::Url,
     file: &mut tokio::fs::File,
     length: u64,
     work: &Work,
     wire: &str,
+    hasher: Option<&mut blake3::Hasher>,
 ) -> (u64, Option<ErrorBody>) {
     let mut received = 0u64;
-    let mut failure = stream_into(pull, url, file, length, work, wire, &mut received)
+    let mut failure = stream_into(pull, url, file, length, work, wire, hasher, &mut received)
         .await
         .err();
     let synced = async {
@@ -347,6 +348,7 @@ async fn pull_into(
     (received, failure)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_into(
     pull: &Puller<'_>,
     url: &reqwest::Url,
@@ -354,6 +356,7 @@ async fn stream_into(
     length: u64,
     work: &Work,
     wire: &str,
+    mut hasher: Option<&mut blake3::Hasher>,
     received: &mut u64,
 ) -> Result<(), ErrorBody> {
     let io = |e: reqwest::Error| {
@@ -400,6 +403,9 @@ async fn stream_into(
         file.write_all(&bytes[..take])
             .await
             .map_err(|e| io_error(&e, wire))?;
+        if let Some(h) = hasher.as_deref_mut() {
+            h.update(&bytes[..take]);
+        }
         *received += take as u64;
         work.add_bytes(take as u64);
     }
@@ -478,7 +484,7 @@ pub async fn finish(
     .await
 }
 
-fn remove_quietly(path: &Path) {
+pub(super) fn remove_quietly(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
@@ -567,7 +573,8 @@ pub async fn write_file(
     file.seek(io::SeekFrom::Start(0))
         .await
         .map_err(|e| io_error(&e, &shown.wire))?;
-    let (received, failure) = pull_into(pull, &url, &mut file, length, work, &shown.wire).await;
+    let (received, failure) =
+        pull_into(pull, &url, &mut file, length, work, &shown.wire, None).await;
     drop(file);
     if let Some(e) = failure {
         return Err(e);

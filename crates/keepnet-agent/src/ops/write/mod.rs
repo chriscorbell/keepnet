@@ -141,7 +141,7 @@ impl Work {
 
 /// Sets the request's [`Work`] to cancelled when dropped: the hub's `Cancel`
 /// aborts the request's task, and the blocking work notices at its next check.
-struct CancelOnDrop(Work);
+pub(crate) struct CancelOnDrop(pub(crate) Work);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
