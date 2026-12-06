@@ -48,9 +48,10 @@ Early development. Working today (milestones M0 through M5):
 - Search across every node (Cmd/Ctrl+K), ranked by exact name, prefix, substring
   and path, with node, kind, size and date filters
 - Browsing offline nodes from the index, clearly marked as cached
-- Previews (press Space on a file): thumbnails in the grid; images including HEIC,
-  camera RAW, TIFF and PSD; video and audio, played directly when the browser can
-  and transcoded on the fly (with hardware encoding where available) when not; PDF
+- Previews (press Space on a file): thumbnails in the grid (BMP included); images
+  including HEIC, camera RAW, TIFF and PSD; video and audio, played directly when
+  the browser can and otherwise transcoded on demand to HLS (with hardware encoding
+  where available), which plays and seeks in Safari and on iPhone as well; PDF
   with find and zoom; Word, Excel, PowerPoint and OpenDocument files (through
   LibreOffice); and text, code and sanitized Markdown. See
   [docs/previews.md](docs/previews.md)

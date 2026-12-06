@@ -22,8 +22,8 @@ found and what is disabled.
 | PSD, PSB | Converted to WebP (the flattened image) | ImageMagick |
 | TIFF | Converted to WebP | libvips |
 | SVG | The original file, shown only as an image (`<img>`), never inline; no thumbnail | nothing |
-| Video | The browser's own player when it can play the file, else a live transcode (H.264/AAC in fragmented MP4). Posters in the grid. | ffmpeg and ffprobe (the browser alone is enough for formats it plays) |
-| Audio | The browser's own player, or a live transcode to AAC; cover art as the thumbnail | ffmpeg and ffprobe |
+| Video | The browser's own player when it can play the file, else HLS made on demand (H.264/AAC in fMP4 segments), which Safari and iOS play natively and other browsers play through hls.js. Posters in the grid. | ffmpeg and ffprobe (the browser alone is enough for formats it plays) |
+| Audio | The browser's own player, or HLS made on demand (AAC in fMP4 segments); cover art as the thumbnail | ffmpeg and ffprobe |
 | PDF | pdf.js in the page with text selection, find and zoom; first-page thumbnails | pdfium for thumbnails only |
 | Word, Excel, PowerPoint, OpenDocument | Converted to PDF by LibreOffice (cached), then shown with pdf.js | LibreOffice (`full` image) |
 | Text, code, JSON, YAML, logs, Markdown | CodeMirror 6 with syntax highlighting; Markdown rendered and sanitized, with a source toggle. Loaded in 512 KiB chunks; read-only for now. | nothing |
@@ -70,7 +70,11 @@ QSV, each with a one-second test encode, and uses the first that works. Set
 `hw_accel = "none"` to force software, or `"vaapi"` / `"qsv"` to try only that one
 (if its test encode fails, the hub logs a warning and uses software). The choice
 shows up in the capabilities as `hw_accel` and in the startup log. If a hardware
-encode fails when a stream starts, the hub retries once in software.
+encode fails when a stream starts, the hub retries once in software. For HLS (see
+below) a hardware failure fails that request instead, because the player already
+holds an init segment from the hardware encoder; the player reloads the playlist,
+and new playlists use software until the hardware has gone five minutes without a
+failure.
 
 In a container, hardware video needs two things: the device and the host's render
 group. Without both, the hub falls back to software and says so in the log.
@@ -114,16 +118,54 @@ working when the node is offline). Several requests for the same thumbnail share
 one conversion, and a conversion nobody is waiting for any more is cancelled.
 
 Video that the browser can play is streamed straight from the agent with Range
-support, so seeking is instant. Anything else is transcoded on the fly. The UI
-tells the player which to use from a quick `ffprobe` of the file; the rule is
-conservative (MP4/MOV/WebM/Ogg/MP3/M4A/WAV/FLAC with H.264, VP8, VP9 or AV1 video
-and AAC, MP3, Opus, Vorbis or FLAC audio), so Matroska, AVI, WMV, HEVC and similar
-are transcoded even when a particular browser could play them.
+support, so seeking is instant. Anything else is transcoded. The UI tells the
+player which to use from a quick `ffprobe` of the file; the rule is conservative
+(MP4/MOV/WebM/Ogg/MP3/M4A/WAV/FLAC with H.264, VP8, VP9 or AV1 video and AAC, MP3,
+Opus, Vorbis or FLAC audio), so Matroska, AVI, WMV, HEVC and similar are transcoded
+even when a particular browser could play them.
 
-A transcode is cut short when it can't be useful: if the player stops reading for
-3 minutes (a closed or stalled connection) ffmpeg is killed and its slot freed, and
-a request to start beyond the end of the file is refused rather than producing an
-empty stream.
+### Transcoded video and audio (HLS)
+
+Transcoded files play as HLS: a VOD media playlist at
+`GET /api/v1/nodes/{node}/preview/hls/{path}` whose segments are made on demand.
+
+- **Players.** Safari on macOS and every browser on iOS play the playlist with the
+  system player (native controls, seeking, Picture in Picture). Other browsers load
+  [hls.js](https://github.com/video-dev/hls.js) (the light build, about 115 KB
+  gzipped) the first time a transcoded file is opened; it never loads for anything
+  else. A browser with neither falls back to the older progressive stream
+  (`/preview/stream/{path}?start=`), whose own seek bar restarts the transcode.
+- **Segments.** The playlist comes from ffprobe's duration, cut into 6.4-second
+  segments (exactly 300 AAC frames at 48 kHz). Segment *n* covers *n* × 6.4 s to
+  (*n* + 1) × 6.4 s and starts with a keyframe (`-force_key_frames` at every
+  boundary, no B-frames). The first segment request at a position starts one ffmpeg
+  run there (input seek), which encodes forward into one fragmented MP4; the hub
+  cuts that into the init segment and the media segments and rewrites each
+  fragment's decode time (`tfdt`) to the segment's place in the file. So seeking
+  anywhere just asks for that segment, and nothing before it is transcoded. Within
+  one run the audio is continuous; separate ffmpeg runs per segment would restart
+  the AAC encoder at every boundary and leave a click there.
+- **Prefetch and cancel.** A run stays at most two segments ahead of the furthest
+  segment the player has asked for, then pauses (ffmpeg blocks on its output, using
+  no CPU). A request more than a few segments away from the run replaces it. A run
+  nobody has asked anything of for 60 seconds is stopped and its transcode slot and
+  source connection freed; when every slot is taken, a paused run nobody is waiting
+  on gives its slot up early.
+- **Cache.** The init segment and the segments go into the preview cache (keyed by
+  file version and encoder) with the same LRU eviction as thumbnails, so watching
+  something again, or seeking back, costs no encoding and works while its node is
+  offline. Evicted segments are made again on request.
+- **Auth.** Playlist and segment requests are ordinary `/api/v1` requests,
+  authenticated by the session cookie (`SameSite=Strict`, same origin), which both
+  Safari's player and hls.js send. No token or secret is ever put in a URL.
+- **Limits.** A file longer than 48 hours isn't offered as HLS. The first segment
+  after a seek arrives once its 6.4 seconds are encoded, typically one to three
+  seconds with software encoding of 1080p on a desktop CPU, faster with hardware.
+
+The progressive stream is cut short when it can't be useful: if the player stops
+reading for 3 minutes (a closed or stalled connection) ffmpeg is killed and its
+slot freed, and a request to start beyond the end of the file is refused rather
+than producing an empty stream.
 
 ## Security
 
@@ -190,13 +232,15 @@ hostile-input-facing:
 
 ## Known limits
 
-- **Seeking in transcoded video.** The stream is a progressive fragmented MP4 with
-  no Range support (Safari insists on Range for a normal `<video>` source, and a
-  live transcode has no length to offer). Seeking works through the player's own
-  seek bar in Keepnet's UI, which restarts the transcode at the chosen time. The
-  browser's built-in controls only move within what has already been received,
-  and a transcoded video can't be saved from the player's menu (download the
-  original instead). Files the browser plays directly have normal seeking.
+- **Transcoded video in odd browsers.** A browser with neither native HLS nor Media
+  Source Extensions gets the progressive stream: seeking restarts it through
+  Keepnet's own seek bar, and the built-in controls only move within what has been
+  received. Where one ffmpeg run's segments meet another's (only around a seek)
+  there can be a few tens of milliseconds of overlap, which the player smooths
+  over. A transcoded video can't be saved from the player's menu (download the
+  original instead).
+- **AirPlay** of a transcoded video may not work: the receiving device fetches the
+  playlist itself, without Keepnet's session cookie.
 - **Transcode quality.** Up to 1080p H.264 and AAC stereo, tuned for a quick start
   rather than size. Audio-only files drop the video track.
 - **Animated GIF and WebP** get a thumbnail of the first frame.
