@@ -230,12 +230,59 @@ agent to purge items older than `trash_days` once an hour.
 index right away instead of waiting for the file watcher, so search reflects the
 change within about a second.
 
+## Copies between nodes (`hash` capability)
+
+An agent with `hash` computes BLAKE3 digests (lowercase hex) and serves the source
+side of copies between nodes; with `fs.write` as well it can receive them. Types
+are in `crates/keepnet-proto/src/agent/hash.rs` and `write.rs`.
+
+| Request | What it does | Answer |
+| --- | --- | --- |
+| `{"op":"hash","hash_op":"file",...}` | BLAKE3 of a file or its first `length` bytes, streamed from disk and cancelable. With `expect` (size and mtime), a file that differs before or after is refused with `stale`. | `digest` |
+| `{"op":"hash","hash_op":"read",...}` | The source side of a copy: hashes the first `offset` bytes from disk, answers `started` (size, length, mtime, Unix permission bits), POSTs bytes `offset..size` to `/api/agent/v1/transfers/<id>` while hashing them, and once the hub took them all answers `digest` over the whole file. A file that changed meanwhile (`expect`) fails with `stale`. | `started`, then `digest` |
+| `{"op":"tree","path":...}` | Everything below a folder, pre-order, with sizes, mtimes and permission bits, in chunks of up to 2,000 entries. Symlinks are reported, never followed (links aren't copied between nodes). | `tree` chunks |
+
+The destination builds each copied item in a hidden *stage*,
+`.keepnet-partial-<receive id>` next to the target (a file, or a folder for a folder
+item), with `write` requests:
+
+| `write_op` | What it does | Answer |
+| --- | --- | --- |
+| `receive_open` | Checks the target name for `ask`/`skip`, creates missing parents and the stage (or reuses it, to resume). | `receive_state` (bytes the file stage holds), `conflict` or `skipped` |
+| `receive_mkdir` | A folder inside a folder stage (`rel` is the path below the item). | `ack` |
+| `receive_chunk` | Hashes the first `offset` bytes of a file in the stage from disk, then pulls `length` bytes from `/api/agent/v1/pull/<id>`, appending and hashing them, and fsyncs. `offset` must be the file's current length. Bytes that arrived before a failure stay. | `receive_hashed` (new length and the digest of the whole file) |
+| `receive_status` | A stage file's length. | `receive_state` or `not_found` |
+| `receive_meta` | Sets the mtime and (Unix) permission bits of an entry in the stage. | `ack` |
+| `receive_discard` | Removes a stage file that failed verification. | `ack` |
+| `receive_finish` | Like `upload_finish`: applies the conflict mode, sets the item's mtime and permissions, and renames the stage into place without overwriting. | `done`, `conflict` or `skipped` |
+| `receive_abort` | Removes the stage. | `ack` |
+
+How the hub copies one file: it asks the source for a hashed `read` from the
+destination's current length and, at the same time, the destination for a
+`receive_chunk` from that offset whose pull body is fed straight from the source's
+POST through a small bounded buffer. A slow destination therefore slows the source,
+and the hub never holds a file. The file is accepted only if the two digests are
+equal; otherwise the destination discards it and the item fails with
+`hash_mismatch`. Because both sides rehash what they already have whenever a copy
+resumes, the digests always cover the whole file, however often it was
+interrupted; nothing needs to remember hash state across restarts. The cost of a
+resume is one local read of the part already copied, on each side.
+
+Folders are walked with `tree` first and copied file by file into the stage; the
+folder appears under its real name only when every file in it is verified.
+Modification times are kept for files and folders, and Unix permission bits when
+both nodes are Unix-like (Linux, macOS). Symlinks and special files inside a folder
+are left out and counted. A move trashes the source item on its node after the copy
+is in place, and only if the source is unchanged since it was copied and nothing
+in it was left out; otherwise the source stays and the job says why.
+
 ## Compatibility
 
 - New fields are optional, and unknown fields are ignored.
 - New operations are new `op` values, sent only to agents that advertise the
-  matching capability (`index` since M2, `fs.write` since M4; `hash` is reserved
-  for later). Older agents keep working read-only.
+  matching capability (`index` since M2, `fs.write` since M4, `hash` since M5).
+  Older agents keep working read-only, and agents without `hash` can't take part
+  in copies between nodes (the UI says to update them).
 - A request an agent can't decode is answered with `unsupported`.
 - Breaking changes bump the protocol version; the hub accepts a range of versions.
 
@@ -273,3 +320,27 @@ and answer per item with `done`, `conflict`, `skipped` or `failed`):
 
 Upload sessions are kept for 7 days without activity, so an interrupted upload
 resumes from the last confirmed byte instead of starting over.
+
+### Transfers between nodes
+
+Copies and moves between nodes are hub-side jobs (types in
+`crates/keepnet-proto/src/api/transfers.rs`). Poll `GET /api/v1/transfers` for live
+progress, about once a second while anything is unfinished.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/transfers` | Every unfinished job and the newest 100 finished ones, newest first. |
+| `POST /api/v1/transfers` | Start one: `{kind: "copy" \| "move", source_node, sources, dest_node, dest_dir, conflict}` (201 with the job). Both nodes must be online (503 `node_offline`) and support transfers (501 `unsupported`); within one node use `/nodes/<node>/copy` and `/move`. |
+| `GET` / `DELETE /api/v1/transfers/<id>` | One job; forget a finished one (409 while unfinished). |
+| `POST /api/v1/transfers/<id>/cancel`, `/pause`, `/resume`, `/retry` | Cancel (removes partial data), pause and resume (from the last confirmed byte), retry what failed. |
+| `POST /api/v1/transfers/<id>/resolve` | Answer conflicts: `{answers: [{source, conflict}]}` with `replace`, `keep_both` or `skip`. |
+| `POST /api/v1/transfers/clear` | Forget every finished job. |
+
+A job is `queued`, `running`, `paused`, `waiting_node` (a node it needs is offline;
+`waiting_for` names it), `needs_answer` (only items with name conflicts are left),
+`done`, `failed` or `cancelled`. While running, `phase` says whether it is scanning
+folders, `checking` what was already copied (resuming), copying, verifying,
+finishing or moving the source to the trash. Each source path is an item with its
+own status, byte and file counts, the final `dest` path, and for a move whose
+source stayed in place, `source_kept` with the reason. Every item's result is in
+the audit log as `transfer.copy` or `transfer.move`.

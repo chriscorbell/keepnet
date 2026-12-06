@@ -18,6 +18,9 @@ The hub reads a TOML file (`keepnet-hub serve --config hub.toml`, or the path in
 | `trust_forwarded_for` | `KEEPNET_TRUST_FORWARDED_FOR` | `false` | Use `X-Forwarded-For` for the client IP (login rate limiting, audit log) when behind a reverse proxy. The hub uses the last entry, the one your proxy appends. Leave it off without a proxy (including with the hub's own `[tls]`), or clients can spoof their address. |
 | `[tls]` `cert` | `KEEPNET_TLS_CERT` | unset | PEM certificate chain (leaf first). Set with `key` to make the hub serve HTTPS itself. See [HTTPS](#https). |
 | `[tls]` `key` | `KEEPNET_TLS_KEY` | unset | PEM private key (PKCS#8, PKCS#1 or SEC1) for `cert`. |
+| `[transfers]` `max_active` | `KEEPNET_TRANSFERS_MAX_ACTIVE` | `4` | Files copied between nodes at the same time, across every job. At least 1. |
+| `[transfers]` `per_node` | `KEEPNET_TRANSFERS_PER_NODE` | `2` | Files copied at the same time that involve any one node, as source or destination. At least 1. |
+| `[transfers]` `max_bytes_per_sec` | `KEEPNET_TRANSFERS_MAX_BYTES_PER_SEC` | `0` | Bandwidth limit for all copies between nodes together, in bytes per second. `0` is unlimited. |
 
 Example:
 
@@ -108,6 +111,32 @@ printf '%s\n' "$PW" | keepnet-hub user set-password --password-stdin
 ```
 
 Setting a password signs out every session.
+
+### Transfers between nodes
+
+Copies and moves between nodes are jobs on the hub, stored in `keepnet.db`: they
+keep running when the browser tab closes, wait while a node they need is offline,
+and pick up from the last byte the destination confirmed after a dropped
+connection, an agent restart or a hub restart. Every byte goes through the hub,
+so a copy between two fast machines runs at most at the hub's own link speed.
+The hub holds less than 1 MiB per file in transit: a slow
+destination slows the source down instead of filling the hub's memory.
+
+Within a job, files are copied one at a time; several jobs run side by side up to
+the `[transfers]` limits above. Lower `per_node` if a node with slow disks or a
+slow link gets overwhelmed, and set `max_bytes_per_sec` to keep transfers from
+saturating your network.
+
+```toml
+[transfers]
+max_active = 4
+per_node = 2
+max_bytes_per_sec = 50_000_000   # about 400 Mbit/s
+```
+
+Unfinished data on the destination lives in a hidden `.keepnet-partial-*` file or
+folder next to the target until the copy is verified and renamed into place.
+Cancelling a job removes it; a failed job keeps it so that retrying resumes.
 
 ### The index
 

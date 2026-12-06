@@ -10,8 +10,8 @@ it, as an ordinary file in an ordinary folder.
 ```text
  Browser ── HTTPS ──▶ Hub ◀── WSS (agent dials out) ── Agent on node-a
  (React UI)           │ Rust: axum + tokio       ◀── Agent on node-b
-                      │ SQLite: sessions, nodes,
-                      └ audit log, file index
+                      │ SQLite: sessions, nodes, transfer
+                      └ jobs, audit log, file index
 ```
 
 - **Agents dial out** to the hub over one TLS WebSocket and listen on no ports, so
@@ -30,7 +30,7 @@ appliances, and keep your data safe.
 
 ## Status
 
-Early development. Working today (milestones M0 through M4):
+Early development. Working today (milestones M0 through M5):
 
 - Agent enrollment with one-time join tokens, rename, revoke and re-enroll
 - Owner login (Argon2id, 30-day sliding sessions, sign out everywhere, rate-limited
@@ -73,8 +73,15 @@ Early development. Working today (milestones M0 through M4):
   TLS with a certificate you supply, release builds for Linux, macOS and Windows, and
   a [self-hosting guide](docs/self-hosting.md)
 
-Planned: verified copies and moves between nodes, a phone layout pass and
-performance checks against the targets in the spec.
+- Copies and moves between nodes (M5): drag across nodes (a copy; hold ⌘ on
+  macOS or Shift elsewhere to move) or cut, copy and paste. The bytes stream
+  through the hub, every file is verified with BLAKE3 on both nodes, moves send
+  the source to the trash only after the copy is verified, and jobs run on the hub:
+  they survive closing the tab, wait for offline nodes and resume after an
+  interruption, with progress, speed, pause and resume in the transfer panel
+
+Planned: a phone layout pass and performance checks against the targets in the
+spec.
 
 ## Repository layout
 

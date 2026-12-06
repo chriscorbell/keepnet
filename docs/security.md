@@ -69,7 +69,7 @@ carry `Secure`. [self-hosting.md](self-hosting.md#https) covers the options.
   never rendered inline.
 - Logins, enrollment, node changes and every file change (upload, edit, new
   folder, rename, copy, move, trash, restore, permanent delete, emptying the
-  trash), including refused attempts, are recorded in an audit log, viewable and
+  trash, copies and moves between nodes), including refused attempts, are recorded in an audit log, viewable and
   filterable on the Activity page.
 - The hub image runs as a non-root user (uid 10001). The Compose example also drops
   all capabilities, sets `no-new-privileges` and uses a read-only root filesystem.
@@ -126,8 +126,22 @@ The agent treats the hub as untrusted input for writes:
   matches what the editor opened (unless the owner chooses to overwrite).
 - **Keepnet's own names** (`.keepnet-trash`, `.keepnet-partial*`) can't be created,
   renamed to or targeted, and never show up in listings or the index.
-- **Bytes** for uploads and edits are fetched from the hub by the agent with its
-  own credential, by a one-time transfer id bound to that node.
+- **Bytes** for uploads, edits and incoming copies are fetched from the hub by the
+  agent with its own credential, by a one-time transfer id bound to that node.
+- **Copies between nodes are verified.** The source agent and the destination
+  agent each compute a BLAKE3 hash of the file (the destination over what it
+  wrote, re-reading the part it already had after every resume), and the hub
+  accepts the copy only when both match; a mismatch discards the bad copy and is
+  reported as `hash_mismatch`. A copy is built in a hidden partial file or folder
+  next to its target and renamed into place without overwriting, so nothing
+  appears under the real name until every file in it is verified. The
+  destination's read-only paths apply to incoming copies like to any write.
+- **Moves between nodes never delete.** The source goes to its node's trash, and
+  only after the copy is verified and the source is confirmed unchanged since it
+  was copied. When the source can't be trashed (a read-only path, no trash on its
+  drive) or something in it wasn't copied (links and special files aren't copied
+  between nodes), the source stays where it was and the job says why. Each copy
+  and move, with its result, is in the audit log.
 
 Limits worth knowing: the agent acts with its OS user's permissions, so anything
 that user can write outside `read_only_paths` is writable through Keepnet. A
