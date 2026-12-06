@@ -271,6 +271,13 @@ fn a_status_file_naming_another_program_stops_nothing() {
     assert!(stop_agents(&spec(None, &[&me])).unwrap().is_empty());
 }
 
+/// Touches the marker, then waits forever without starting another process: a
+/// read from a FIFO it holds open itself. (A `sleep` loop forks, and a forked
+/// child runs the copied shell until it execs `sleep`, so a stop could catch it
+/// as a second match.)
+#[cfg(target_os = "linux")]
+const BLOCK: &str = r#"mkfifo "$1.fifo"; exec 3<>"$1.fifo"; : > "$1"; read -r _ <&3"#;
+
 /// Starts a copy of the shell, named `name` in `dir`, that runs `script` (with
 /// `$1` set to a marker file) and waits until the script has touched the marker,
 /// so a test knows it has got as far as the script's first lines.
@@ -303,7 +310,7 @@ fn a_program_that_ignores_sigterm_is_killed_after_half_the_timeout() {
     let (mut stubborn, shell) = start_shell(
         dir.path(),
         "keepnet-sh",
-        r#"trap '' TERM; : > "$1"; while :; do sleep 0.2; done"#,
+        &format!(r#"trap '' TERM; {BLOCK}"#),
     );
 
     let started = Instant::now();
@@ -349,11 +356,7 @@ fn a_program_that_exits_within_the_grace_period_is_not_terminated() {
 #[test]
 fn a_program_still_running_after_the_grace_period_is_terminated() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut staying, shell) = start_shell(
-        dir.path(),
-        "keepnet-sh",
-        r#": > "$1"; while :; do sleep 0.2; done"#,
-    );
+    let (mut staying, shell) = start_shell(dir.path(), "keepnet-sh", BLOCK);
 
     let started = Instant::now();
     let stopped = stop_agents(&StopAgents {
