@@ -249,8 +249,9 @@ pub async fn run_with_timings(
     }
 }
 
-/// Removes, on the blocking pool, the scratch partials a previous process of
-/// this agent left behind.
+/// On the blocking pool: gives back the items an earlier process had staged
+/// under a partial name in the middle of a move, and removes the scratch
+/// partials it left behind.
 fn sweep_inherited_partials(
     partials: &Arc<ops::write::partials::PartialJournal>,
     config: &AgentConfig,
@@ -263,6 +264,18 @@ fn sweep_inherited_partials(
     };
     let partials = partials.clone();
     tokio::task::spawn_blocking(move || {
+        // Items first: they are the user's data.
+        let held = partials.recover_held(&guard);
+        if held.recovered() + held.kept > 0 {
+            tracing::info!(
+                "recovered {} items an interrupted move had set aside ({} back where they were, {} at their destination, {} under a \"(recovered)\" name; {} couldn't be recovered yet)",
+                held.recovered(),
+                held.to_origin,
+                held.to_dest,
+                held.renamed,
+                held.kept
+            );
+        }
         let (removed, kept) = partials.sweep_inherited_local(&guard);
         if removed + kept > 0 {
             tracing::info!(

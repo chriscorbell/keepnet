@@ -30,10 +30,25 @@
 //! of one process (a quick edit, a copy within the node, a restore across
 //! drives). When the process that owned it is gone it can't be resumed, so
 //! [`PartialJournal::sweep_inherited_local`] removes those entries' partials
-//! as soon as the next process starts. A move that stages the *source* under
-//! a partial name (see `copy::move_replacing`) is deliberately **not**
-//! journaled: that item is the user's data, not a scratch copy, and must
-//! never be removed by a sweep.
+//! as soon as the next process starts.
+//!
+//! **Held items are the user's data, and are never swept.** A move with
+//! `replace` on one filesystem (see `copy::move_replacing`) first renames the
+//! *source* to a partial name next to the destination, so that everything that
+//! can fail happens before the old destination item is trashed. That staged
+//! item is the user's file or folder, not a scratch copy. It is journaled as
+//! [`Owner::Held`] (with where it came from and where it is going), fsynced
+//! before the rename, and forgotten once it is renamed into place or put
+//! back. If the process dies in between, [`PartialJournal::recover_held`]
+//! gives the item back at the next start (see there for the rule). No sweep
+//! ever removes a held entry's item.
+//!
+//! **A journal from a newer agent is kept, not interpreted.** A line this
+//! agent can't read (an owner kind or an operation added later) is not
+//! discarded: it is carried through every rewrite untouched, so it never
+//! turns into a deletion and an agent upgraded again later still sees it. A
+//! torn last line (not JSON) is dropped. An *older* agent that reads a `held`
+//! line skips it and so never removes the item (it only forgets the entry).
 //!
 //! **Upload and receive partials go when no job owns them.** The hub sends
 //! the ids it still considers live on this node ([`sweep`], request
@@ -66,6 +81,7 @@
 //! An agent only sweeps by id when a hub sent it the lists: an older hub
 //! never sends the request, so the agent never guesses which ids are dead.
 
+use super::fsutil;
 use super::guard::WriteGuard;
 use super::receive::remove_stage;
 use super::{Work, WriteCtx, blocking};
@@ -75,7 +91,7 @@ use keepnet_proto::ErrorBody;
 use keepnet_proto::agent::AgentResponse;
 use keepnet_proto::agent::partials::PartialsRequest;
 use keepnet_proto::agent::partials::PartialsResponse;
-use keepnet_proto::names::PARTIAL_PREFIX;
+use keepnet_proto::names::{self, PARTIAL_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata, OpenOptions};
@@ -124,6 +140,10 @@ pub enum Owner {
     Receive(String),
     /// A scratch copy one request builds and finishes by itself.
     Local,
+    /// The user's own item, staged under this partial name by a move that
+    /// replaces `dest` and meant to end up at `dest` (or back at `origin`).
+    /// Never removed by a sweep; given back by [`PartialJournal::recover_held`].
+    Held { origin: PathBuf, dest: PathBuf },
 }
 
 /// What a partial is on disk (never followed through links).
@@ -154,6 +174,7 @@ enum Kind {
     Upload,
     Receive,
     Local,
+    Held,
 }
 
 /// One journal line.
@@ -173,6 +194,12 @@ struct Record {
     shape: Shape,
     /// When it was created (ms since the epoch).
     at: i64,
+    /// For a held item: where it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+    /// For a held item: where the move was taking it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dest: Option<String>,
 }
 
 struct Entry {
@@ -187,6 +214,9 @@ struct Inner {
     writer: Option<File>,
     /// Lines in the file (to know when to compact).
     lines: usize,
+    /// Add lines this version can't read (a newer format), by path or, with
+    /// no path, by the line itself. Rewritten as they are, never acted on.
+    opaque: HashMap<String, String>,
 }
 
 /// What a sweep did.
@@ -218,6 +248,9 @@ pub struct PartialJournal {
     /// `Local` entries found in the file at startup: made by a process that
     /// is gone.
     inherited: Mutex<Vec<Record>>,
+    /// `Held` entries found in the file at startup: items an earlier process
+    /// had staged and may not have finished moving.
+    inherited_held: Mutex<Vec<Record>>,
     /// Whether a write failure was already logged (once per streak).
     complained: AtomicBool,
 }
@@ -245,19 +278,28 @@ impl PartialJournal {
     /// journal then works in memory.
     pub fn open(path: &Path, grace: Duration) -> Self {
         let mut entries: HashMap<String, Entry> = HashMap::new();
+        let mut opaque: HashMap<String, String> = HashMap::new();
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 for line in text.lines() {
-                    // A torn last line, or one from a newer format: skip it.
                     match serde_json::from_str::<Line>(line) {
                         Ok(Line::Add(record)) => {
+                            opaque.remove(&record.path);
                             let touched = record.at;
                             entries.insert(record.path.clone(), Entry { record, touched });
                         }
                         Ok(Line::Del { path }) => {
                             entries.remove(&path);
+                            opaque.remove(&path);
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            // From a newer format: keep it as it is. A torn
+                            // last line (not JSON) is dropped.
+                            if let Some(key) = unreadable_line_key(line) {
+                                entries.remove(&key);
+                                opaque.insert(key, line.to_string());
+                            }
+                        }
                     }
                 }
             }
@@ -269,7 +311,17 @@ impl PartialJournal {
             .filter(|e| e.record.kind == Kind::Local)
             .map(|e| e.record.clone())
             .collect();
+        let held: Vec<Record> = entries
+            .values()
+            .filter(|e| e.record.kind == Kind::Held)
+            .map(|e| e.record.clone())
+            .collect();
         let journal = Self::build(Some(path.to_path_buf()), grace, entries, inherited);
+        *journal
+            .inherited_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = held;
+        journal.lock().opaque = opaque;
         journal.compact();
         journal
     }
@@ -287,8 +339,10 @@ impl PartialJournal {
                 entries,
                 writer: None,
                 lines: 0,
+                opaque: HashMap::new(),
             }),
             inherited: Mutex::new(inherited),
+            inherited_held: Mutex::new(Vec::new()),
             complained: AtomicBool::new(false),
         }
     }
@@ -311,14 +365,36 @@ impl PartialJournal {
 
     /// [`Self::record`] with an explicit creation time (tests).
     pub fn record_at(&self, path: &Path, owner: &Owner, shape: Shape, at: i64) {
-        let Some(path) = path.to_str() else {
+        self.record_entry(path, owner, shape, at);
+    }
+
+    /// Journals the user's item that is about to be staged at `staged` (see
+    /// [`Owner::Held`]). The line is fsynced when this returns `true`, and
+    /// the caller must not rename anything before that. `false`: the journal
+    /// is meant to be saved but couldn't be written, so the item would not be
+    /// found again after a crash; stage nothing and use a method that never
+    /// hides the user's item (copy first). A journal that isn't saved
+    /// anywhere by design (memory only) answers `true`. Never refused for
+    /// being full.
+    pub fn record_held(&self, staged: &Path, origin: &Path, dest: &Path, shape: Shape) -> bool {
+        let owner = Owner::Held {
+            origin: origin.to_path_buf(),
+            dest: dest.to_path_buf(),
+        };
+        self.record_entry(staged, &owner, shape, now_ms())
+    }
+
+    /// Journals `path`; `true` when that is durable (or can't be, by design).
+    fn record_entry(&self, path: &Path, owner: &Owner, shape: Shape, at: i64) -> bool {
+        let (Some(path), Some(extra)) = (path.to_str(), owner_extra(owner)) else {
             // Wire paths are UTF-8; anything else isn't ours.
-            return;
+            return matches!(owner, Owner::Local | Owner::Upload(_) | Owner::Receive(_));
         };
         let (kind, id) = match owner {
             Owner::Upload(id) => (Kind::Upload, Some(id.clone())),
             Owner::Receive(id) => (Kind::Receive, Some(id.clone())),
             Owner::Local => (Kind::Local, None),
+            Owner::Held { .. } => (Kind::Held, None),
         };
         let record = Record {
             path: path.to_string(),
@@ -326,6 +402,8 @@ impl PartialJournal {
             id,
             shape,
             at,
+            origin: extra.0,
+            dest: extra.1,
         };
         let mut inner = self.lock();
         if let Some(existing) = inner.entries.get_mut(path) {
@@ -333,17 +411,19 @@ impl PartialJournal {
             if existing.record.kind == record.kind
                 && existing.record.id == record.id
                 && existing.record.shape == record.shape
+                && existing.record.origin == record.origin
+                && existing.record.dest == record.dest
             {
                 existing.touched = existing.touched.max(at);
-                return;
+                return true;
             }
-        } else if inner.entries.len() >= MAX_ENTRIES {
+        } else if inner.entries.len() >= MAX_ENTRIES && kind != Kind::Held {
             tracing::warn!(
                 "the partial journal is full ({MAX_ENTRIES} entries); {path} won't be swept"
             );
-            return;
+            return true;
         }
-        self.append(&mut inner, &Line::Add(record.clone()), true);
+        let durable = self.append(&mut inner, &Line::Add(record.clone()), true);
         inner.entries.insert(
             path.to_string(),
             Entry {
@@ -351,6 +431,7 @@ impl PartialJournal {
                 record,
             },
         );
+        durable
     }
 
     /// Drops the entry for `path`: it was renamed into place or removed.
@@ -397,20 +478,29 @@ impl PartialJournal {
         self.len() == 0
     }
 
+    /// Drops the append handle so the next write has to open the file again
+    /// (tests of a journal that can't be written).
+    #[cfg(test)]
+    pub fn break_writer_for_tests(&self) {
+        self.lock().writer = None;
+    }
+
     /// Whether `path` is journaled (tests).
     pub fn contains(&self, path: &Path) -> bool {
         path.to_str()
             .is_some_and(|p| self.lock().entries.contains_key(p))
     }
 
-    fn append(&self, inner: &mut Inner, line: &Line, durable: bool) {
-        let Some(path) = &self.file else { return };
+    /// Appends a line. `true` when it is written (and synced, if `durable`),
+    /// or when there is no file by design.
+    fn append(&self, inner: &mut Inner, line: &Line, durable: bool) -> bool {
+        let Some(path) = &self.file else { return true };
         if inner.writer.is_none() {
             inner.writer = open_append(path).ok();
         }
         let Some(writer) = inner.writer.as_mut() else {
             self.complain(format_args!("cannot open the journal {}", path.display()));
-            return;
+            return false;
         };
         let mut text = serde_json::to_string(line).unwrap_or_default();
         text.push('\n');
@@ -421,6 +511,7 @@ impl PartialJournal {
             Ok(()) => {
                 inner.lines += 1;
                 self.complained.store(false, Ordering::Relaxed);
+                true
             }
             Err(e) => {
                 inner.writer = None;
@@ -428,6 +519,7 @@ impl PartialJournal {
                     "cannot write the journal {}: {e}",
                     path.display()
                 ));
+                false
             }
         }
     }
@@ -468,6 +560,10 @@ impl PartialJournal {
                     text.push_str(&serde_json::to_string(&Line::Add(e.record.clone()))?);
                     text.push('\n');
                 }
+                for line in inner.opaque.values() {
+                    text.push_str(line);
+                    text.push('\n');
+                }
                 f.write_all(text.as_bytes())?;
                 f.sync_all()?;
                 drop(f);
@@ -480,7 +576,7 @@ impl PartialJournal {
         })();
         match result {
             Ok(()) => {
-                inner.lines = inner.entries.len();
+                inner.lines = inner.entries.len() + inner.opaque.len();
                 inner.writer = open_append(path).ok();
             }
             Err(e) => self.complain(format_args!("cannot rewrite {}: {e:#}", path.display())),
@@ -512,11 +608,67 @@ impl PartialJournal {
         (removed, kept)
     }
 
+    /// Gives back the user's items that a move with `replace` had staged
+    /// under a partial name (see [`Owner::Held`]) when an earlier process
+    /// died. Call once at startup. Returns what was done.
+    ///
+    /// For each staged item that is still there and still the recorded shape
+    /// (never followed through a link: a link where a file or folder was
+    /// recorded is left alone), the first of these that is free and not under
+    /// a read-only path wins, with a no-replace rename and an fsync of the
+    /// folders involved:
+    ///
+    /// 1. **Back to where it came from** (`origin`). This undoes the staging
+    ///    rename, which is the one step known to be safe whatever else
+    ///    happened: the item is where the user last saw it, nothing visible
+    ///    changes, and nothing is guessed. If the old destination item was
+    ///    already in the trash, it is still there to restore.
+    /// 2. **To where the move was going** (`dest`). If `origin` is taken (or
+    ///    unusable) the item can't be given back there, and `dest` being free
+    ///    means the old item there is already gone (trashed by this very
+    ///    move), so finishing the move is what the user asked for. When `dest`
+    ///    is still taken the old item wasn't trashed yet, and it is never
+    ///    replaced here.
+    /// 3. **Under a visible name** (`name (recovered)`, then
+    ///    `name (recovered 2)` and so on) next to `origin`, or next to `dest`
+    ///    when the folder of `origin` can't be used. Never a hidden name: the
+    ///    indexer and the UI would not show it, which is the bug this fixes.
+    ///
+    /// The staged item sits in the destination's folder, so that folder must
+    /// be writable now; if it is under a read-only path (the config may have
+    /// changed since) or nothing worked, the item stays where it is and the
+    /// entry stays journaled for the next start. Every target goes through
+    /// the write guard too: a read-only `origin` is skipped, not written to.
+    pub fn recover_held(&self, guard: &WriteGuard) -> HeldCounts {
+        let records = std::mem::take(
+            &mut *self
+                .inherited_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut counts = HeldCounts::default();
+        for record in records {
+            let staged = PathBuf::from(&record.path);
+            match recover_one(&staged, &record, guard) {
+                Recovery::To(Place::Origin) => counts.to_origin += 1,
+                Recovery::To(Place::Dest) => counts.to_dest += 1,
+                Recovery::To(Place::Renamed) => counts.renamed += 1,
+                Recovery::Gone | Recovery::Changed => counts.dropped += 1,
+                Recovery::Kept => {
+                    counts.kept += 1;
+                    continue;
+                }
+            }
+            self.forget(&staged);
+        }
+        counts
+    }
+
     fn candidates(&self) -> Vec<(Record, i64)> {
         self.lock()
             .entries
             .values()
-            .filter(|e| e.record.kind != Kind::Local)
+            .filter(|e| matches!(e.record.kind, Kind::Upload | Kind::Receive))
             .map(|e| (e.record.clone(), e.touched))
             .collect()
     }
@@ -524,6 +676,32 @@ impl PartialJournal {
 
 fn open_append(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// The `origin` and `dest` columns of a record for `owner`. `None`: a held
+/// item with a path that isn't UTF-8 (it can't be journaled).
+fn owner_extra(owner: &Owner) -> Option<(Option<String>, Option<String>)> {
+    match owner {
+        Owner::Held { origin, dest } => Some((
+            Some(origin.to_str()?.to_string()),
+            Some(dest.to_str()?.to_string()),
+        )),
+        _ => Some((None, None)),
+    }
+}
+
+/// For a journal line this version can't read: what to key it by so a later
+/// removal line can drop it (its path, or the whole line). `None`: it isn't a
+/// JSON object at all (a torn line), which is dropped.
+fn unreadable_line_key(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let object = value.as_object()?;
+    Some(
+        object
+            .get("path")
+            .and_then(|p| p.as_str())
+            .map_or_else(|| line.to_string(), str::to_string),
+    )
 }
 
 /// Forgets its partial when dropped. See [`PartialJournal::local`].
@@ -536,6 +714,183 @@ impl Drop for LocalPartial {
     fn drop(&mut self) {
         self.journal.forget(&self.path);
     }
+}
+
+/// What [`PartialJournal::recover_held`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HeldCounts {
+    /// Given back at the place they came from.
+    pub to_origin: u32,
+    /// Moved on to where the move was going.
+    pub to_dest: u32,
+    /// Given a visible `(recovered)` name.
+    pub renamed: u32,
+    /// Entries dropped: the item was already gone, or something else is at
+    /// the staged name now (left alone).
+    pub dropped: u32,
+    /// Still staged: no usable place, or the folder is read-only. Kept
+    /// journaled for the next start.
+    pub kept: u32,
+}
+
+impl HeldCounts {
+    pub fn recovered(&self) -> u32 {
+        self.to_origin + self.to_dest + self.renamed
+    }
+}
+
+enum Place {
+    Origin,
+    Dest,
+    Renamed,
+}
+
+enum Recovery {
+    To(Place),
+    /// The staged item is gone (the move had finished).
+    Gone,
+    /// Something else is at the staged path (left alone).
+    Changed,
+    Kept,
+}
+
+/// How many `(recovered N)` names to try.
+const MAX_RECOVERED: u32 = 1000;
+
+/// `name (recovered)` / `name (recovered 2)`, keeping the extension in the
+/// right place the way the keep-both names do.
+fn recovered_name(name: &str, n: u32, is_dir: bool) -> String {
+    const MARK: u32 = u32::MAX;
+    let numbered = names::numbered_name(name, MARK, is_dir);
+    let tag = format!(" ({MARK})");
+    let label = if n <= 1 {
+        " (recovered)".to_string()
+    } else {
+        format!(" (recovered {n})")
+    };
+    match numbered.rfind(&tag) {
+        Some(i) => format!("{}{label}{}", &numbered[..i], &numbered[i + tag.len()..]),
+        None => format!("{name}{label}"),
+    }
+}
+
+/// Renames the staged item to `target` unless that is taken or unusable.
+enum Attempt {
+    Done,
+    Taken,
+    Unusable,
+}
+
+fn attempt(staged: &Path, target: &Path, guard: &WriteGuard) -> Attempt {
+    if guard.is_read_only_native(target) {
+        return Attempt::Unusable;
+    }
+    match fsutil::rename_noreplace(staged, target) {
+        Ok(()) => {
+            for dir in [target.parent(), staged.parent()].into_iter().flatten() {
+                let _ = fsutil::sync_dir(dir);
+            }
+            Attempt::Done
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Attempt::Taken,
+        Err(_) => Attempt::Unusable,
+    }
+}
+
+fn recover_one(staged: &Path, record: &Record, guard: &WriteGuard) -> Recovery {
+    let named_partial = staged
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(PARTIAL_PREFIX));
+    let (Some(origin), Some(dest)) = (
+        record.origin.as_deref().map(PathBuf::from),
+        record.dest.as_deref().map(PathBuf::from),
+    ) else {
+        tracing::warn!(
+            "the held entry for {} has no origin or destination; leaving it",
+            staged.display()
+        );
+        return Recovery::Changed;
+    };
+    if !named_partial {
+        tracing::warn!(
+            "the held entry {} doesn't have a partial name; leaving it",
+            staged.display()
+        );
+        return Recovery::Changed;
+    }
+    let meta = match std::fs::symlink_metadata(staged) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Recovery::Gone,
+        Err(e) => {
+            tracing::warn!("cannot look at the held item {}: {e}", staged.display());
+            return Recovery::Kept;
+        }
+    };
+    if Shape::of(&meta) != record.shape {
+        tracing::warn!(
+            "{} is not what a move left there any more; leaving it alone",
+            staged.display()
+        );
+        return Recovery::Changed;
+    }
+    if guard.is_read_only_native(staged) {
+        tracing::warn!(
+            "{} holds one of your items but sits under a read-only path; leaving it",
+            staged.display()
+        );
+        return Recovery::Kept;
+    }
+    match attempt(staged, &origin, guard) {
+        Attempt::Done => {
+            tracing::info!(
+                "put {} back after an interrupted move (it was staged at {})",
+                origin.display(),
+                staged.display()
+            );
+            return Recovery::To(Place::Origin);
+        }
+        Attempt::Taken | Attempt::Unusable => {}
+    }
+    if matches!(attempt(staged, &dest, guard), Attempt::Done) {
+        tracing::info!(
+            "finished an interrupted move to {} (the item was staged at {})",
+            dest.display(),
+            staged.display()
+        );
+        return Recovery::To(Place::Dest);
+    }
+    let is_dir = record.shape == Shape::Dir;
+    let name = origin
+        .file_name()
+        .or_else(|| dest.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("item");
+    for folder in [origin.parent(), dest.parent()].into_iter().flatten() {
+        for n in 1..=MAX_RECOVERED {
+            let target = folder.join(recovered_name(name, n, is_dir));
+            match attempt(staged, &target, guard) {
+                Attempt::Done => {
+                    tracing::warn!(
+                        "both {} and {} were taken after an interrupted move; \
+                         your item is now at {}",
+                        origin.display(),
+                        dest.display(),
+                        target.display()
+                    );
+                    return Recovery::To(Place::Renamed);
+                }
+                Attempt::Taken => {}
+                Attempt::Unusable => break,
+            }
+        }
+    }
+    tracing::warn!(
+        "couldn't find a place for {} (it came from {}); it stays where it is",
+        staged.display(),
+        origin.display()
+    );
+    Recovery::Kept
 }
 
 /// What happened to one journaled partial.
@@ -712,5 +1067,7 @@ pub async fn handle(ctx: &Ctx, out: &Out, id: u64, req: PartialsRequest) {
     .await;
 }
 
+#[cfg(all(test, unix))]
+mod held_tests;
 #[cfg(all(test, unix))]
 mod tests;

@@ -292,23 +292,50 @@ fn move_item(job: &Job, target: (String, PathBuf)) -> Result<Placed, ErrorBody> 
 /// rename across folders, a filesystem that turns out to be another one)
 /// happens before anything is trashed. Then the old item goes to the trash
 /// and the staged item takes its name. If either of those fails the source
-/// is put back. `None`: the filesystems differ after all (copy instead).
+/// is put back. `None`: the filesystems differ after all (copy instead), or
+/// the staged item can't be journaled.
+///
+/// While staged, the item is the user's only copy and is hidden. It is
+/// journaled as held (fsynced before the rename) so that, if the process dies
+/// in between, the next start gives it back (see
+/// `PartialJournal::recover_held`). The entry is forgotten only once the item
+/// is in its place or back at the source; if putting it back fails the entry
+/// stays, and so does the recovery.
 fn move_replacing(job: &Job, wire: &str, native: &Path) -> Result<Option<Placed>, ErrorBody> {
     let src = job.src;
+    let journal = &job.ctx.partials;
     let staged = job.dest_parent.join(fsutil::partial_name());
+    if !journal.record_held(&staged, &src.native, native, Shape::of(job.src_meta)) {
+        // A configured journal that can't be written: don't hide the user's
+        // item where a crash would lose track of it. The copy path never
+        // does.
+        tracing::warn!(
+            "the partial journal can't be written; moving {} by copying so it is never hidden",
+            src.wire
+        );
+        return Ok(None);
+    }
     match fsutil::rename_noreplace(&src.native, &staged) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => return Ok(None),
-        Err(e) => return Err(io_error(&e, &src.wire)),
-    }
-    let put_back = || {
-        if let Err(e) = fsutil::rename_noreplace(&staged, &src.native) {
-            tracing::warn!(
-                "couldn't put {} back after a failed move (it is at {}): {e}",
-                src.wire,
-                staged.display()
-            );
+        Err(e) => {
+            // Nothing moved.
+            journal.forget(&staged);
+            return match e.kind() {
+                io::ErrorKind::CrossesDevices => Ok(None),
+                _ => Err(io_error(&e, &src.wire)),
+            };
         }
+    }
+    let put_back = || match fsutil::rename_noreplace(&staged, &src.native) {
+        Ok(()) => {
+            sync_parent(&src.native);
+            journal.forget(&staged);
+        }
+        Err(e) => tracing::warn!(
+            "couldn't put {} back after a failed move (it is at {}, and will be recovered when the agent restarts): {e}",
+            src.wire,
+            staged.display()
+        ),
     };
     if let Err(e) = job.trash_replaced() {
         put_back();
@@ -338,6 +365,8 @@ fn move_replacing(job: &Job, wire: &str, native: &Path) -> Result<Option<Placed>
         sync_parent(native);
     }
     sync_parent(&src.native);
+    // Durably in place: the entry can go.
+    journal.forget(&staged);
     Ok(Some(placed))
 }
 
@@ -794,10 +823,11 @@ fn sync_parent(p: &Path) {
 mod tests {
     use super::*;
     use crate::ops::write::guard::WriteGuard;
+    use crate::ops::write::partials::{GRACE, PartialJournal};
     use crate::ops::write::trash::{self, TrashConfig};
     use crate::ops::write::upload::UploadLocks;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, SystemTime};
 
     struct Area {
@@ -1625,6 +1655,152 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), b"new");
         assert_eq!(fs::read(&existing).unwrap(), b"old");
         assert!(trash::list(&ctx, &Work::new()).unwrap().0.is_empty());
+        no_partials(&a.root.join("b"));
+    }
+
+    /// A context whose journal is saved in a file, so what a crash would
+    /// leave behind can be read back.
+    fn ctx_journaled(a: &Area, no_trash: bool) -> (WriteCtx, PathBuf) {
+        let file = a.root.join("state/partials.journal");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut ctx = ctx_for(a, &[]);
+        if no_trash {
+            ctx.trash.roots.clear();
+        }
+        ctx.partials = Arc::new(PartialJournal::open(&file, GRACE));
+        (ctx, file)
+    }
+
+    /// The journal's lines: (op, kind) pairs.
+    fn journal_ops(file: &Path) -> Vec<(String, String)> {
+        fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let get = |k: &str| v[k].as_str().unwrap_or("").to_string();
+                (get("op"), get("kind"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_move_with_replace_journals_the_staged_item_and_forgets_it() {
+        let a = area();
+        let (ctx, file) = ctx_journaled(&a, false);
+        let src = a.root.join("a/doc.txt");
+        let existing = a.root.join("b/doc.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&existing, b"old").unwrap();
+        done(go(
+            &ctx,
+            TransferOp::Move,
+            &src,
+            &a.root.join("b"),
+            ConflictMode::Replace,
+        ));
+        assert_eq!(fs::read(&existing).unwrap(), b"new");
+        assert!(ctx.partials.is_empty());
+        // Written down before the rename, taken out again afterwards.
+        assert_eq!(
+            journal_ops(&file),
+            vec![("add".into(), "held".into()), ("del".into(), "".into())]
+        );
+        assert!(PartialJournal::open(&file, GRACE).is_empty());
+
+        // A folder.
+        let tree = a.root.join("a/tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("f"), b"1").unwrap();
+        fs::create_dir(a.root.join("b/tree")).unwrap();
+        done(go(
+            &ctx,
+            TransferOp::Move,
+            &tree,
+            &a.root.join("b"),
+            ConflictMode::Replace,
+        ));
+        assert!(ctx.partials.is_empty());
+        no_partials(&a.root.join("b"));
+    }
+
+    #[test]
+    fn a_failed_move_with_replace_leaves_no_journal_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = area();
+        // The old item can't be trashed: the source is put back.
+        let (ctx, file) = ctx_journaled(&a, true);
+        let src = a.root.join("a/doc.txt");
+        let existing = a.root.join("b/doc.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&existing, b"old").unwrap();
+        let err = go(
+            &ctx,
+            TransferOp::Move,
+            &src,
+            &a.root.join("b"),
+            ConflictMode::Replace,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CannotTrash);
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&existing).unwrap(), b"old");
+        assert!(ctx.partials.is_empty());
+        assert_eq!(
+            journal_ops(&file),
+            vec![("add".into(), "held".into()), ("del".into(), "".into())]
+        );
+        no_partials(&a.root.join("b"));
+
+        // The source can't be renamed at all: it never moved, and the entry
+        // made for it is taken back.
+        let (ctx, file) = ctx_journaled(&a, false);
+        let folder = a.root.join("a");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::File::create(folder.join("probe")).is_ok() {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result = go(
+            &ctx,
+            TransferOp::Move,
+            &src,
+            &a.root.join("b"),
+            ConflictMode::Replace,
+        );
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(result.unwrap_err().code, ErrorCode::PermissionDenied);
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert!(ctx.partials.is_empty());
+        assert!(PartialJournal::open(&file, GRACE).is_empty());
+    }
+
+    #[test]
+    fn a_move_with_replace_copies_when_the_journal_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let a = area();
+        let (ctx, file) = ctx_journaled(&a, false);
+        // Nothing can be appended to the journal from now on.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        ctx.partials.break_writer_for_tests();
+        let src = a.root.join("a/doc.txt");
+        let existing = a.root.join("b/doc.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&existing, b"old").unwrap();
+        done(go(
+            &ctx,
+            TransferOp::Move,
+            &src,
+            &a.root.join("b"),
+            ConflictMode::Replace,
+        ));
+        // The same result by the copy path, which never hides the source.
+        assert!(!src.exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"new");
+        assert_eq!(trash::list(&ctx, &Work::new()).unwrap().0.len(), 1);
         no_partials(&a.root.join("b"));
     }
 
