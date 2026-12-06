@@ -9,6 +9,7 @@ use axum::response::Redirect;
 use keepnet_agent::AgentConfig;
 use keepnet_agent::doctor::{self, Check, DoctorEnv, DoctorOptions, Report, Status};
 use keepnet_agent::status::{self, AgentStatus, ConnState};
+use keepnet_agent::sysuser::ProcessUser;
 use keepnet_proto::agent::index::AgentIndexStatus;
 use std::path::Path;
 use std::time::Duration;
@@ -33,6 +34,8 @@ fn env(sb: &Sandbox) -> DoctorEnv {
         current_exe: Some("/usr/local/bin/keepnet-agent".into()),
         windows_startup: Some(Vec::new()),
         proc_root: sb.dir.path().join("proc"),
+        process_user: |_| None,
+        process_uid: |_| None,
     }
 }
 
@@ -921,6 +924,177 @@ async fn the_user_check_judges_the_running_agent_when_it_can() {
     assert!(c.detail.contains("doctor process"), "{}", c.detail);
 }
 
+fn windows_user(elevated: bool, integrity: Option<&'static str>) -> ProcessUser {
+    ProcessUser {
+        qualified_name: r"NODE-A\alice".into(),
+        elevated,
+        integrity,
+    }
+}
+
+fn medium_agent(pid: u32) -> Option<ProcessUser> {
+    (pid == 4242).then(|| windows_user(false, Some("medium")))
+}
+
+fn elevated_agent(pid: u32) -> Option<ProcessUser> {
+    (pid == 4242).then(|| windows_user(true, Some("high")))
+}
+
+fn system_agent(pid: u32) -> Option<ProcessUser> {
+    (pid == 4242).then(|| ProcessUser {
+        qualified_name: r"NT AUTHORITY\SYSTEM".into(),
+        elevated: true,
+        integrity: Some("system"),
+    })
+}
+
+fn unreadable_agent(_pid: u32) -> Option<ProcessUser> {
+    None
+}
+
+#[tokio::test]
+async fn windows_judges_the_running_agent_not_the_doctor_process() {
+    let sb = Sandbox::new();
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+    write_status(&sb, &status_at(ConnState::Connected, None));
+    let go = |elevated: bool, probe: fn(u32) -> Option<ProcessUser>| {
+        let mut e = env(&sb);
+        e.os = "windows";
+        e.is_elevated = elevated;
+        e.process_user = probe;
+        let opts = options(&sb, e);
+        async move { within(60, "doctor", doctor::run(&opts)).await }
+    };
+
+    // An ordinary agent, doctor run from an elevated shell: fine, and the
+    // doctor's own elevation isn't mentioned.
+    let report = go(true, medium_agent).await;
+    let c = check(&report, "user");
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        r"the running agent (pid 4242) runs as NODE-A\alice, medium integrity (not elevated)"
+    );
+    assert!(!c.detail.contains("isn't running"), "{}", c.detail);
+
+    // An elevated agent warns even when doctor itself is an ordinary process.
+    let report = go(false, elevated_agent).await;
+    let c = check(&report, "user");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(
+        c.detail
+            .contains(r"runs as NODE-A\alice, high integrity (elevated)")
+            && c.detail.contains("read and write everything"),
+        "{}",
+        c.detail
+    );
+    assert!(
+        fix(&report, "user").contains("non-elevated"),
+        "{}",
+        fix(&report, "user")
+    );
+
+    // A service under the system account.
+    let c = check(&go(false, system_agent).await, "user").clone();
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("system integrity"), "{}", c.detail);
+
+    // Running, but not to be queried (another account, doctor not elevated):
+    // can't tell, which must not read as "fine" (the agent may be elevated).
+    for doctor_elevated in [false, true] {
+        let c = check(&go(doctor_elevated, unreadable_agent).await, "user").clone();
+        assert_eq!(c.status, Status::Skip, "{c:?}");
+        assert!(
+            c.detail.contains("can't tell")
+                && c.detail.contains("pid 4242")
+                && c.detail.contains("couldn't be queried")
+                && c.detail.contains("elevated terminal"),
+            "{}",
+            c.detail
+        );
+        assert!(!c.detail.contains("isn't running"), "{}", c.detail);
+    }
+
+    // A status file the agent stopped updating (it crashed): not running,
+    // whatever the stale file says.
+    let mut stale = status_at(ConnState::Connected, None);
+    stale.updated_ms = NOW_MS - 3_600_000;
+    write_status(&sb, &stale);
+    let c = check(&go(false, unreadable_agent).await, "user").clone();
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(
+        c.detail.contains("doesn't seem to be running")
+            && c.detail.contains("doctor process")
+            && !c.detail.contains("couldn't be queried"),
+        "{}",
+        c.detail
+    );
+    // A live keepnet pid is still evidence, stale file or not.
+    let c = check(&go(false, medium_agent).await, "user").clone();
+    assert!(c.detail.contains("runs as NODE-A\\alice"), "{}", c.detail);
+
+    // Only when it really isn't running is its user unknown for that reason.
+    std::fs::remove_file(status::status_path(&sb.config_path())).unwrap();
+    let c = check(&go(false, medium_agent).await, "user").clone();
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(c.detail.contains("agent isn't running"), "{}", c.detail);
+    write_status(&sb, &status_at(ConnState::Stopped, None));
+    let c = check(&go(false, medium_agent).await, "user").clone();
+    assert!(c.detail.contains("agent isn't running"), "{}", c.detail);
+}
+
+#[tokio::test]
+async fn macos_judges_the_running_agent_by_its_uid() {
+    let sb = Sandbox::new();
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+    write_status(&sb, &status_at(ConnState::Connected, None));
+    let go = |elevated: bool, probe: fn(u32) -> Option<u32>| {
+        let mut e = env(&sb);
+        e.os = "macos";
+        e.is_elevated = elevated;
+        e.process_uid = probe;
+        let opts = options(&sb, e);
+        async move { within(60, "doctor", doctor::run(&opts)).await }
+    };
+    let c = check(&go(true, |pid| (pid == 4242).then_some(501)).await, "user").clone();
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    assert!(
+        c.detail
+            .contains("running agent (pid 4242) runs as uid 501, an ordinary user"),
+        "{}",
+        c.detail
+    );
+    let c = check(&go(false, |pid| (pid == 4242).then_some(0)).await, "user").clone();
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(c.detail.contains("runs as root"), "{}", c.detail);
+    // Unreadable: not "isn't running".
+    let c = check(&go(false, |_| None).await, "user").clone();
+    assert!(c.detail.contains("couldn't be read"), "{}", c.detail);
+    assert!(!c.detail.contains("isn't running"), "{}", c.detail);
+}
+
+#[tokio::test]
+async fn a_linux_host_with_unreadable_folders_still_looks_good() {
+    // The agent skips folders its user can't read and doesn't report them as
+    // unwatched: no folder without a watch, no warning from the watch limit.
+    let sb = Sandbox::new();
+    config(&dead_url(), "kac_node-1.secret-one")
+        .save(&sb.config_path())
+        .unwrap();
+    let mut idx = index_counts(1200, 0);
+    idx.errors = vec!["3 folders couldn't be read (permission denied or I/O errors)".into()];
+    write_status(&sb, &status_at(ConnState::Connected, Some(idx)));
+    let report = within(60, "doctor", doctor::run(&options(&sb, env(&sb)))).await;
+    let c = check(&report, "inotify");
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+    let c = check(&report, "agent_status");
+    assert_eq!(c.status, Status::Ok, "{c:?}");
+}
+
 #[tokio::test]
 async fn macos_full_disk_access_follows_what_the_agent_recorded() {
     let sb = Sandbox::new();
@@ -938,9 +1112,16 @@ async fn macos_full_disk_access_follows_what_the_agent_recorded() {
     let f = fix(&report, "full_disk_access");
     assert!(f.contains("Privacy & Security > Full Disk Access"), "{f}");
     assert!(f.contains("/usr/local/bin/keepnet-agent"), "{f}");
+    // The grant is picked up without a restart; the restart only speeds it up.
+    assert!(f.contains("no restart needed"), "{f}");
     assert!(
         f.contains("launchctl kickstart -k gui/$(id -u)/keepnet.agent"),
         "{f}"
+    );
+    assert!(
+        c.detail.contains("grant Full Disk Access") && c.detail.contains("without asking"),
+        "{}",
+        c.detail
     );
     // The Linux-only check is skipped there.
     assert_eq!(check(&report, "inotify").status, Status::Skip);

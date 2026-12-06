@@ -145,10 +145,105 @@ fn agent_uid(proc_root: &Path, pid: u32) -> Option<u32> {
         .ok()
 }
 
+/// The effective uid of process `pid` on macOS, read from the process table.
+/// `None` when there is no such process or it isn't a keepnet agent (its
+/// command name doesn't start with `keepnet`); `None` on other systems.
+#[cfg(target_os = "macos")]
+pub(super) fn agent_uid_macos(pid: u32) -> Option<u32> {
+    // SAFETY: an all-zero `proc_bsdinfo` is a valid out-parameter (plain
+    // integers and arrays).
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a `proc_bsdinfo` and `size` is its size; the call
+    // writes at most `size` bytes and returns how many it wrote.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    let comm: Vec<u8> = info
+        .pbi_comm
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    comm.starts_with(b"keepnet").then_some(info.pbi_uid)
+}
+
+/// See the macOS version: there is no process table to read elsewhere.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn agent_uid_macos(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// What doctor learned about the running agent's own user.
+struct AgentUser {
+    /// How the agent's user reads in the detail ("root", "uid 1000, an ordinary
+    /// user", `NODE-A\alice, medium integrity (not elevated)`).
+    who: String,
+    /// The agent can read and write everything on this machine.
+    powerful: bool,
+}
+
+/// The running agent's own user, when the status file shows a running agent
+/// and this OS lets doctor read it: the pid's uid on Linux (through `/proc`)
+/// and macOS, its process token on Windows. `None` when it isn't running or
+/// can't be queried.
+fn agent_user(opts: &DoctorOptions, pid: u32) -> Option<AgentUser> {
+    match opts.env.os {
+        "linux" | "macos" => {
+            let uid = if opts.env.os == "linux" {
+                agent_uid(&opts.env.proc_root, pid)
+            } else {
+                (opts.env.process_uid)(pid)
+            }?;
+            Some(if uid == 0 {
+                AgentUser {
+                    who: "root".into(),
+                    powerful: true,
+                }
+            } else {
+                AgentUser {
+                    who: format!("uid {uid}, an ordinary user"),
+                    powerful: false,
+                }
+            })
+        }
+        "windows" => {
+            let u = (opts.env.process_user)(pid)?;
+            let powerful = u.elevated || matches!(u.integrity, Some("high" | "system"));
+            let level = u
+                .integrity
+                .map(|i| format!(", {i} integrity"))
+                .unwrap_or_default();
+            let elevated = if u.elevated {
+                "elevated"
+            } else {
+                "not elevated"
+            };
+            Some(AgentUser {
+                who: format!("{}{level} ({elevated})", u.qualified_name),
+                powerful,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// `user`: an elevated agent gives the hub's operator the whole machine.
 ///
-/// On Linux this judges the running agent (the user of the pid in its status
-/// file); without one it describes this (doctor) process and says so.
+/// This judges the running agent (the user of the pid in its status file),
+/// whichever way the OS lets doctor read it. When the agent's own user is
+/// known, doctor's own elevation doesn't matter: doctor is often run from an
+/// elevated shell while the agent runs as an ordinary user. Without a readable
+/// agent it describes this (doctor) process and says why.
 pub(super) fn user(opts: &DoctorOptions, st: Option<&AgentStatus>) -> Check {
     let (id, title) = USER;
     let fix = if opts.env.os == "windows" {
@@ -161,32 +256,49 @@ pub(super) fn user(opts: &DoctorOptions, st: Option<&AgentStatus>) -> Check {
     let power = "this works, but whoever controls the hub can then read and write everything \
                  on this machine";
 
-    let agent = (opts.env.os == "linux")
-        .then_some(st)
-        .flatten()
-        .filter(|s| s.state != ConnState::Stopped)
-        .and_then(|s| agent_uid(&opts.env.proc_root, s.pid).map(|uid| (s.pid, uid)));
-    if let Some((pid, uid)) = agent {
-        if uid == 0 {
-            return Check::warn(
-                id,
-                title,
-                format!("the running agent (pid {pid}) runs as root: {power}"),
-                fix,
-            );
-        }
-        return Check::ok(
-            id,
-            title,
-            format!("the running agent (pid {pid}) runs as uid {uid}, an ordinary user"),
-        );
+    let running = st.filter(|s| s.state != ConnState::Stopped);
+    if let Some((pid, agent)) = running.and_then(|s| agent_user(opts, s.pid).map(|a| (s.pid, a))) {
+        let lead = format!("the running agent (pid {pid}) runs as {}", agent.who);
+        return if agent.powerful {
+            Check::warn(id, title, format!("{lead}: {power}"), fix)
+        } else {
+            Check::ok(id, title, lead)
+        };
     }
 
     let name = opts.env.user_name.as_deref();
-    let about = if st.is_some_and(|s| s.state != ConnState::Stopped) && opts.env.os == "linux" {
-        " (this describes the doctor process: the running agent's user couldn't be read)"
-    } else {
-        " (this describes the doctor process; the agent isn't running, so its own user is unknown)"
+    let silent_ms = running.map(|s| opts.env.now_ms - s.updated_ms);
+    let about = match running {
+        None => " (this describes the doctor process; the agent isn't running, so its own user is \
+             unknown)"
+            .to_string(),
+        // A status file the agent stopped rewriting: it crashed or was killed
+        // without saying so, and its pid is gone or someone else's.
+        Some(_) if silent_ms.is_some_and(|ms| ms > status::STALE_AFTER.as_millis() as i64) => {
+            format!(
+                " (this describes the doctor process; the agent doesn't seem to be running (its \
+                 status file hasn't changed for {}), so its own user is unknown)",
+                human_duration(silent_ms.unwrap_or_default())
+            )
+        }
+        Some(s) if opts.env.os == "windows" => {
+            // Not knowing must not read as "fine": an elevated agent is the
+            // case this check exists for.
+            return Check::skip(
+                id,
+                title,
+                format!(
+                    "can't tell: the running agent (pid {}) couldn't be queried, for example \
+                     because it runs under another account and this terminal isn't elevated; \
+                     run doctor from an elevated terminal to check it",
+                    s.pid
+                ),
+            );
+        }
+        Some(_) => {
+            " (this describes the doctor process: the running agent's user couldn't be read)"
+                .to_string()
+        }
     };
     if opts.env.is_elevated {
         let who = name.unwrap_or("an administrator");
@@ -459,8 +571,10 @@ fn watch_cause(st: Option<&AgentStatus>) -> WatchCause {
 /// `inotify` (Linux): enough watches for the folders the index needs.
 ///
 /// Folders without a live watch have several causes: the kernel limit, the
-/// agent's own `[index] max_watches` cap, a watch the kernel refused for that
-/// folder (permissions) and network mounts. The kernel limit is only
+/// agent's own `[index] max_watches` cap, and a watch the kernel refused for that
+/// folder (network mounts, file systems that can't report changes). Folders this
+/// user may not read at all (`/root`, other users' homes) are not counted by the
+/// agent: they have nothing to watch. The kernel limit is only
 /// suggested when the agent said it hit it, or when the folders the agent knows
 /// about don't fit under it.
 pub(super) fn inotify(
@@ -633,12 +747,12 @@ pub(super) fn inotify(
             title,
             format!(
                 "{lead}, but not because of the kernel limit ({limit}) or the agent's \
-                 `max_watches` cap: more likely folders this user can't read or network mounts; \
-                 {rescans}"
+                 `max_watches` cap: more likely network mounts or file systems that can't be \
+                 watched (folders this user may not read don't count here); {rescans}"
             ),
             "see the index messages under \"Running agent\" above and the agent's log for the \
-             folders affected; check their permissions, and that network mounts are expected to \
-             be rescanned rather than watched",
+             folders affected; check that network mounts and the like are expected to be \
+             rescanned rather than watched",
         ),
     }
 }
@@ -672,14 +786,18 @@ fn fda_verdict(opts: &DoctorOptions, agent: Option<bool>, here: Option<bool>) ->
     let fix = format!(
         "System Settings > Privacy & Security > Full Disk Access > \"+\" > press Cmd+Shift+G and \
          paste {exe} > Open > switch it on\n\
-         then restart the agent: launchctl kickstart -k gui/$(id -u)/keepnet.agent"
+         the running agent notices the grant within about a minute and then indexes the \
+         protected folders: no restart needed. To pick it up at once: \
+         launchctl kickstart -k gui/$(id -u)/keepnet.agent"
     );
     match (agent, here) {
         (Some(false), _) => Check::fail(
             id,
             title,
-            "the running agent has no Full Disk Access: it can't list or read protected folders \
-             (Desktop, Documents, Downloads, other apps' data)",
+            "the running agent has no Full Disk Access: it skips protected folders (Desktop, \
+             Documents, Downloads, iCloud Drive, other apps' data, network volumes) without \
+             asking, so they aren't indexed, and browsing one answers with a request to grant \
+             Full Disk Access",
             fix,
         ),
         (Some(true), _) => Check::ok(id, title, "the running agent has Full Disk Access"),
@@ -784,6 +902,10 @@ mod tests {
         let allowed = fda_verdict(&opts, None, Some(true));
         assert_eq!(allowed.status, Status::Ok, "{allowed:?}");
         assert!(allowed.detail.contains("Terminal"), "{}", allowed.detail);
+
+        let fix = denied.fix.as_deref().unwrap();
+        assert!(fix.contains("no restart needed"), "{fix}");
+        assert!(!fix.contains("then restart"), "{fix}");
 
         assert_eq!(fda_verdict(&opts, None, None).status, Status::Skip);
         // What the agent recorded wins over this process.

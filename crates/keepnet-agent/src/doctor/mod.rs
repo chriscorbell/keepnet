@@ -44,6 +44,14 @@ pub struct DoctorEnv {
     pub windows_startup: Option<Vec<String>>,
     /// Linux: where `/proc` is, to read the running agent's user from.
     pub proc_root: PathBuf,
+    /// Windows: who the running agent (this pid) is, read from its process
+    /// token. The real probe is [`crate::sysuser::process_user`]; tests on
+    /// other systems inject a fake one.
+    pub process_user: fn(u32) -> Option<crate::sysuser::ProcessUser>,
+    /// macOS: the effective uid of the running agent (this pid), `None` when it
+    /// can't be read or isn't a keepnet process. The real probe reads the
+    /// process table.
+    pub process_uid: fn(u32) -> Option<u32>,
 }
 
 impl DoctorEnv {
@@ -62,6 +70,8 @@ impl DoctorEnv {
             current_exe: std::env::current_exe().ok(),
             windows_startup: None,
             proc_root: PathBuf::from("/proc"),
+            process_user: crate::sysuser::process_user,
+            process_uid: local::agent_uid_macos,
         }
     }
 }

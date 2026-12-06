@@ -388,6 +388,18 @@ impl WatchHub {
                 }
                 notify::ErrorKind::PathNotFound | notify::ErrorKind::WatchNotFound => {}
                 notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {}
+                // A folder this user may not read (`/root`, another user's
+                // home) has nothing to watch: the walk can't list it either,
+                // so it isn't "unwatched", it's out of reach. Only when the
+                // listing is refused too; a folder that can be read but not
+                // watched is a real gap.
+                notify::ErrorKind::Io(io)
+                    if io.kind() == std::io::ErrorKind::PermissionDenied
+                        && std::fs::read_dir(&native)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
+                    tracing::debug!("not watching {wire}: this user can't read it");
+                }
                 _ => {
                     tracing::debug!("cannot watch {wire}: {e}");
                     self.note_unwatched(&mut g, wire);
@@ -1328,6 +1340,35 @@ mod tests {
             hub.ensure(&w(&r.join(d)), gen2);
         }
         assert_eq!(hub.counts(), (1, 2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn folders_this_user_cannot_read_are_not_counted_as_unwatched() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        for d in ["open", "locked"] {
+            std::fs::create_dir_all(r.join(d)).unwrap();
+        }
+        let locked = r.join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&locked).is_err();
+        let hub = WatchHub::new(100);
+        let generation = hub.begin_sweep();
+        hub.ensure(&w(&r.join("open")), generation);
+        hub.ensure(&w(&locked), generation);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can read everything, so there is nothing to see in that case.
+        if !unreadable {
+            return;
+        }
+        // The walker can't list the folder either: there is nothing to watch,
+        // so it is neither watched nor "unwatched", and nothing is reported
+        // or queued for the scheduled rescans.
+        assert_eq!(hub.counts(), (1, 0));
+        assert!(hub.messages().is_empty(), "{:?}", hub.messages());
+        assert_eq!(hub.unwatched_targets().unwrap(), Vec::<String>::new());
     }
 
     #[cfg(target_os = "linux")]
