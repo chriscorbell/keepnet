@@ -104,6 +104,27 @@ phones, Macs and Windows machines. Working today:
   method and numbers in [docs/performance.md](docs/performance.md). A 10,000-entry
   folder lists in about 20 ms through the hub, the UI is ready in about 100 ms on a
   cold load with 128 KiB of gzipped JavaScript, and the agent idles at about 11 MB
+- A Drive-like Home: recent files from every machine (a click selects, a
+  double-click opens quick look, Show in folder jumps to it), pinned folders, and
+  a card per machine with its status, last-seen time, disk use and a link to its
+  start folder
+- Start folders and places: each machine opens at the folder you set with **Set
+  as start folder**, else the agent's `start_path`, else its user's home folder.
+  In the sidebar a machine expands to its places: home, the standard user folders
+  that exist, your `[[places]]`, and its volumes and network shares. See
+  [docs/configuration.md](docs/configuration.md#start-folder-and-places)
+- Preferences kept on the hub, so they follow you between browsers and survive
+  signing out: show hidden files, theme, sort, default view and the view chosen
+  for each folder. Hidden files (dotfiles and system-hidden ones) stay out of
+  listings and search until you show them (Cmd/Ctrl+Shift+.), and a folder that
+  is mostly pictures and videos opens as a grid unless you chose a view for it
+- Undo for about 8 seconds after moving to the trash, moving within a machine or
+  renaming; undo never overwrites anything
+- A search field in the desktop header with live results as you type (Cmd/Ctrl+K
+  focuses it; Enter shows the full results with filters)
+- **+ New**: new folder, new file (opened in the editor, Cmd/Ctrl+S saves),
+  upload files and upload a folder; type-to-select in the file list; and **Go to
+  folder…** (Cmd/Ctrl+Shift+G) with completion
 
 ## Known limits
 
