@@ -87,7 +87,9 @@ encode fails when a stream starts, the hub retries once in software. For HLS (se
 below) a hardware failure fails that request instead, because the player already
 holds an init segment from the hardware encoder; the player reloads the playlist,
 and new playlists use software until the hardware has gone five minutes without a
-failure.
+failure. Each transcode and each HLS run logs one info line naming the encoder it uses
+(for example `h264_vaapi (hardware)` or `libx264 (software)`), and a fallback to software
+logs one more.
 
 In a container, hardware video needs two things: the device and the host's render
 group. Without both, the hub falls back to software and says so in the log.

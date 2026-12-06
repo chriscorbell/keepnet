@@ -185,6 +185,40 @@ pub(super) fn encoder(hw: HwAccel, device: Option<&Path>) -> Encoder {
     }
 }
 
+/// The ffmpeg encoder a run uses, as its log label: the encoder name and
+/// whether it is hardware or software (`h264_vaapi (hardware)`,
+/// `libx264 (software)`, `aac (audio only)`).
+pub(super) fn encoder_label(hw: HwAccel, audio_only: bool) -> String {
+    if audio_only {
+        return "aac (audio only)".into();
+    }
+    let kind = if hw == HwAccel::None {
+        "software"
+    } else {
+        "hardware"
+    };
+    format!("{} ({kind})", encoder_name(hw))
+}
+
+/// The ffmpeg video encoder behind `hw`.
+fn encoder_name(hw: HwAccel) -> &'static str {
+    match hw {
+        HwAccel::Vaapi => "h264_vaapi",
+        HwAccel::Qsv => "h264_qsv",
+        _ => "libx264",
+    }
+}
+
+/// The log line for a run that uses software although `configured` hardware
+/// is set up, with the short `why` (`failed to start`, `timed out`, ...).
+pub(super) fn software_fallback(configured: HwAccel, why: &str) -> String {
+    format!(
+        "hardware video encoding ({}) {why}; using {}",
+        encoder_name(configured),
+        encoder_label(HwAccel::None, false)
+    )
+}
+
 /// A tiny test encode with the given hardware encoder.
 async fn hw_works(ffmpeg: &Tool, hw: HwAccel, device: &Path) -> Result<(), String> {
     let enc = encoder(hw, Some(device));
@@ -1271,15 +1305,33 @@ pub async fn transcode_with_idle(
         plan.push((hw, device, HW_FIRST_FRAGMENT_TIMEOUT));
     }
     plan.push((HwAccel::None, None, FIRST_FRAGMENT_TIMEOUT));
+    let skipped_hardware = hw != HwAccel::None && !audio_only && plan.len() == 1;
+    if skipped_hardware {
+        tracing::info!(
+            "transcoding {}: {}",
+            entry.path,
+            software_fallback(hw, "is switched off after recent failures")
+        );
+    }
     let mut last_why = String::new();
-    for (hw, device, first_timeout) in plan {
+    for (n, (hw, device, first_timeout)) in plan.into_iter().enumerate() {
         let enc = encoder(hw, device);
         let args = transcode_args(&lease.url, start_secs, audio_only, video_index, &enc);
         let hardware = hw != HwAccel::None;
+        // A software attempt that follows a failed hardware one has already
+        // been announced by the fallback line.
+        let after_fallback = skipped_hardware || n > 0;
         match start_attempt(ffmpeg, &args, first_timeout).await {
             Ok(a) => {
                 if hardware {
                     hw_succeeded(&health_key);
+                }
+                if !after_fallback {
+                    tracing::info!(
+                        "transcoding {}: encoder {}",
+                        entry.path,
+                        encoder_label(hw, audio_only)
+                    );
                 }
                 let running = Arc::new(Mutex::new(Some(Running {
                     _process: a.process,
@@ -1302,12 +1354,22 @@ pub async fn transcode_with_idle(
                 last_why = why;
                 if hardware {
                     hw_failed(&health_key);
+                    tracing::info!(
+                        "transcoding {}: {}",
+                        entry.path,
+                        software_fallback(hw, "produced no output")
+                    );
                 }
             }
             Err(AttemptError::Timeout(after)) if hardware => {
                 tracing::warn!("ffmpeg ({hw:?}) produced nothing in {} s", after.as_secs());
                 last_why = "timed out".into();
                 hw_failed(&health_key);
+                tracing::info!(
+                    "transcoding {}: {}",
+                    entry.path,
+                    software_fallback(hw, "timed out")
+                );
             }
             Err(AttemptError::Timeout(after)) => {
                 return Err(ToolError::Timeout {
@@ -1513,6 +1575,38 @@ mod tests {
         let audio = strings(transcode_args("http://x/y", 0.0, true, None, &hw));
         assert!(audio.contains(&"-vn".to_string()));
         assert!(!audio.contains(&"h264_vaapi".to_string()));
+    }
+
+    #[test]
+    fn encoder_labels_name_the_encoder_and_its_kind() {
+        assert_eq!(
+            encoder_label(HwAccel::Vaapi, false),
+            "h264_vaapi (hardware)"
+        );
+        assert_eq!(encoder_label(HwAccel::Qsv, false), "h264_qsv (hardware)");
+        assert_eq!(encoder_label(HwAccel::None, false), "libx264 (software)");
+        // Audio files never use the video encoder, whatever is configured.
+        assert_eq!(encoder_label(HwAccel::Vaapi, true), "aac (audio only)");
+        // The names are the ones the command line uses.
+        for hw in [HwAccel::Vaapi, HwAccel::Qsv, HwAccel::None] {
+            let args = strings(transcode_args(
+                "http://x/y",
+                0.0,
+                false,
+                None,
+                &encoder(hw, Some(Path::new("/dev/dri/renderD128"))),
+            ));
+            assert!(args.contains(&encoder_name(hw).to_string()));
+        }
+    }
+
+    #[test]
+    fn the_fallback_line_names_the_failed_and_the_used_encoder() {
+        assert_eq!(
+            software_fallback(HwAccel::Vaapi, "produced no output"),
+            "hardware video encoding (h264_vaapi) produced no output; using libx264 (software)"
+        );
+        assert!(software_fallback(HwAccel::Qsv, "timed out").contains("h264_qsv"));
     }
 
     #[test]

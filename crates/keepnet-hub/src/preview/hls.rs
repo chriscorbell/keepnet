@@ -1673,6 +1673,24 @@ impl HlsSessions {
         session.shared.touch();
         let inner = Arc::new(RunInner::new(start));
         let run_idle = self.run_idle();
+        // One line per run (a run is many segments); runs start on a seek.
+        let audio = profile == HlsProfile::Audio;
+        if !audio && profile == HlsProfile::Software && tools.video.hw_accel != HwAccel::None {
+            tracing::info!(
+                "HLS run at segment {start} of {}: {}",
+                session.entry.path,
+                video::software_fallback(
+                    tools.video.hw_accel,
+                    "was switched off after recent failures when this playlist was made"
+                )
+            );
+        } else {
+            tracing::info!(
+                "HLS run at segment {start} of {}: encoder {}",
+                session.entry.path,
+                video::encoder_label(profile.hw(), audio)
+            );
+        }
         let task = Task {
             state: state.clone(),
             session: session.clone(),
