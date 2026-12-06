@@ -82,11 +82,16 @@ impl Inflight {
             fut.await;
         })
         .abort_handle();
-        let mut map = self.tasks.lock().expect("inflight lock");
-        match map.get_mut(&id) {
-            Some(e) if e.token == token => e.handle = Some(handle),
-            // Already finished, or cancelled before it was spawned.
-            _ => handle.abort(),
+        let mut handle = Some(handle);
+        if let Some(e) = self.tasks.lock().expect("inflight lock").get_mut(&id)
+            && e.token == token
+        {
+            e.handle = handle.take();
+        }
+        // Not recorded: already finished, or cancelled before it was spawned.
+        // Aborted outside the lock, like everywhere else.
+        if let Some(h) = handle {
+            h.abort();
         }
         Ok(())
     }
@@ -204,9 +209,43 @@ mod tests {
         assert!(dropped.load(Ordering::SeqCst));
     }
 
-    /// While a runtime shuts down, `tokio::spawn` drops the new task on the
-    /// spot; that must not deadlock on the in-flight map (it used to, which
-    /// hung runtime shutdown forever).
+    /// Once a runtime has shut down, `tokio::spawn` drops a new task on the
+    /// spot, on the calling thread; that must not deadlock on the in-flight
+    /// map (it used to, which hung runtime shutdown forever).
+    #[test]
+    fn spawning_after_the_runtime_shut_down_does_not_deadlock() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        // Waits for the worker to close the runtime's task list. (Shutting
+        // down in the background doesn't: until the worker gets to it, a new
+        // task is still accepted and dropped later, on the worker.)
+        rt.shutdown_timeout(Duration::from_secs(10));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ctx = handle.enter();
+            let inflight = Inflight::default();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let flag = SetOnDrop(dropped.clone());
+            let r = inflight.spawn(1, async move {
+                let _flag = flag;
+                std::future::pending::<()>().await;
+            });
+            let _ = tx.send((r, dropped.load(Ordering::SeqCst), inflight.len()));
+        });
+        let (r, dropped, len) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Inflight::spawn deadlocked after runtime shutdown");
+        assert_eq!(r, Ok(()));
+        assert!(dropped, "the task was dropped unstarted, inside spawn");
+        assert_eq!(len, 0, "its entry is gone");
+    }
+
+    /// The same while shutdown is still under way: the task is dropped either
+    /// inside `spawn` or a little later on the worker, and either way its
+    /// entry goes with it.
     #[test]
     fn spawning_while_the_runtime_shuts_down_does_not_deadlock() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -223,11 +262,18 @@ mod tests {
             let flag = SetOnDrop(dropped.clone());
             let r = inflight.spawn(1, async move {
                 let _flag = flag;
+                std::future::pending::<()>().await;
             });
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !(dropped.load(Ordering::SeqCst) && inflight.is_empty())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let _ = tx.send((r, dropped.load(Ordering::SeqCst), inflight.len()));
         });
         let (r, dropped, len) = rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(20))
             .expect("Inflight::spawn deadlocked during runtime shutdown");
         assert_eq!(r, Ok(()));
         assert!(dropped, "the task was dropped unstarted");
