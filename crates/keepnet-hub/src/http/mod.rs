@@ -1,0 +1,46 @@
+//! Router assembly. Every feature module exposes `routes()`; adding a feature
+//! means a new module and one `.merge(...)` line here.
+
+pub mod admin;
+pub mod agent;
+pub mod dev;
+pub mod download;
+pub mod extract;
+pub mod nodes;
+pub mod session;
+pub mod ui;
+pub mod zip;
+
+use crate::auth::api_guard;
+use crate::state::Shared;
+use axum::Router;
+use axum::middleware::from_fn_with_state;
+use tower_http::compression::CompressionLayer;
+
+/// The complete application router.
+pub fn router(state: Shared) -> Router {
+    // JSON endpoints: gzip-compressed.
+    let mut json = Router::new()
+        .merge(session::routes())
+        .merge(nodes::routes())
+        .merge(admin::routes());
+    if state.config.dev_mode {
+        json = json.merge(dev::routes());
+    }
+    let json = json.layer(CompressionLayer::new());
+
+    // Raw bytes and zips: never compressed.
+    let streams = Router::new().merge(download::routes()).merge(zip::routes());
+
+    // Everything under /api/v1 goes through the CSRF + session guard.
+    let api = Router::new()
+        .merge(json)
+        .merge(streams)
+        .layer(from_fn_with_state(state.clone(), api_guard));
+
+    Router::new()
+        .merge(api)
+        .merge(agent::routes())
+        .fallback(ui::fallback)
+        .with_state(state)
+}

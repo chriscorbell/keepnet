@@ -1,0 +1,268 @@
+//! Hub configuration: a TOML file, overridden by environment variables.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+/// Hub settings. Every field can be set in the TOML file and overridden by a
+/// `KEEPNET_*` environment variable (see [`Config::apply_env`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Address to listen on. Port 0 picks a free port (tests).
+    pub listen: SocketAddr,
+    /// URL browsers and agents use to reach the hub. Used in join commands
+    /// and to decide whether cookies get the `Secure` attribute.
+    pub public_url: String,
+    /// Holds `keepnet.db`.
+    pub data_dir: PathBuf,
+    /// Built web UI. Unset: try `./web/dist`, else a "web UI not built" page.
+    pub ui_dir: Option<PathBuf>,
+    /// Preview cache size limit (unused until previews exist).
+    pub preview_cache_mb: u64,
+    /// Days to keep trashed items (unused until trash exists).
+    pub trash_days: u32,
+    /// Enables `/api/v1/dev/*`.
+    pub dev_mode: bool,
+    /// Drop `Secure` from cookies even when `public_url` is not loopback http.
+    pub insecure_cookies: bool,
+    /// Take the client IP from `X-Forwarded-For` (behind a reverse proxy).
+    pub trust_forwarded_for: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 7340)),
+            public_url: "http://127.0.0.1:7340".to_string(),
+            data_dir: PathBuf::from("./data"),
+            ui_dir: None,
+            preview_cache_mb: 10240,
+            trash_days: 30,
+            dev_mode: false,
+            insecure_cookies: false,
+            trust_forwarded_for: false,
+        }
+    }
+}
+
+impl Config {
+    /// Loads the config: defaults, then the TOML file (when a path is given;
+    /// it must exist), then environment variables.
+    pub fn load(path: Option<&Path>) -> Result<Config> {
+        let mut config = match path {
+            Some(p) => {
+                let text = std::fs::read_to_string(p)
+                    .with_context(|| format!("reading config file {}", p.display()))?;
+                toml::from_str::<Config>(&text)
+                    .with_context(|| format!("parsing config file {}", p.display()))?
+            }
+            None => Config::default(),
+        };
+        config.apply_env(|k| std::env::var(k).ok())?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// A config for tests: loopback with a random port, data in `data_dir`.
+    pub fn for_tests(data_dir: impl Into<PathBuf>) -> Config {
+        Config {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            data_dir: data_dir.into(),
+            ..Config::default()
+        }
+    }
+
+    /// Applies `KEEPNET_*` overrides using `get` to read variables.
+    pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+        let nonempty = |k: &str| get(k).filter(|v| !v.trim().is_empty());
+        let flag = |k: &str| -> Result<Option<bool>> {
+            match nonempty(k) {
+                None => Ok(None),
+                Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Ok(Some(true)),
+                    "0" | "false" | "no" | "off" => Ok(Some(false)),
+                    _ => bail!("{k} must be true or false, got {v:?}"),
+                },
+            }
+        };
+        if let Some(v) = nonempty("KEEPNET_LISTEN") {
+            self.listen = v.trim().parse().with_context(|| {
+                format!("KEEPNET_LISTEN {v:?} is not an address like 127.0.0.1:7340")
+            })?;
+        }
+        if let Some(v) = nonempty("KEEPNET_PUBLIC_URL") {
+            self.public_url = v.trim().to_string();
+        }
+        if let Some(v) = nonempty("KEEPNET_DATA_DIR") {
+            self.data_dir = PathBuf::from(v.trim());
+        }
+        if let Some(v) = nonempty("KEEPNET_UI_DIR") {
+            self.ui_dir = Some(PathBuf::from(v.trim()));
+        }
+        if let Some(v) = nonempty("KEEPNET_PREVIEW_CACHE_MB") {
+            self.preview_cache_mb = v.trim().parse().context("KEEPNET_PREVIEW_CACHE_MB")?;
+        }
+        if let Some(v) = nonempty("KEEPNET_TRASH_DAYS") {
+            self.trash_days = v.trim().parse().context("KEEPNET_TRASH_DAYS")?;
+        }
+        if let Some(v) = flag("KEEPNET_DEV_MODE")? {
+            self.dev_mode = v;
+        }
+        if let Some(v) = flag("KEEPNET_INSECURE_COOKIES")? {
+            self.insecure_cookies = v;
+        }
+        if let Some(v) = flag("KEEPNET_TRUST_FORWARDED_FOR")? {
+            self.trust_forwarded_for = v;
+        }
+        Ok(())
+    }
+
+    /// Checks values that can't be expressed in the types.
+    pub fn validate(&self) -> Result<()> {
+        let url = self.public_url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            bail!("public_url must start with http:// or https://, got {url:?}");
+        }
+        Ok(())
+    }
+
+    /// Path of the SQLite database.
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("keepnet.db")
+    }
+
+    /// `public_url` without a trailing slash.
+    pub fn public_base(&self) -> &str {
+        self.public_url.trim().trim_end_matches('/')
+    }
+
+    /// True when `public_url` is plain `http://` on a loopback host.
+    pub fn public_url_is_loopback_http(&self) -> bool {
+        let url = self.public_base();
+        url.starts_with("http://") && host_is_loopback(url)
+    }
+
+    /// Whether session cookies carry the `Secure` attribute.
+    pub fn cookie_secure(&self) -> bool {
+        !(self.insecure_cookies || self.public_url_is_loopback_http())
+    }
+}
+
+/// True when the host of `url` is `localhost` or a loopback IP address.
+pub fn host_is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn defaults_match_the_documented_table() {
+        let c = Config::default();
+        assert_eq!(c.listen.to_string(), "127.0.0.1:7340");
+        assert_eq!(c.public_url, "http://127.0.0.1:7340");
+        assert_eq!(c.data_dir, PathBuf::from("./data"));
+        assert_eq!(c.preview_cache_mb, 10240);
+        assert_eq!(c.trash_days, 30);
+        assert!(!c.dev_mode && !c.insecure_cookies && !c.trust_forwarded_for);
+        assert!(c.ui_dir.is_none());
+    }
+
+    #[test]
+    fn file_then_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("hub.toml");
+        std::fs::write(
+            &p,
+            "listen = \"127.0.0.1:9000\"\ndev_mode = true\ntrash_days = 7\n",
+        )
+        .unwrap();
+        let mut c = toml::from_str::<Config>(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(c.listen.port(), 9000);
+        assert!(c.dev_mode);
+        let env: HashMap<&str, &str> = [
+            ("KEEPNET_LISTEN", "127.0.0.1:9100"),
+            ("KEEPNET_DEV_MODE", "false"),
+            ("KEEPNET_PUBLIC_URL", "https://hub.example.lan"),
+            ("KEEPNET_UI_DIR", "/srv/ui"),
+            ("KEEPNET_TRUST_FORWARDED_FOR", "1"),
+        ]
+        .into_iter()
+        .collect();
+        c.apply_env(|k| env.get(k).map(|v| v.to_string())).unwrap();
+        assert_eq!(c.listen.port(), 9100);
+        assert!(!c.dev_mode);
+        assert!(c.trust_forwarded_for);
+        assert_eq!(c.public_url, "https://hub.example.lan");
+        assert_eq!(c.ui_dir, Some(PathBuf::from("/srv/ui")));
+        assert_eq!(c.trash_days, 7);
+        assert!(Config::load(Some(&p)).is_ok());
+        assert!(Config::load(Some(&dir.path().join("missing.toml"))).is_err());
+    }
+
+    #[test]
+    fn bad_env_values_are_errors() {
+        let mut c = Config::default();
+        assert!(
+            c.apply_env(|k| (k == "KEEPNET_DEV_MODE").then(|| "maybe".into()))
+                .is_err()
+        );
+        assert!(
+            c.apply_env(|k| (k == "KEEPNET_LISTEN").then(|| "nope".into()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(toml::from_str::<Config>("lisen = \"x\"").is_err());
+    }
+
+    #[test]
+    fn cookie_secure_rules() {
+        let mut c = Config::default();
+        assert!(!c.cookie_secure(), "loopback http is not secure");
+        c.public_url = "https://hub.example.lan".into();
+        assert!(c.cookie_secure());
+        c.public_url = "http://hub.example.lan:7340".into();
+        assert!(c.cookie_secure(), "plain http on a real host keeps Secure");
+        c.insecure_cookies = true;
+        assert!(!c.cookie_secure());
+    }
+
+    #[test]
+    fn loopback_hosts() {
+        for ok in [
+            "http://127.0.0.1:7340",
+            "http://localhost",
+            "http://[::1]:80/x",
+            "http://user@127.0.0.2/",
+        ] {
+            assert!(host_is_loopback(ok), "{ok}");
+        }
+        for bad in [
+            "http://hub.example.lan",
+            "https://10.1.2.3:7340",
+            "http://localhost.example.com",
+        ] {
+            assert!(!host_is_loopback(bad), "{bad}");
+        }
+    }
+}

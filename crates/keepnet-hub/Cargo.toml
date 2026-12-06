@@ -39,11 +39,13 @@ base64.workspace = true
 mime_guess.workspace = true
 crc32fast.workspace = true
 uuid.workspace = true
-http-body-util.workspace = true
 percent-encoding.workspace = true
+httpdate = "1.0.3"
 
 [dev-dependencies]
+keepnet-agent = { path = "../keepnet-agent" }
 tempfile.workspace = true
 zip.workspace = true
 tokio-tungstenite.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["multipart", "query"] }
+rustls.workspace = true

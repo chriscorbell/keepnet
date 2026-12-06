@@ -1,0 +1,254 @@
+//! One agent WebSocket connection: handshake, registration, heartbeat,
+//! response dispatch and periodic volume refresh.
+
+use super::registry::{AgentHandle, Outbound};
+use crate::auth::agent::NodeAuth;
+use crate::nodes;
+use crate::state::Shared;
+use crate::util::now_ms;
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use futures_util::stream::SplitStream;
+use futures_util::{SinkExt, StreamExt};
+use keepnet_proto::agent::{
+    AgentEvent, AgentMessage, AgentRequest, AgentResponse, CLOSE_INCOMPATIBLE, CLOSE_REPLACED,
+    HEARTBEAT_SECS, Hello, HubMessage, IDLE_TIMEOUT_SECS, Welcome, peek_type_and_id,
+};
+use keepnet_proto::{ErrorBody, ErrorCode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// How long a new connection has to say hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const VOLUME_REFRESH: Duration = Duration::from_secs(5 * 60);
+const LAST_SEEN_EVERY: Duration = Duration::from_secs(60);
+
+type WsStream = SplitStream<WebSocket>;
+
+async fn read_hello(stream: &mut WsStream) -> Option<Hello> {
+    while let Some(Ok(msg)) = stream.next().await {
+        match msg {
+            Message::Text(t) => {
+                return match serde_json::from_str::<AgentMessage>(&t) {
+                    Ok(AgentMessage::Hello(h)) => Some(h),
+                    _ => None,
+                };
+            }
+            Message::Close(_) => return None,
+            _ => continue,
+        }
+    }
+    None
+}
+
+/// Runs the connection until it ends. `node` was already authenticated.
+pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+
+    let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut stream)).await {
+        Ok(Some(h)) => h,
+        _ => {
+            tracing::debug!(node = %node.name, "no valid hello from agent");
+            let _ = sink
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1002,
+                    reason: "expected hello".into(),
+                })))
+                .await;
+            return;
+        }
+    };
+
+    if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&hello.protocol_version) {
+        let msg = format!(
+            "protocol version {} is not supported (hub accepts {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION})",
+            hello.protocol_version
+        );
+        tracing::warn!(node = %node.name, "{msg}");
+        if let Ok(text) = serde_json::to_string(&HubMessage::Goodbye(ErrorBody::new(
+            ErrorCode::Unsupported,
+            msg,
+        ))) {
+            let _ = sink.send(Message::Text(text.into())).await;
+        }
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: CLOSE_INCOMPATIBLE,
+                reason: "incompatible protocol version".into(),
+            })))
+            .await;
+        return;
+    }
+
+    // Record what the agent told us; fails if the node was deleted meanwhile.
+    let (id, h) = (node.id.clone(), hello.clone());
+    let known = state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE nodes SET os = ?2, arch = ?3, hostname = ?4, agent_version = ?5, last_seen_at = ?6 WHERE id = ?1",
+                rusqlite::params![id, h.os, h.arch, h.hostname, h.agent_version, now_ms()],
+            )
+        })
+        .await;
+    if !matches!(known, Ok(n) if n > 0) {
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: keepnet_proto::agent::CLOSE_REVOKED,
+                reason: "unknown node".into(),
+            })))
+            .await;
+        return;
+    }
+
+    let welcome = HubMessage::Welcome(Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        node_id: node.id.clone(),
+        node_name: node.name.clone(),
+    });
+    let Ok(text) = serde_json::to_string(&welcome) else {
+        return;
+    };
+    if sink.send(Message::Text(text.into())).await.is_err() {
+        return;
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
+    let conn_id = state.agents.next_conn_id();
+    let handle = AgentHandle::new(node.id.clone(), node.name.clone(), conn_id, hello, tx);
+    if let Some(old) = state.agents.register(handle.clone()) {
+        tracing::info!(node = %node.name, "agent reconnected; closing the older connection");
+        old.close(
+            Some(ErrorBody::new(
+                ErrorCode::Conflict,
+                "replaced by a newer connection from the same node",
+            )),
+            CLOSE_REPLACED,
+            "replaced",
+        );
+    }
+    tracing::info!(node = %node.name, conn = conn_id, "agent connected");
+
+    // Writer: the only task that touches the sink.
+    let writer_handle = handle.clone();
+    let writer = tokio::spawn(async move {
+        let mut ping = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
+        ping.tick().await;
+        loop {
+            tokio::select! {
+                out = rx.recv() => match out {
+                    Some(Outbound::Text(t)) => {
+                        if sink.send(Message::Text(t.into())).await.is_err() { break; }
+                    }
+                    Some(Outbound::Close { code, reason }) => {
+                        let _ = sink
+                            .send(Message::Close(Some(CloseFrame { code, reason: reason.into() })))
+                            .await;
+                        break;
+                    }
+                    None => break,
+                },
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(bytes::Bytes::new())).await.is_err() { break; }
+                }
+                _ = writer_handle.cancel.cancelled() => break,
+            }
+        }
+        writer_handle.cancel.cancel();
+    });
+
+    // Periodic volume refresh and last-seen updates.
+    let maint = tokio::spawn(maintenance(state.clone(), handle.clone()));
+
+    let idle = Duration::from_secs(IDLE_TIMEOUT_SECS);
+    loop {
+        tokio::select! {
+            _ = state.shutdown.cancelled() => break,
+            _ = handle.cancel.cancelled() => break,
+            msg = tokio::time::timeout(idle, stream.next()) => match msg {
+                Err(_) => {
+                    tracing::warn!(node = %node.name, "agent silent for {IDLE_TIMEOUT_SECS}s; dropping");
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    tracing::debug!(node = %node.name, "websocket error: {e}");
+                    break;
+                }
+                Ok(Some(Ok(Message::Close(_)))) => break,
+                Ok(Some(Ok(Message::Text(t)))) => on_text(&state, &handle, &t),
+                Ok(Some(Ok(_))) => {} // ping/pong/binary: traffic is all we need
+            }
+        }
+    }
+
+    state.agents.unregister(&node.id, conn_id);
+    handle.close_pending();
+    handle.cancel.cancel();
+    let _ = writer.await;
+    maint.abort();
+    let id = node.id.clone();
+    let _ = state
+        .db
+        .call(move |c| nodes::touch_last_seen(c, &id, now_ms()))
+        .await;
+    tracing::info!(node = %node.name, conn = conn_id, "agent disconnected");
+}
+
+fn on_text(state: &Shared, handle: &Arc<AgentHandle>, text: &str) {
+    match serde_json::from_str::<AgentMessage>(text) {
+        Ok(AgentMessage::Response(frame)) => handle.dispatch(frame),
+        Ok(AgentMessage::Event(AgentEvent::Volumes { volumes })) => {
+            let (state, id) = (state.clone(), handle.node_id.clone());
+            tokio::spawn(async move {
+                let _ = state
+                    .db
+                    .call(move |c| nodes::set_volumes(c, &id, &volumes))
+                    .await;
+            });
+        }
+        Ok(AgentMessage::Hello(_)) => tracing::debug!("ignoring a repeated hello"),
+        Err(_) => {
+            let (ty, id) = peek_type_and_id(text);
+            tracing::debug!(
+                ?ty,
+                ?id,
+                "ignoring an agent message this hub doesn't understand"
+            );
+        }
+    }
+}
+
+async fn maintenance(state: Shared, handle: Arc<AgentHandle>) {
+    let mut volumes = tokio::time::interval(VOLUME_REFRESH);
+    let mut seen = tokio::time::interval(LAST_SEEN_EVERY);
+    seen.tick().await;
+    loop {
+        tokio::select! {
+            _ = handle.cancel.cancelled() => return,
+            _ = volumes.tick() => refresh_volumes(&state, &handle).await,
+            _ = seen.tick() => {
+                let id = handle.node_id.clone();
+                let _ = state.db.call(move |c| nodes::touch_last_seen(c, &id, now_ms())).await;
+            }
+        }
+    }
+}
+
+async fn refresh_volumes(state: &Shared, handle: &Arc<AgentHandle>) {
+    let result = match handle.request_stream(AgentRequest::Volumes) {
+        Ok(s) => s.single().await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(AgentResponse::Volumes { volumes }) => {
+            let id = handle.node_id.clone();
+            let _ = state
+                .db
+                .call(move |c| nodes::set_volumes(c, &id, &volumes))
+                .await;
+        }
+        Ok(other) => tracing::debug!("unexpected volumes response: {other:?}"),
+        Err(e) => tracing::debug!(node = %handle.node_name, "could not refresh volumes: {e}"),
+    }
+}
