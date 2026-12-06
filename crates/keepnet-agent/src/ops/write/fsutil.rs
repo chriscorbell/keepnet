@@ -194,6 +194,9 @@ fn remove_entry(path: &Path, meta: &Metadata, work: &Work) -> io::Result<()> {
         return Err(cancelled());
     }
     if meta.is_dir() {
+        // Never empties a place macOS would ask about.
+        crate::tcc::check_native(path)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.message))?;
         for item in std::fs::read_dir(path)? {
             let item = item?;
             // Doesn't follow symlinks.

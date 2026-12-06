@@ -678,6 +678,11 @@ pub fn process_events(
         if covered(&removed, &wire) || covered(&walked, &wire) {
             continue;
         }
+        // Events queued before Full Disk Access went away: nothing inside a
+        // protected place is looked at.
+        if scope.inside_protected(&wire) {
+            continue;
+        }
         let Some(native) = native_of(&wire) else {
             continue;
         };
@@ -1156,6 +1161,48 @@ mod tests {
         let g = pending.inner.lock().unwrap();
         assert!(!g.overflow && g.overflow_within.is_none());
         assert_eq!(g.paths.keys().collect::<Vec<_>>(), [&r.join("kept.txt")]);
+    }
+
+    #[test]
+    fn events_inside_protected_places_are_dropped_once_the_grant_is_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap().join("home");
+        std::fs::create_dir_all(home.join("Documents")).unwrap();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        std::fs::write(home.join("Documents/a.txt"), b"a").unwrap();
+        std::fs::write(home.join("projects/b.txt"), b"b").unwrap();
+        // The scope was built while nothing was protected.
+        let sc = scope_for(&home);
+        let guard = crate::tcc::force_policy_for_tests(&home, true);
+        let both = || {
+            ev(&[
+                (&home.join("Documents/a.txt"), MODIFIED),
+                (&home.join("projects/b.txt"), MODIFIED),
+            ])
+        };
+        let p = process_events(&sc, None, both(), false);
+        assert_eq!(upserts(&p).len(), 2);
+        // Events queued before the grant went away are dropped unlooked-at.
+        guard.set_granted(false);
+        let p = process_events(&sc, None, both(), false);
+        assert_eq!(
+            upserts(&p),
+            [(w(&home.join("projects")), "b.txt".into(), EntryKind::File)]
+        );
+        // And new ones never queue.
+        let pending = Pending::new();
+        pending
+            .scope
+            .write()
+            .unwrap()
+            .replace(Arc::new(scope_for(&home)));
+        pending.add(home.join("Documents/a.txt"), MODIFIED);
+        pending.add(home.join("projects/b.txt"), MODIFIED);
+        let g = pending.inner.lock().unwrap();
+        assert_eq!(
+            g.paths.keys().collect::<Vec<_>>(),
+            [&home.join("projects/b.txt")]
+        );
     }
 
     #[test]

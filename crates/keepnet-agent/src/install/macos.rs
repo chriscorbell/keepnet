@@ -1,5 +1,11 @@
 //! macOS: a LaunchAgent in the user's login session. Running there is what
 //! lets the agent use the user's Full Disk Access grant.
+//!
+//! `install` never opens anything on screen: it often runs over SSH or from a
+//! script, and macOS settings opened behind someone's back are a surprise. The
+//! closing notes say what Full Disk Access is for, which binary to add and the
+//! command that opens the right Settings pane, and the agent picks the grant
+//! up by itself (see [`crate::tcc`]).
 
 use super::common::{join, path_str, xml_escape};
 use super::{
@@ -141,15 +147,23 @@ pub(crate) fn plan_install(
             super::quote_arg(&plist, false)
         ));
     }
+    let binary_arg = super::quote_arg(binary, false);
     plan.notes.push(format!(
         "Logs: {log}\n\
          \n\
-         Full Disk Access: without it macOS blocks the agent from Desktop, Documents, \
-         Downloads and other protected folders, so they show up empty or unreadable. To grant it:\n\
-         \x20 1. Open System Settings > Privacy & Security > Full Disk Access.\n\
+         Full Disk Access: macOS asks on screen before a program may open Desktop, Documents, \
+         Downloads, iCloud Drive, other apps' data and network or removable volumes, and the \
+         agent runs in the background with nobody to answer. So until you grant it Full Disk \
+         Access, the agent skips those folders without asking: they aren't indexed, and \
+         opening one in Keepnet says why. To grant it:\n\
+         \x20 1. Open System Settings > Privacy & Security > Full Disk Access\n\
+         \x20    (from a terminal: open \"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles\").\n\
          \x20 2. Click \"+\", press Cmd+Shift+G in the file picker, paste {binary}, click Open.\n\
+         \x20    (To show the file in Finder instead: open -R {binary_arg})\n\
          \x20 3. Turn the switch on for keepnet-agent.\n\
-         \x20 4. Restart the agent: launchctl kickstart -k {domain}/{LABEL}\n\
+         The running agent notices within a minute and then indexes those folders; no restart \
+         is needed. If it still hasn't after a few minutes, restart it: \
+         launchctl kickstart -k {domain}/{LABEL}\n\
          Replacing the binary (an upgrade) can need the grant again. `keepnet-agent doctor` checks it."
     ));
     if !(ctx.exists)(std::path::Path::new(&config_path)) {

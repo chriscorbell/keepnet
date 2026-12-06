@@ -687,6 +687,7 @@ impl PartialJournal {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         let (mut removed, mut kept) = (0, 0);
+        let mut blocked = Vec::new();
         for record in records {
             let path = PathBuf::from(&record.path);
             match remove_journaled(&path, &record, guard, None) {
@@ -695,9 +696,20 @@ impl PartialJournal {
                     removed += 1;
                 }
                 Removal::Gone | Removal::Changed => self.forget(&path),
-                Removal::Kept => kept += 1,
+                Removal::Kept => {
+                    kept += 1;
+                    if protected(&path) {
+                        blocked.push(record);
+                    }
+                }
             }
         }
+        // Held back by macOS privacy protection: a later connect (after the
+        // grant is picked up) tries again.
+        self.inherited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(blocked);
         (removed, kept)
     }
 
@@ -740,6 +752,7 @@ impl PartialJournal {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         let mut counts = HeldCounts::default();
+        let mut blocked = Vec::new();
         for record in records {
             let staged = PathBuf::from(&record.path);
             match recover_one(&staged, &record, guard) {
@@ -749,11 +762,20 @@ impl PartialJournal {
                 Recovery::Gone | Recovery::Changed => counts.dropped += 1,
                 Recovery::Kept => {
                     counts.kept += 1;
+                    // Held back by macOS privacy protection: a later connect
+                    // (after the grant is picked up) tries again.
+                    if protected(&staged) {
+                        blocked.push(record);
+                    }
                     continue;
                 }
             }
             self.forget(&staged);
         }
+        self.inherited_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(blocked);
         counts
     }
 
@@ -917,7 +939,9 @@ enum Attempt {
 }
 
 fn attempt(staged: &Path, target: &Path, guard: &WriteGuard) -> Attempt {
-    if guard.is_read_only_native(target) {
+    // Never rename into a macOS-protected folder while Full Disk Access isn't
+    // detected (macOS would ask on screen); the entry stays journaled.
+    if guard.is_read_only_native(target) || protected(target) {
         return Attempt::Unusable;
     }
     match fsutil::rename_noreplace(staged, target) {
@@ -955,6 +979,15 @@ fn recover_one(staged: &Path, record: &Record, guard: &WriteGuard) -> Recovery {
             staged.display()
         );
         return Recovery::Changed;
+    }
+    // Protected places aren't looked at at all while Full Disk Access isn't
+    // detected: the entry stays journaled until the grant is there.
+    if protected(staged) {
+        tracing::info!(
+            "{} is in a macOS-protected folder and Full Disk Access isn't granted; leaving it",
+            staged.display()
+        );
+        return Recovery::Kept;
     }
     let meta = match std::fs::symlink_metadata(staged) {
         Ok(m) => m,
@@ -1028,6 +1061,13 @@ fn recover_one(staged: &Path, record: &Record, guard: &WriteGuard) -> Recovery {
     Recovery::Kept
 }
 
+/// True when `path` is in a macOS-protected location and Full Disk Access
+/// isn't detected: nothing in or behind it may be opened, listed, statted,
+/// renamed or removed. Judged without touching anything inside the place.
+fn protected(path: &Path) -> bool {
+    crate::tcc::blocked_native(path).is_some()
+}
+
 /// What happened to one journaled partial.
 #[derive(Debug, PartialEq, Eq)]
 enum Removal {
@@ -1057,6 +1097,11 @@ fn remove_journaled(path: &Path, record: &Record, guard: &WriteGuard, id: Option
             path.display()
         );
         return Removal::Changed;
+    }
+    // Never look inside a macOS-protected folder without Full Disk Access;
+    // the entry stays journaled until the grant is there.
+    if protected(path) {
+        return Removal::Kept;
     }
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -1137,6 +1182,12 @@ pub fn sweep_blocking(
             live_receives
         };
         if live.contains(id) {
+            continue;
+        }
+        // In a protected place without Full Disk Access: not touched, and
+        // it stays journaled until the grant is there.
+        if protected(&path) {
+            counts.kept += 1;
             continue;
         }
         if now_ms.saturating_sub(touched) < grace_ms {

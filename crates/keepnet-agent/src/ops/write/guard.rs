@@ -123,6 +123,11 @@ impl WriteGuard {
     /// Read-only check for a native path the agent computed (a trash folder,
     /// a partial file), resolving symlinks in its parents.
     pub fn is_read_only_native(&self, native: &Path) -> bool {
+        // A place macOS would ask about is never opened to find out: it
+        // counts as not writable.
+        if crate::tcc::blocked_native(native).is_some() {
+            return true;
+        }
         let Ok(resolved) = resolve_parent(native, "the path") else {
             return true;
         };
@@ -146,6 +151,11 @@ impl WriteGuard {
     fn matcher(&self) -> ReadOnlyPaths {
         let mut all = self.configured.clone();
         for p in &self.configured {
+            // A path in a place macOS would ask about is matched by its
+            // spelling only: resolving it would open that place.
+            if crate::tcc::blocked_wire(p).is_some() {
+                continue;
+            }
             if let Some(real) = resolved_wire(p)
                 && !all.contains(&real)
             {
@@ -162,6 +172,8 @@ impl WriteGuard {
         let natives: Vec<PathBuf> = self
             .configured
             .iter()
+            // Not looked up inside a place macOS would ask about.
+            .filter(|w| crate::tcc::blocked_wire(w).is_none())
             .filter_map(|w| match paths::resolve_current(w).ok()? {
                 Target::Path { native, .. } => Some(resolve_full(&native)),
                 Target::VirtualRoot => None,
@@ -172,6 +184,9 @@ impl WriteGuard {
 
     fn check_with(&self, wire: &str, allow_internal: bool) -> Result<Checked, ErrorBody> {
         let wire = validate_wire(Flavor::CURRENT, wire, allow_internal)?;
+        // Changing things in a place macOS asks about (or opening one to
+        // find out) isn't done without Full Disk Access.
+        crate::tcc::check_change(&wire)?;
         let matcher = self.matcher();
         let identities = self.identities();
         if matcher.is_read_only(&wire) {
@@ -184,11 +199,19 @@ impl WriteGuard {
             Target::Path { native, .. } => native,
             Target::VirtualRoot => return Err(invalid("the root can't be changed")),
         };
+        // A link in an ordinary folder that leads into a protected one is
+        // refused before the parent is resolved: resolving it would open it.
+        if let Some(parent) = path::parent(&wire)
+            && let Some(location) = crate::tcc::blocked_wire(parent)
+        {
+            return Err(crate::tcc::denied(&wire, &location));
+        }
         let resolved = resolve_parent(&native, &wire)?;
         let resolved_wire = resolved
             .to_str()
             .and_then(|s| paths::native_to_wire(Flavor::CURRENT, s))
             .ok_or_else(|| invalid(format!("{wire} can't be resolved to a usable path")))?;
+        crate::tcc::check_change(&resolved_wire)?;
         if matcher.is_read_only(&resolved_wire) {
             return Err(read_only(&wire, Some(&resolved_wire)));
         }
@@ -839,5 +862,65 @@ mod tests {
     fn bad_read_only_config_is_reported() {
         assert!(WriteGuard::with_case(&["relative".to_string()], false).is_err());
         assert!(WriteGuard::new(&[]).is_ok());
+    }
+
+    /// Everything the spy identity lookup was asked about.
+    static ASKED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    fn spy_id(p: &Path, follow: bool) -> Option<FileId> {
+        ASKED.lock().unwrap().push(p.to_path_buf());
+        file_id(p, follow)
+    }
+
+    #[test]
+    fn read_only_paths_in_protected_places_are_matched_by_spelling_only() {
+        let (_d, root) = base();
+        let home = root.join("home");
+        let docs = home.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        // A read-only path inside Documents that is a link to somewhere else.
+        symlink(root.join("other"), docs.join("ro")).unwrap();
+        let ro = docs.join("ro");
+        let policy = crate::tcc::force_policy_for_tests(&home, false);
+        ASKED.lock().unwrap().clear();
+        let g = guard(&[&ro]).with_id_fn(spy_id);
+        // Not resolved (that would open Documents), so its target isn't
+        // read-only without the grant; nothing inside Documents was asked.
+        assert!(g.check(&wire(&root.join("other/x"))).is_ok());
+        assert!(!g.is_read_only_native(&root.join("other/x")));
+        assert!(
+            ASKED.lock().unwrap().iter().all(|p| !p.starts_with(&docs)),
+            "{:?}",
+            ASKED.lock().unwrap()
+        );
+        // Judged by spelling it is still read-only, and anything native in a
+        // protected place counts as not writable.
+        assert!(g.is_read_only_native(&docs.join("a.txt")));
+        // With the grant it is resolved as always.
+        policy.set_granted(true);
+        assert_eq!(
+            code(g.check(&wire(&root.join("other/x")))),
+            ErrorCode::ReadOnlyPath
+        );
+    }
+
+    #[test]
+    fn a_link_into_a_protected_folder_is_refused_before_it_is_resolved() {
+        let (_d, root) = base();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("Documents/sub")).unwrap();
+        std::fs::create_dir_all(root.join("srv")).unwrap();
+        symlink(home.join("Documents"), root.join("srv/link")).unwrap();
+        let policy = crate::tcc::force_policy_for_tests(&home, false);
+        let g = guard(&[]);
+        let err = g.check(&wire(&root.join("srv/link/sub/new"))).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert!(err.message.contains("Full Disk Access"), "{}", err.message);
+        // The link itself is changed as itself; ordinary places pass.
+        assert!(g.check(&wire(&root.join("srv/link"))).is_ok());
+        assert!(g.check(&wire(&root.join("srv/new"))).is_ok());
+        policy.set_granted(true);
+        assert!(g.check(&wire(&root.join("srv/link/sub/new"))).is_ok());
     }
 }

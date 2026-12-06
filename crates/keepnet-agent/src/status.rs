@@ -67,8 +67,10 @@ pub struct AgentStatus {
     /// The indexer's status when the file was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<AgentIndexStatus>,
-    /// macOS: whether this process can read the TCC database, which only
-    /// processes with Full Disk Access can. `None` elsewhere or when unknown.
+    /// macOS: whether this process has Full Disk Access, found by opening
+    /// places only that grant opens (see [`probe_full_disk_access`]). The
+    /// running agent re-probes every [`crate::tcc::REPROBE_INTERVAL`].
+    /// `None` elsewhere or when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_disk_access: Option<bool>,
 }
@@ -152,23 +154,64 @@ fn human_age(ms: i64) -> String {
     }
 }
 
-/// macOS only: whether this process has Full Disk Access, found by trying to
-/// read the TCC database (readable only with that grant). `Some(false)` means
+/// macOS only: whether this process has Full Disk Access. `Some(false)` means
 /// the grant is missing; `None` means unknown or not macOS.
 ///
-/// The running agent records this at start, because `doctor` run from a
-/// terminal inherits the terminal's grant, not the LaunchAgent's.
+/// macOS has no API for this, so the probe tries to open places that only
+/// Full Disk Access can open (see [`fda_probe_paths`]) and combines the
+/// answers with [`combine_probes`]. Every one of them fails silently with
+/// "operation not permitted" when the grant is missing: none is a folder macOS
+/// asks about on screen, so probing never shows a prompt.
+///
+/// The running agent records this at start and every
+/// [`crate::tcc::REPROBE_INTERVAL`], because `doctor` run from a terminal
+/// inherits the terminal's grant, not the LaunchAgent's.
 pub fn probe_full_disk_access(home: &Path) -> Option<bool> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    probe_readable(
-        &home
-            .join("Library")
-            .join("Application Support")
+    combine_probes(fda_probe_paths(home).iter().map(|p| probe_readable(p)))
+}
+
+/// The places that open only with Full Disk Access, newest macOS first.
+///
+/// * The system TCC database exists on every macOS version. (The per-user one
+///   under `~/Library/Application Support/com.apple.TCC` is gone on macOS 27.)
+/// * `~/Library/Safari`, `~/Library/Mail` and `~/Library/Messages` are
+///   privacy-protected folders that macOS denies without asking; each exists
+///   only once the app has been used, which is why there are several.
+/// * The old per-user database, for older macOS.
+///
+/// Never add `~/Desktop`, `~/Documents`, `~/Downloads`, anything under
+/// `~/Library/Containers`, a file-provider or iCloud folder or `/Volumes`:
+/// those make macOS ask on screen.
+pub fn fda_probe_paths(home: &Path) -> Vec<PathBuf> {
+    let lib = home.join("Library");
+    vec![
+        PathBuf::from("/Library/Application Support/com.apple.TCC/TCC.db"),
+        lib.join("Safari"),
+        lib.join("Mail"),
+        lib.join("Messages"),
+        lib.join("Application Support")
             .join("com.apple.TCC")
             .join("TCC.db"),
-    )
+    ]
+}
+
+/// Combines several probes: any `Some(true)` means the grant is there, else
+/// any `Some(false)` means it isn't, else nobody could tell. One place that
+/// can't be read for another reason (say, macOS keeping its path private on a
+/// new release) must not hide a place that can.
+pub fn combine_probes(results: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut denied = false;
+    for r in results {
+        match r {
+            Some(true) => return Some(true),
+            Some(false) => denied = true,
+            None => {}
+        }
+    }
+    denied.then_some(false)
 }
 
 /// `Some(true)` if `path` opens for reading, `Some(false)` if the OS says no
@@ -202,6 +245,13 @@ struct Shared {
     wake: Notify,
     /// Stops the heartbeat task.
     stop: CancellationToken,
+    /// How Full Disk Access is probed (swapped in tests).
+    probe: fn() -> Option<bool>,
+}
+
+/// Probes Full Disk Access for the running agent's user.
+fn probe_this_user() -> Option<bool> {
+    crate::sysuser::home_dir().and_then(|home| probe_full_disk_access(&home))
 }
 
 impl Shared {
@@ -213,6 +263,28 @@ impl Shared {
         snapshot.index = Some(self.indexer.status());
         if let Err(e) = write_status(&self.path, &snapshot) {
             tracing::debug!("cannot write {}: {e:#}", self.path.display());
+        }
+    }
+
+    /// Probes Full Disk Access again: the status file follows, and so does
+    /// the process-wide state that keeps the agent out of protected macOS
+    /// locations. When the grant appears or goes away the indexer builds its
+    /// scope again at once. Blocking (it opens files).
+    fn reprobe(&self) {
+        let was_granted = crate::tcc::detected() == Some(true);
+        let found = (self.probe)();
+        crate::tcc::set_detected(found);
+        lock(&self.current).full_disk_access = found;
+        if was_granted != (found == Some(true)) {
+            tracing::info!(
+                "macOS Full Disk Access is {} now",
+                if found == Some(true) {
+                    "granted"
+                } else {
+                    "not granted"
+                }
+            );
+            self.indexer.protection_changed();
         }
     }
 
@@ -281,7 +353,32 @@ impl StatusReporter {
         shutdown: CancellationToken,
         heartbeat: Duration,
     ) -> Self {
+        Self::spawn_probing(
+            config_path,
+            hub_url,
+            indexer,
+            shutdown,
+            heartbeat,
+            crate::tcc::REPROBE_INTERVAL,
+            probe_this_user,
+        )
+    }
+
+    /// [`Self::spawn_with`] with the Full Disk Access probe and how often it
+    /// runs given (tests).
+    #[doc(hidden)]
+    pub fn spawn_probing(
+        config_path: &Path,
+        hub_url: &str,
+        indexer: Indexer,
+        shutdown: CancellationToken,
+        heartbeat: Duration,
+        reprobe: Duration,
+        probe: fn() -> Option<bool>,
+    ) -> Self {
         let now = now_ms();
+        let first_probe = probe();
+        crate::tcc::set_detected(first_probe);
         let shared = Arc::new(Shared {
             path: status_path(config_path),
             indexer,
@@ -294,12 +391,12 @@ impl StatusReporter {
                 hub_url: hub_url.to_string(),
                 last_error: None,
                 index: None,
-                full_disk_access: crate::sysuser::home_dir()
-                    .and_then(|home| probe_full_disk_access(&home)),
+                full_disk_access: first_probe,
             }),
             write: Mutex::new(()),
             wake: Notify::new(),
             stop: shutdown,
+            probe,
         });
         shared.write_now();
 
@@ -308,7 +405,11 @@ impl StatusReporter {
             let mut tick =
                 tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut probe_tick =
+                tokio::time::interval_at(tokio::time::Instant::now() + reprobe, reprobe);
+            probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
+                let mut probe_now = false;
                 tokio::select! {
                     _ = task.stop.cancelled() => {
                         task.finish();
@@ -316,10 +417,17 @@ impl StatusReporter {
                     }
                     _ = task.wake.notified() => {}
                     _ = tick.tick() => {}
+                    _ = probe_tick.tick() => probe_now = true,
                 }
                 let writer = task.clone();
-                // A blocking write must not stall the runtime's workers.
-                let _ = tokio::task::spawn_blocking(move || writer.write_now()).await;
+                // Probing and writing open files: not on the runtime's workers.
+                let _ = tokio::task::spawn_blocking(move || {
+                    if probe_now {
+                        writer.reprobe();
+                    }
+                    writer.write_now();
+                })
+                .await;
             }
         });
         Self { shared }
@@ -528,6 +636,99 @@ mod tests {
         if !cfg!(target_os = "macos") {
             assert_eq!(probe_full_disk_access(dir.path()), None);
         }
+    }
+
+    #[test]
+    fn probes_combine_to_the_most_hopeful_answer() {
+        let t = Some(true);
+        let f = Some(false);
+        assert_eq!(combine_probes([]), None);
+        assert_eq!(combine_probes([None, None]), None);
+        assert_eq!(combine_probes([f, None, f]), f);
+        // One place that opens is enough, whatever the others say.
+        assert_eq!(combine_probes([f, None, t]), t);
+        assert_eq!(combine_probes([t, f]), t);
+        assert_eq!(combine_probes([None, t]), t);
+    }
+
+    #[test]
+    fn the_probe_looks_only_at_places_that_never_prompt() {
+        let home = Path::new("/Users/alice");
+        let paths = fda_probe_paths(home);
+        // The system database (present on every macOS), then folders that
+        // only Full Disk Access opens, then the old per-user database.
+        assert_eq!(
+            paths[0],
+            Path::new("/Library/Application Support/com.apple.TCC/TCC.db")
+        );
+        assert!(paths.contains(&home.join("Library/Safari")));
+        assert!(paths.contains(&home.join("Library/Mail")));
+        for p in &paths {
+            // Never what macOS asks about on screen.
+            for prompting in [
+                "Desktop",
+                "Documents",
+                "Downloads",
+                "Containers",
+                "Mobile Documents",
+                "CloudStorage",
+            ] {
+                assert!(!p.components().any(|c| c.as_os_str() == prompting), "{p:?}");
+            }
+            assert!(!p.starts_with("/Volumes"), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn probing_an_unopenable_or_missing_place_follows_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Safari");
+        assert_eq!(probe_readable(&folder), None, "missing is unknown");
+        std::fs::create_dir(&folder).unwrap();
+        // Folders open for reading too, which is how the probe opens them.
+        assert_eq!(probe_readable(&folder), Some(true));
+    }
+
+    /// What the test probe answers, so a test can move the grant.
+    static FAKE_PROBE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    fn fake_probe() -> Option<bool> {
+        match FAKE_PROBE.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_reporter_probes_again_and_the_status_file_follows() {
+        let _lock = crate::tcc::force_policy_for_tests(Path::new("/Users/alice"), false);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("agent.toml");
+        let stop = CancellationToken::new();
+        let indexer = Indexer::spawn(&config, Default::default(), stop.child_token());
+        FAKE_PROBE.store(2, std::sync::atomic::Ordering::SeqCst);
+        let reporter = StatusReporter::spawn_probing(
+            &config,
+            "https://hub.example.lan",
+            indexer,
+            stop.child_token(),
+            Duration::from_secs(3600),
+            Duration::from_millis(40),
+            fake_probe,
+        );
+        assert_eq!(read_status(&config).unwrap().full_disk_access, Some(false));
+
+        // The grant appears: the file says so within a probe interval.
+        FAKE_PROBE.store(1, std::sync::atomic::Ordering::SeqCst);
+        wait_for(&config, |s| s.full_disk_access == Some(true)).await;
+        // And goes away again.
+        FAKE_PROBE.store(2, std::sync::atomic::Ordering::SeqCst);
+        wait_for(&config, |s| s.full_disk_access == Some(false)).await;
+        drop(reporter);
+        stop.cancel();
+        // Put the process-wide state back from what the fake left.
+        crate::tcc::refresh();
     }
 
     #[tokio::test]

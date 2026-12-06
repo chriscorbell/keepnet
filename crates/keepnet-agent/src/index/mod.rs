@@ -411,6 +411,9 @@ enum Cmd {
     FullRescan {
         reply: oneshot::Sender<()>,
     },
+    /// Full Disk Access was granted or taken away (macOS): the scope's
+    /// protected locations changed.
+    Rescope,
     Rescan {
         dirs: Vec<String>,
         recursive: bool,
@@ -526,6 +529,13 @@ impl Indexer {
             shared,
             cmd: cmd_tx,
         }
+    }
+
+    /// Tells the indexer that Full Disk Access was granted or taken away, so
+    /// it builds its scope again now instead of at the next scheduled check.
+    /// Never blocks. Does nothing until the hub has started the index.
+    pub fn protection_changed(&self) {
+        let _ = self.cmd.send(Cmd::Rescope);
     }
 
     /// Registers a new hub connection.
@@ -952,6 +962,7 @@ impl Actor {
 
     fn fingerprint(&self) -> BuiltWith {
         BuiltWith::new(&self.scope.roots, &self.settings)
+            .with_protected_left_out(self.scope.leaves_out_protected())
     }
 
     async fn rebuild_scope(&mut self) {
@@ -1288,6 +1299,7 @@ impl Actor {
                 }
                 let _ = reply.send(());
             }
+            Cmd::Rescope => self.rescope().await,
             Cmd::Rescan {
                 dirs,
                 recursive,
@@ -1456,6 +1468,32 @@ impl Actor {
         (epoch, mode)
     }
 
+    /// Full Disk Access came or went: builds the scope again. Locations that
+    /// are allowed now are walked; ones that aren't any more are cleared from
+    /// the index and left alone.
+    async fn rescope(&mut self) {
+        if !self.active() {
+            return;
+        }
+        let old_roots = self.scope.roots.clone();
+        self.rebuild_scope().await;
+        if old_roots != self.scope.roots {
+            tracing::info!(
+                "the indexed roots changed with Full Disk Access; rescanning everything"
+            );
+            self.start_full_now(false).await;
+        } else {
+            // The index is complete again once the locations are in (or out).
+            self.state.built_with = None;
+            self.save_state().await;
+            let generation = self.shared.job_gen.load(Ordering::SeqCst);
+            let sweep = self.shared.watch.current_sweep();
+            self.apply_scope_change(&BTreeSet::new()).await;
+            self.enqueue(JobKind::Mark, generation, sweep, false);
+        }
+        self.shared.touch();
+    }
+
     /// New settings while connected: rescan what they affect.
     async fn apply_settings(&mut self, settings: IndexSettings) {
         let old = self.settings.clone();
@@ -1615,7 +1653,10 @@ mod actor_tests {
     }
 
     fn harness(discover: DiscoverMounts, refresh: Duration) -> Harness {
-        let dir = tempfile::tempdir().unwrap();
+        harness_in(tempfile::tempdir().unwrap(), discover, refresh)
+    }
+
+    fn harness_in(dir: tempfile::TempDir, discover: DiscoverMounts, refresh: Duration) -> Harness {
         let root = dir.path().join("tree");
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::create_dir_all(root.join("mnt/inner")).unwrap();
@@ -1723,6 +1764,80 @@ mod actor_tests {
         })
         .await;
         assert!(h.idx.status().excluded.is_empty());
+    }
+
+    fn listed(changes: &[IndexChange], dir: &Path) -> bool {
+        let dir = dir.to_str().unwrap();
+        changes
+            .iter()
+            .any(|c| matches!(c, IndexChange::Listing { dir: d, .. } if d == dir))
+    }
+
+    #[tokio::test]
+    async fn protected_macos_folders_follow_the_full_disk_access_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        // This temp tree plays the home folder on a Mac.
+        let home = dir.path().join("tree");
+        let docs = home.join("Documents");
+        let guard = crate::tcc::force_policy_for_tests(&home, false);
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("secret.txt"), b"s").unwrap();
+        let h = harness_in(dir, Vec::new, Duration::from_secs(3600));
+
+        // No grant: the walk lists the home folder (Documents is an entry in
+        // it) and the ordinary folders, and never Documents itself.
+        let (_, mode) = match h.session.start(settings(), None).await.unwrap() {
+            IndexResponse::Started { epoch, mode } => (epoch, mode),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(mode, IndexSyncMode::Full);
+        h.session.open_stream();
+        let mut seen = Vec::new();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while h.idx.status().phase != IndexPhase::Watching && Instant::now() < limit {
+            seen.extend(drain(&h));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        seen.extend(drain(&h));
+        assert_eq!(h.idx.status().phase, IndexPhase::Watching);
+        assert!(listed(&seen, &h.root), "{seen:?}");
+        assert!(listed(&seen, &h.root.join("docs")), "{seen:?}");
+        assert!(!listed(&seen, &docs), "{seen:?}");
+        assert!(
+            seen.iter().all(|c| match c {
+                IndexChange::Listing { dir, entries, .. } =>
+                    !dir.starts_with(docs.to_str().unwrap())
+                        && (dir != h.root.to_str().unwrap()
+                            || entries.iter().any(|e| e.name == "Documents")),
+                _ => true,
+            }),
+            "{seen:?}"
+        );
+
+        // The grant appears: the folder is walked without a restart.
+        guard.set_granted(true);
+        h.idx.protection_changed();
+        wait_for(&h, "Documents listed after the grant", |c| {
+            c.iter().any(|c| match c {
+                IndexChange::Listing { dir, entries, .. } => {
+                    dir == docs.to_str().unwrap() && entries.iter().any(|e| e.name == "secret.txt")
+                }
+                _ => false,
+            })
+        })
+        .await;
+
+        // And goes away: what was indexed there is cleared, nothing more is
+        // read from it.
+        guard.set_granted(false);
+        h.idx.protection_changed();
+        let docs_wire = docs.to_str().unwrap().to_string();
+        wait_for(&h, "the clear after the grant went", |c| {
+            c.contains(&IndexChange::Clear {
+                dir: docs_wire.clone(),
+            })
+        })
+        .await;
     }
 
     #[tokio::test]

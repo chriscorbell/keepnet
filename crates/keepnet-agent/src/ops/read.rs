@@ -31,7 +31,13 @@ pub async fn open_range(
     offset: u64,
     length: Option<u64>,
 ) -> Result<OpenRange, ErrorBody> {
-    let (wire, native): (String, PathBuf) = match paths::resolve_current(wire)? {
+    // The protected-place check looks at links on disk, which can hang on a
+    // dead network mount: it runs on the blocking pool, not a worker.
+    let requested = wire.to_string();
+    let target = tokio::task::spawn_blocking(move || paths::resolve_checked(&requested))
+        .await
+        .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("open task failed: {e}")))??;
+    let (wire, native): (String, PathBuf) = match target {
         Target::VirtualRoot => {
             return Err(ErrorBody::new(ErrorCode::IsADirectory, "is a folder: /"));
         }

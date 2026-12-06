@@ -615,3 +615,45 @@ async fn copies_and_quick_edits_leave_the_journal_empty() {
             .starts_with(".keepnet-partial")
     }));
 }
+
+#[tokio::test]
+async fn local_partials_in_protected_places_are_never_looked_at_until_the_grant() {
+    let mut env = Env::new().await;
+    let docs = env.root.join("Documents");
+    std::fs::create_dir(&docs).unwrap();
+    // Not on disk: a look would find it gone and forget the entry, so an
+    // entry that stays proves nothing was looked at.
+    let partial = docs.join(".keepnet-partial-0000000000000006");
+    std::mem::forget(env.ctx.partials.local(&partial, Shape::File));
+    env.restart_plain();
+    let policy = crate::tcc::force_policy_for_tests(&env.root, false);
+    let guard = WriteGuard::with_case(&[], false).unwrap();
+    assert_eq!(env.ctx.partials.sweep_inherited_local(&guard), (0, 1));
+    assert!(env.ctx.partials.contains(&partial));
+    // A later connect tries again and still leaves it.
+    assert_eq!(env.ctx.partials.sweep_inherited_local(&guard), (0, 1));
+    policy.set_granted(true);
+    assert_eq!(env.ctx.partials.sweep_inherited_local(&guard), (0, 0));
+    assert!(env.ctx.partials.is_empty());
+}
+
+#[tokio::test]
+async fn the_sweep_leaves_partials_in_protected_places_journaled() {
+    let env = Env::new().await;
+    let docs = env.root.join("Documents");
+    std::fs::create_dir(&docs).unwrap();
+    let partial = docs.join(format!(".keepnet-partial-{UP}"));
+    env.ctx
+        .partials
+        .record(&partial, &Owner::Upload(UP.into()), Shape::File);
+    std::fs::write(&partial, b"x").unwrap();
+    let policy = crate::tcc::force_policy_for_tests(&env.root, false);
+    let counts = env.sweep(&[], &[], PAST_GRACE);
+    assert_eq!((counts.kept, counts.removed_uploads), (1, 0));
+    assert!(partial.exists());
+    assert!(env.ctx.partials.contains(&partial));
+    policy.set_granted(true);
+    let counts = env.sweep(&[], &[], PAST_GRACE);
+    assert_eq!((counts.kept, counts.removed_uploads), (0, 1));
+    assert!(!partial.exists());
+}

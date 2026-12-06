@@ -19,6 +19,10 @@ pub struct BuiltWith {
     pub ignore: Vec<String>,
     /// Opted-in network mounts, sorted.
     pub network_mounts: Vec<String>,
+    /// macOS: protected locations were left out (no Full Disk Access). A
+    /// restart under the other state walks again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected_left_out: bool,
 }
 
 impl BuiltWith {
@@ -32,7 +36,14 @@ impl BuiltWith {
             roots,
             ignore: settings.ignore.clone(),
             network_mounts,
+            protected_left_out: false,
         }
+    }
+
+    /// Records whether protected macOS locations were left out.
+    pub fn with_protected_left_out(mut self, left_out: bool) -> Self {
+        self.protected_left_out = left_out;
+        self
     }
 }
 

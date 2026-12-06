@@ -5,6 +5,7 @@
 
 use crate::ops::volumes::PSEUDO_FS;
 use crate::paths::Flavor;
+use crate::tcc::Policy;
 use keepnet_proto::agent::index::{ExcludedMount, ExclusionReason, IndexSettings, NetworkMount};
 use keepnet_proto::ignore::{DEFAULT_IGNORE, IgnoreRules};
 use keepnet_proto::path;
@@ -182,7 +183,21 @@ mod imp {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+/// macOS: the kernel's mount table, read without touching any mount point
+/// (asking about a network or removable volume can make macOS ask on screen).
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    pub fn discover() -> Vec<Mount> {
+        let raw: Vec<(String, String)> = crate::ops::volumes::mount_table()
+            .into_iter()
+            .map(|d| (d.mount_point, d.fs_type))
+            .collect();
+        classify_mounts(&raw, Flavor::Unix, true)
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 mod imp {
     use super::*;
     pub fn discover() -> Vec<Mount> {
@@ -198,7 +213,7 @@ mod imp {
                 )
             })
             .collect();
-        classify_mounts(&raw, Flavor::Unix, cfg!(target_os = "macos"))
+        classify_mounts(&raw, Flavor::Unix, false)
     }
 }
 
@@ -293,10 +308,23 @@ pub struct Scope {
     /// `(real path, configured path)` for configured roots that go through a
     /// symlink: change events report the real path.
     aliases: Vec<(String, String)>,
+    /// The macOS privacy rules this scope was built under: while they
+    /// enforce (no Full Disk Access), protected locations are left out.
+    tcc: Policy,
+    /// The protected locations below a root that the walk leaves out (and
+    /// clears from the index), by path.
+    tcc_points: BTreeSet<String>,
 }
 
 impl Scope {
+    /// Builds the scope under this process's macOS privacy rules
+    /// ([`Policy::current`]).
     pub fn build(spec: ScopeSpec<'_>) -> Self {
+        Self::build_with(spec, Policy::current())
+    }
+
+    /// [`Self::build`] under explicit privacy rules (tests).
+    pub fn build_with(spec: ScopeSpec<'_>, tcc: Policy) -> Self {
         let ScopeSpec {
             flavor,
             configured_roots,
@@ -332,6 +360,15 @@ impl Scope {
         } else {
             vec!["/".to_string()]
         };
+        // A configured root inside a protected location can't be walked
+        // until Full Disk Access is there (the roots change then, which
+        // starts a new walk).
+        // Judged by where the root really leads: a link to a protected
+        // folder is just as protected (this reads links, never anything
+        // inside a protected place).
+        raw_roots.retain(|r| {
+            tcc.blocked(r).is_none() && crate::tcc::blocked_via_links(&tcc, r).is_none()
+        });
         raw_roots.sort();
         raw_roots.dedup();
         // A root inside another root would be walked twice.
@@ -400,6 +437,11 @@ impl Scope {
         }
         enabled_network.sort();
         outside.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+        let tcc_points: BTreeSet<String> = tcc
+            .index_points(mounts.iter().map(|m| m.mount_point.as_str()))
+            .into_iter()
+            .filter(|p| roots.iter().any(|r| is_within(r, p)))
+            .collect();
 
         Self {
             flavor,
@@ -412,6 +454,8 @@ impl Scope {
             enabled_network,
             rules,
             aliases,
+            tcc,
+            tcc_points,
         }
     }
 
@@ -455,9 +499,48 @@ impl Scope {
             || self.rules.is_ignored(wire, is_dir)
     }
 
-    /// The mount points below a root that the walk leaves out.
+    /// The mount points below a root that the walk leaves out, and (on a Mac
+    /// without Full Disk Access) the protected locations.
     pub fn excluded_points(&self) -> BTreeSet<String> {
-        self.excluded.keys().cloned().collect()
+        let mut out: BTreeSet<String> = self.excluded.keys().cloned().collect();
+        out.extend(self.tcc_points.iter().cloned());
+        out
+    }
+
+    /// True when the walk must not descend into the folder at `wire`: an
+    /// excluded mount, or a macOS-protected location while Full Disk Access
+    /// isn't there.
+    pub fn left_out(&self, wire: &str) -> bool {
+        self.excluded.contains_key(wire) || self.protected_at(wire).is_some()
+    }
+
+    /// The protected macOS location `wire` is, or is inside, while Full Disk
+    /// Access isn't there: under the rules this scope was built with, and
+    /// under the rules as they are now (a grant taken away since stops a
+    /// running walk and the jobs queued with this scope at once). The grant
+    /// appearing is picked up by building a new scope.
+    fn protected_at(&self, wire: &str) -> Option<String> {
+        self.tcc
+            .blocked(wire)
+            .or_else(|| crate::tcc::blocked_now(wire))
+    }
+
+    /// True when `wire` is a root of this scope.
+    pub fn is_root(&self, wire: &str) -> bool {
+        self.roots.iter().any(|r| r == wire)
+    }
+
+    /// True when this scope leaves out protected macOS locations that lie
+    /// below its roots (Full Disk Access isn't there).
+    pub fn leaves_out_protected(&self) -> bool {
+        !self.tcc_points.is_empty()
+    }
+
+    /// True when `wire` is strictly inside a protected location that is left
+    /// out (the location itself still counts as an entry of its parent).
+    pub fn inside_protected(&self, wire: &str) -> bool {
+        self.protected_at(wire)
+            .is_some_and(|root| !root.eq_ignore_ascii_case(wire))
     }
 
     /// True when a change at `wire` could matter to the index, without knowing
@@ -475,6 +558,9 @@ impl Scope {
                 .keys()
                 .any(|m| m != wire && is_within(m, wire))
         {
+            return false;
+        }
+        if self.inside_protected(wire) {
             return false;
         }
         if wire != root {
@@ -510,6 +596,9 @@ impl Scope {
             return false;
         };
         if !self.excluded.is_empty() && self.excluded.keys().any(|m| is_within(m, wire)) {
+            return false;
+        }
+        if self.protected_at(wire).is_some() {
             return false;
         }
         if wire == root {
@@ -964,5 +1053,219 @@ garbage line
             assert!(!sc.relevant(p), "{p}");
         }
         assert!(sc.allows("/srv/data/.keepnet-trash2", false));
+    }
+
+    fn mac_policy(granted: bool) -> Policy {
+        Policy {
+            macos: true,
+            home: Some("/Users/alice".to_string()),
+            home_resolved: None,
+            granted,
+        }
+    }
+
+    fn mac_scope(roots: &[&str], mounts: Vec<Mount>, granted: bool) -> Scope {
+        let settings = IndexSettings {
+            ignore: vec![],
+            network_mounts: vec![],
+        };
+        let roots: Vec<String> = roots.iter().map(|r| r.to_string()).collect();
+        Scope::build_with(
+            ScopeSpec {
+                flavor: Flavor::Unix,
+                configured_roots: &roots,
+                mounts,
+                settings: &settings,
+                home: Some("/Users/alice".to_string()),
+            },
+            mac_policy(granted),
+        )
+    }
+
+    fn local(mount: &str) -> Mount {
+        Mount {
+            mount_point: mount.to_string(),
+            fs_type: "apfs".to_string(),
+            kind: MountKind::Local,
+        }
+    }
+
+    #[test]
+    fn without_full_disk_access_protected_locations_are_out_of_scope() {
+        let sc = mac_scope(&["/"], vec![local("/"), local("/Volumes/Backup")], false);
+        assert!(sc.leaves_out_protected());
+        // Folders and everything inside them.
+        for p in [
+            "/Users/alice/Documents",
+            "/Users/alice/Documents/a/b.txt",
+            "/Users/alice/Desktop/x",
+            "/Users/alice/Library/Mail/V10",
+            "/Users/alice/Pictures/Photos Library.photoslibrary/db",
+            "/Volumes/Backup/photos",
+        ] {
+            assert!(!sc.allows(p, true), "{p}");
+            assert!(!sc.allows(p, false), "{p}");
+        }
+        assert!(sc.left_out("/Users/alice/Documents"));
+        assert!(sc.left_out("/Volumes/Backup"));
+        assert!(sc.left_out("/users/ALICE/downloads"), "case-insensitive");
+        // Events inside are dropped; the folder's own entry still matters.
+        assert!(!sc.relevant("/Users/alice/Documents/a.txt"));
+        assert!(sc.relevant("/Users/alice/Documents"));
+        // Everything else is indexed as before.
+        for p in [
+            "/Users/alice/projects/app",
+            "/Users/alice/Pictures/holiday.jpg",
+            "/Users/alice/Library/Application Support/Code",
+            "/Volumes",
+            "/srv/data",
+        ] {
+            assert!(sc.allows(p, true), "{p}");
+            assert!(!sc.left_out(p), "{p}");
+        }
+        // The walk clears these folders like excluded mounts.
+        let points = sc.excluded_points();
+        assert!(points.contains("/Users/alice/Documents"));
+        assert!(points.contains("/Users/alice/Library/Containers"));
+        assert!(points.contains("/Volumes/Backup"));
+        assert!(!points.contains("/"));
+    }
+
+    #[test]
+    fn with_full_disk_access_nothing_extra_is_left_out() {
+        // The live policy is consulted too: make it a granted Mac (on a real
+        // Mac without the grant it would otherwise leave these out).
+        let _live = crate::tcc::force_policy_for_tests(std::path::Path::new("/Users/alice"), true);
+        let sc = mac_scope(&["/"], vec![local("/"), local("/Volumes/Backup")], true);
+        assert!(!sc.leaves_out_protected());
+        assert!(sc.excluded_points().is_empty());
+        assert!(sc.allows("/Users/alice/Documents/a.txt", false));
+        assert!(sc.relevant("/Volumes/Backup/x"));
+        assert!(!sc.left_out("/Users/alice/Desktop"));
+    }
+
+    #[test]
+    fn the_grant_changes_what_the_scope_leaves_out() {
+        let denied = mac_scope(&["/"], vec![], false);
+        let granted = mac_scope(&["/"], vec![], true);
+        let (was, now) = (denied.excluded_points(), granted.excluded_points());
+        // What `apply_scope_change` clears when the grant goes away, and
+        // lists again when it comes.
+        assert!(!was.is_empty());
+        assert!(now.is_empty());
+        assert!(was.difference(&now).any(|p| p == "/Users/alice/Downloads"));
+    }
+
+    #[test]
+    fn a_configured_root_inside_a_protected_location_waits_for_the_grant() {
+        let _serial = crate::tcc::serialize_for_tests();
+        let roots = ["/srv/data", "/Users/alice/Documents/work"];
+        let sc = mac_scope(&roots, vec![], false);
+        assert_eq!(sc.roots, ["/srv/data"]);
+        assert!(!sc.allows("/Users/alice/Documents/work/a", false));
+        let sc = mac_scope(&roots, vec![], true);
+        assert_eq!(sc.roots, ["/Users/alice/Documents/work", "/srv/data"]);
+        // A root that merely holds protected folders stays, minus those.
+        let sc = mac_scope(&["/Users/alice"], vec![], false);
+        assert_eq!(sc.roots, ["/Users/alice"]);
+        assert!(sc.excluded_points().contains("/Users/alice/Documents"));
+        assert!(sc.allows("/Users/alice/src/a.rs", false));
+    }
+
+    #[test]
+    fn a_grant_taken_away_after_the_scope_was_built_still_leaves_places_out() {
+        // Built while the grant was there: it leaves nothing out itself.
+        let sc = mac_scope(&["/"], vec![local("/")], true);
+        let docs = "/Users/alice/Documents";
+        let inside = "/Users/alice/Documents/a/b.txt";
+        let guard = crate::tcc::force_policy_for_tests(std::path::Path::new("/Users/alice"), true);
+        assert!(!sc.left_out(docs) && sc.allows(inside, false));
+        assert!(sc.relevant(inside));
+        // The grant is revoked while the walk (or a queued job) holds the
+        // old scope: the live rules apply at once.
+        guard.set_granted(false);
+        assert!(sc.left_out(docs));
+        assert!(sc.left_out("/Volumes/Backup"));
+        assert!(!sc.allows(inside, false));
+        assert!(!sc.relevant(inside));
+        assert!(sc.inside_protected(inside));
+        // The folder itself still counts as an entry of its parent.
+        assert!(sc.relevant(docs) && !sc.inside_protected(docs));
+        assert!(sc.allows("/Users/alice/projects/app", true));
+        assert!(!sc.left_out("/srv/data"));
+        // And the grant coming back is only picked up by a new scope: this
+        // one never opens more than it was built with, but isn't blocked
+        // by the live rules any more.
+        guard.set_granted(true);
+        assert!(!sc.left_out(docs));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_configured_root_that_is_a_link_into_a_protected_place_is_not_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join("Documents/work")).unwrap();
+        std::fs::create_dir_all(base.join("srv/data")).unwrap();
+        std::os::unix::fs::symlink(home.join("Documents/work"), base.join("srv/shortcut")).unwrap();
+        let home_wire = home.to_str().unwrap().to_string();
+        let roots = [
+            base.join("srv/data").to_str().unwrap().to_string(),
+            base.join("srv/shortcut").to_str().unwrap().to_string(),
+        ];
+        let build = |granted: bool| {
+            Scope::build_with(
+                ScopeSpec {
+                    flavor: Flavor::CURRENT,
+                    configured_roots: &roots,
+                    mounts: vec![],
+                    settings: &IndexSettings {
+                        ignore: vec![],
+                        network_mounts: vec![],
+                    },
+                    home: Some(home_wire.clone()),
+                },
+                Policy {
+                    macos: true,
+                    home: Some(home_wire.clone()),
+                    home_resolved: None,
+                    granted,
+                },
+            )
+        };
+        // The link is spelled like an ordinary place but leads into
+        // Documents: left out, and never canonicalized for an alias.
+        let denied = build(false);
+        assert_eq!(denied.roots, [roots[0].clone()]);
+        assert!(denied.aliases.is_empty());
+        // With the grant it is a root like any other.
+        let granted = build(true);
+        assert_eq!(granted.roots.len(), 2);
+    }
+
+    #[test]
+    fn other_systems_never_leave_anything_out() {
+        let sc = Scope::build_with(
+            ScopeSpec {
+                flavor: Flavor::Unix,
+                configured_roots: &["/".to_string()],
+                mounts: vec![local("/"), local("/Volumes/Backup")],
+                settings: &IndexSettings {
+                    ignore: vec![],
+                    network_mounts: vec![],
+                },
+                home: Some("/home/alice".to_string()),
+            },
+            Policy {
+                macos: false,
+                home: Some("/home/alice".to_string()),
+                home_resolved: None,
+                granted: false,
+            },
+        );
+        assert!(!sc.leaves_out_protected());
+        assert!(sc.excluded_points().is_empty());
+        assert!(sc.allows("/home/alice/Documents/a", false));
     }
 }

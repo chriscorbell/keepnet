@@ -214,9 +214,24 @@ impl Walk<'_> {
         }
     }
 
+    /// True when nothing may be opened at `wire`: a mount the index leaves
+    /// out, or a protected macOS location while Full Disk Access isn't
+    /// there, judged under the rules as they are now. A root is followed
+    /// through links when opened, so it is also judged by where it leads.
+    fn off_limits(&self, wire: &str) -> bool {
+        self.scope.left_out(wire)
+            || (self.scope.is_root(wire) && crate::tcc::blocked_wire(wire).is_some())
+    }
+
     /// Lists one folder as `Listing` parts and returns its sub-folders.
     fn list_folder<S: Sink>(&mut self, wire: &str, out: &mut Packer<S>) -> Result<Folder, Stop> {
         self.check()?;
+        // Defense in depth: the callers already leave these out, and nothing
+        // here may open a protected macOS location without Full Disk Access
+        // (it can be taken away while a walk runs).
+        if self.off_limits(wire) {
+            return Ok(Folder::Unreadable);
+        }
         let Some(native) = native_of(wire) else {
             return Ok(Folder::Gone);
         };
@@ -313,7 +328,7 @@ impl Walk<'_> {
             // Never descend into a link; a real folder is visited unless it
             // is a mount point the index leaves out.
             if !is_symlink && entry.kind == EntryKind::Dir {
-                if self.scope.excluded_reason(&child).is_some() {
+                if self.scope.left_out(&child) {
                     clears.push(child);
                 } else {
                     subdirs.push(child);
@@ -429,7 +444,9 @@ impl Walk<'_> {
     /// configured root: real metadata when readable, a bare folder otherwise.
     fn ancestor_entry(wire: &str) -> IndexEntry {
         let name = path::file_name(wire).to_string();
+        // Not through a link into a place macOS would ask about.
         if let Some(native) = native_of(wire)
+            && crate::tcc::blocked_wire(wire).is_none()
             && let Ok(meta) = std::fs::metadata(&native)
         {
             let mut e = index_entry(&name, &native, &meta);
@@ -494,6 +511,12 @@ impl Walk<'_> {
                 tracing::debug!("not rescanning {d}: outside the index scope");
                 continue;
             }
+            // The hub names folders by spelling; one may now lead through a
+            // link into a protected place (macOS without Full Disk Access).
+            if crate::tcc::blocked_wire(d).is_some() {
+                tracing::debug!("not rescanning {d}: it leads into a protected place");
+                continue;
+            }
             self.tree(d, recursive, true, out)?;
             if recursive {
                 covered = Some(d);
@@ -517,6 +540,9 @@ impl Walk<'_> {
             let mut stack = vec![root.clone()];
             while let Some(dir) = stack.pop() {
                 self.check()?;
+                if self.off_limits(&dir) {
+                    continue;
+                }
                 let Some(native) = native_of(&dir) else {
                     continue;
                 };
@@ -551,9 +577,7 @@ impl Walk<'_> {
                         continue;
                     };
                     let child = path::join(&dir, name);
-                    if self.scope.is_ignored(&child, true)
-                        || self.scope.excluded_reason(&child).is_some()
-                    {
+                    if self.scope.is_ignored(&child, true) || self.scope.left_out(&child) {
                         continue;
                     }
                     stack.push(child);
@@ -853,6 +877,79 @@ mod tests {
         assert!(by("dangling").symlink);
         assert_eq!(by("dangling").kind, EntryKind::Other);
         assert!(by("loop").symlink);
+    }
+
+    /// A home folder with `Documents` (protected) and `projects` inside.
+    fn mac_home() -> (tempfile::TempDir, std::path::PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap().join("home");
+        std::fs::create_dir_all(home.join("Documents/secret")).unwrap();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        std::fs::write(home.join("Documents/secret/a.txt"), b"a").unwrap();
+        std::fs::write(home.join("projects/b.txt"), b"b").unwrap();
+        (t, home)
+    }
+
+    #[test]
+    fn a_walk_that_started_before_the_grant_was_taken_away_stops_listing_protected_places() {
+        let (_t, home) = mac_home();
+        let st = settings(&[], &[]);
+        // The scope is built while nothing is protected (the grant is there).
+        let sc = scope(&[&home], vec![], &st);
+        let guard = crate::tcc::force_policy_for_tests(&home, true);
+        let (_, batches) = run(&sc, |wk, out| wk.full(out));
+        let s = summarize(&batches);
+        assert!(s.listings.contains_key(&w(&home.join("Documents/secret"))));
+        // The grant goes away: the same scope, run again (a queued job, or
+        // the rest of a running walk), leaves protected places alone.
+        guard.set_granted(false);
+        let (_, batches) = run(&sc, |wk, out| wk.full(out));
+        let s = summarize(&batches);
+        assert!(s.listings.contains_key(&w(&home)));
+        assert!(s.listings.contains_key(&w(&home.join("projects"))));
+        assert!(!s.listings.contains_key(&w(&home.join("Documents"))));
+        assert!(!s.listings.contains_key(&w(&home.join("Documents/secret"))));
+        assert_eq!(s.clears, [w(&home.join("Documents"))]);
+        // A rescan and the folder stamps skip them too.
+        let (res, batches) = run(&sc, |wk, out| {
+            wk.rescan(&[w(&home.join("Documents/secret"))], true, out)
+        });
+        assert_eq!(res, Ok(()));
+        assert!(summarize(&batches).listings.is_empty());
+        let mut stamped = Vec::new();
+        let (res, _) = run(&sc, |wk, _| {
+            wk.stamps(&mut |c| {
+                stamped.extend(c.into_iter().map(|d| d.path));
+                true
+            })
+        });
+        assert_eq!(res, Ok(()));
+        assert!(stamped.contains(&w(&home.join("projects"))));
+        assert!(
+            !stamped.iter().any(|p| p.contains("Documents")),
+            "{stamped:?}"
+        );
+    }
+
+    #[test]
+    fn a_root_that_leads_into_a_protected_place_is_not_opened() {
+        let (t, home) = mac_home();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        symlink(home.join("Documents"), base.join("shortcut")).unwrap();
+        let st = settings(&[], &[]);
+        // Built without protection: the root is kept.
+        let sc = scope(&[&base.join("shortcut")], vec![], &st);
+        let _guard = crate::tcc::force_policy_for_tests(&home, false);
+        let (_, batches) = run(&sc, |wk, out| wk.full(out));
+        assert!(summarize(&batches).listings.is_empty(), "{batches:?}");
+        let mut stamped = 0;
+        let (_, _) = run(&sc, |wk, _| {
+            wk.stamps(&mut |c| {
+                stamped += c.len();
+                true
+            })
+        });
+        assert_eq!(stamped, 0);
     }
 
     #[test]

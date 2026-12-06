@@ -635,25 +635,42 @@ xattr -d com.apple.quarantine ~/.local/bin/keepnet-agent
 
 (A binary downloaded with `curl` has no flag.)
 
-**Full Disk Access.** macOS blocks every program from reading Desktop,
-Documents, Downloads, iCloud Drive and some other folders until you grant it.
-Without the grant, those folders look empty or return "permission denied" in
-Keepnet. To grant it:
+**Full Disk Access.** macOS asks the person at the screen before a program may
+open Desktop, Documents, Downloads, iCloud Drive, file-provider folders (Dropbox,
+OneDrive and the like), other apps' data (`~/Library/Containers`, Mail, Messages,
+Safari, ...), and network or removable volumes under `/Volumes`. The agent runs in the background with nobody
+to answer, so **until Full Disk Access is granted it doesn't open those places at
+all**: it never makes macOS pop up a question. They are left out of the index
+(you still see the folders themselves in a listing of your home folder), and
+opening one in Keepnet fails with a message that says to grant the access. To
+grant it:
 
-1. Open **System Settings → Privacy & Security → Full Disk Access**.
+1. Open **System Settings → Privacy & Security → Full Disk Access** (from a
+   terminal:
+   `open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"`).
 2. Click **+**, press Cmd+Shift+G in the file picker, paste the full path of the
    `keepnet-agent` binary the LaunchAgent runs (`~/.local/bin/keepnet-agent` if you
    followed the steps above; `keepnet-agent install` prints the path), and click
    **Open**.
-3. Make sure the switch next to `keepnet-agent` is on, then restart the agent:
-   `launchctl kickstart -k gui/$(id -u)/keepnet.agent`.
+3. Make sure the switch next to `keepnet-agent` is on.
+
+You don't need to restart the agent: it looks again every minute, and once the
+grant is there it indexes those folders and opens them on request. (If it still
+hasn't noticed after a few minutes, `launchctl kickstart -k gui/$(id -u)/keepnet.agent`
+restarts it.) Taking the grant away again works the same way: within a minute
+the agent stops touching those places and clears them from the index.
+`install` never opens System Settings itself, since it often runs over SSH; it
+only prints these steps.
 
 Grant it to the binary the LaunchAgent runs. macOS ties the grant to the
 file, so **after an upgrade replaces the binary, grant it again** if the access
-stops working: remove the old entry, add the new file, and restart the agent.
+stops working: remove the old entry and add the new file.
 
 `keepnet-agent doctor` reports Full Disk Access as `full_disk_access`. The
-running agent records what it sees at startup, because a `doctor` run from
+running agent checks every minute by trying to open a few places that only Full
+Disk Access can open (the system privacy database, `~/Library/Safari`,
+`~/Library/Mail`, `~/Library/Messages`; macOS refuses those silently and never
+asks) and writes the answer where `doctor` reads it, because a `doctor` run from
 Terminal would otherwise report Terminal's own grant instead of the agent's.
 
 ### Windows
@@ -1033,15 +1050,15 @@ are stable:
 | --- | --- | --- |
 | `config` | the config file exists and parses | run `keepnet-agent join` (or pass `--config` to name the file) |
 | `config_permissions` | the config file is readable only by its owner, and so is its folder when the folder is named `keepnet` (the default layout and the container's) | run the `chmod`, `chown` or `icacls` command it prints |
-| `user` | the agent isn't running as root or Administrator (a warning if it is). On Linux it looks at the running agent's own process; when none is running it says it is describing `doctor`'s user instead | install and run it as an ordinary user |
+| `user` | the agent isn't running as root or Administrator (a warning if it is). It looks at the running agent's own process (its uid on Linux and macOS, its process token on Windows: the user, the integrity level and whether it is elevated), so running `doctor` from an elevated terminal doesn't matter while the agent itself is an ordinary user. When no agent is running, or it can't be queried (for example a service under another account and `doctor` not elevated), it says so and describes `doctor`'s own user instead | install and run it as an ordinary user |
 | `read_only_paths` | the read-only paths in the config exist | correct a typo, since a path that doesn't exist protects nothing |
 | `hub_dns` | the hub's name resolves | fix DNS or the VPN, or the URL in the config |
 | `hub_tcp` | a connection to the hub's port opens | firewall, wrong port, hub down, VPN not up |
 | `hub_tls` | the hub's certificate is trusted and covers the name | install the hub's CA or re-join with `--ca-cert`; check the certificate's name and dates, and this machine's clock |
 | `hub_auth` | the hub accepts the agent's credential, over a real WebSocket upgrade | re-enroll if the node was revoked; a 404 or a missing upgrade means a reverse proxy isn't forwarding `/api/agent/v1/connect` or isn't passing WebSockets |
 | `agent_status` | the running agent is connected (it reads the status file). An agent that shut down on purpose, or whose status file has gone stale, reads as not running | start or restart it and read its log; *rejected* means re-enroll (Admin → Add a node, then `keepnet-agent join` again); *incompatible* means update the agent or the hub |
-| `inotify` (Linux) | whether every folder the agent needs has a live watch | when the kernel's limit was hit, raise `fs.inotify.max_user_watches` (to the higher value it prints); when the agent's own cap was hit, raise `max_watches` under `[index]`; otherwise it points at folders the user can't read or network mounts |
-| `full_disk_access` (macOS) | the running agent can read protected folders | grant Full Disk Access to the binary |
+| `inotify` (Linux) | whether every folder the agent needs has a live watch | when the kernel's limit was hit, raise `fs.inotify.max_user_watches` (to the higher value it prints); when the agent's own cap was hit, raise `max_watches` under `[index]`; otherwise it points at network mounts and file systems that can't report changes. Folders the agent's user may not read (such as `/root`) have nothing to watch and are not counted |
+| `full_disk_access` (macOS) | whether the running agent has Full Disk Access. Without it the agent skips protected folders (Desktop, Documents, Downloads, iCloud Drive, other apps' data, network volumes) without asking, and browsing one says to grant it | grant Full Disk Access to the binary; the running agent notices within about a minute, with no restart needed |
 | `windows_startup` (Windows) | the startup task or the service is installed | run `keepnet-agent install` |
 
 The credential check opens the same WebSocket the agent does and closes it
@@ -1090,8 +1107,11 @@ detail; the default is `info`.
   name from `public_url` and hasn't expired.
 - **Some folders aren't live-updating (Linux).** The inotify watch limit; see
   [Linux](#linux-desktops-and-servers).
-- **Desktop, Documents or Downloads look empty (macOS).** Full Disk Access isn't
-  granted to the binary the LaunchAgent runs. See [macOS](#macos).
+- **Desktop, Documents, Downloads, iCloud Drive or a network volume are missing
+  from the index, or opening one says "Full Disk Access isn't granted" (macOS).**
+  Full Disk Access isn't granted to the binary the LaunchAgent runs, so the agent
+  keeps away from those places on purpose. Grant it (see [macOS](#macos)); the
+  agent notices within a minute and no restart is needed.
 - **The agent doesn't start after you log out (Linux).** A user unit stops with
   the last session unless lingering is on: `sudo loginctl enable-linger <user>`.
 - **Nothing starts on Windows.** Check `%LOCALAPPDATA%\keepnet\agent.log`

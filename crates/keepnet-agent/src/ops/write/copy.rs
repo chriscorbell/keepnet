@@ -92,7 +92,7 @@ pub(crate) fn transfer_with(
             if path::segments(&src_wire).any(names::is_internal_name) {
                 return Err(invalid("Keepnet's own files can't be copied"));
             }
-            match paths::resolve_current(&src_wire)? {
+            match paths::resolve_checked(&src_wire)? {
                 paths::Target::VirtualRoot => {
                     return Err(invalid("the drive list can't be copied"));
                 }
@@ -525,6 +525,7 @@ fn scan_tree(root: &Path, meta: &Metadata, work: &Work) -> Result<Scan, ErrorBod
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         work.check()?;
+        crate::tcc::check_native(&dir)?;
         let rd = fs::read_dir(&dir).map_err(|e| ioe(&e, &dir))?;
         for ent in rd {
             let ent = ent.map_err(|e| ioe(&e, &dir))?;
@@ -565,6 +566,7 @@ fn copy_entry(
         return copy_symlink(src, dst);
     }
     if ft.is_dir() {
+        crate::tcc::check_native(src)?;
         fs::create_dir(dst).map_err(|e| ioe(&e, dst))?;
         let rd = fs::read_dir(src).map_err(|e| ioe(&e, src))?;
         for ent in rd {

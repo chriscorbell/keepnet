@@ -73,6 +73,20 @@ pub fn resolve_current(wire: &str) -> Result<Target, ErrorBody> {
     resolve(Flavor::CURRENT, wire)
 }
 
+/// [`resolve_current`] for a request that will open the path: a path in a
+/// macOS-protected location (Desktop, iCloud Drive, volumes, ...) fails with
+/// `PermissionDenied` while Full Disk Access isn't detected, so the agent
+/// never makes macOS ask on screen (see [`crate::tcc`]). Everything that opens
+/// a path the hub named goes through this; the indexer, which judges
+/// protected locations by its scope, uses [`resolve_current`].
+pub fn resolve_checked(wire: &str) -> Result<Target, ErrorBody> {
+    let target = resolve_current(wire)?;
+    if let Target::Path { wire, .. } = &target {
+        crate::tcc::check_wire(wire)?;
+    }
+    Ok(target)
+}
+
 /// Maps a native absolute path (for example a mount point) to a wire path.
 pub fn native_to_wire(flavor: Flavor, native: &str) -> Option<String> {
     match flavor {

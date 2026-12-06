@@ -26,6 +26,8 @@
 //!   (read by `doctor` and `healthcheck`).
 //! - [`container`]: first-start enrollment from `KEEPNET_HUB_URL`/`KEEPNET_JOIN_TOKEN`.
 //! - [`private`], [`sysuser`]: owner-only files, and who the agent runs as.
+//! - [`tcc`]: macOS privacy-protected locations the agent keeps away from until Full Disk
+//!   Access is granted.
 
 pub mod config;
 pub mod connection;
@@ -43,6 +45,7 @@ pub mod private;
 pub mod readonly;
 pub mod status;
 pub mod sysuser;
+pub mod tcc;
 pub mod tls;
 
 pub use config::{AgentConfig, default_config_path};

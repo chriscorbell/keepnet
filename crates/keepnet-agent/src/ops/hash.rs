@@ -133,7 +133,7 @@ async fn handle_every(ctx: &Ctx, out: &Out, id: u64, req: HashRequest, every: Du
 /// The native path of a wire path naming a file or folder (not the virtual
 /// root).
 fn resolve(wire: &str) -> Result<(String, PathBuf), ErrorBody> {
-    match paths::resolve_current(wire)? {
+    match paths::resolve_checked(wire)? {
         Target::VirtualRoot => Err(ErrorBody::new(ErrorCode::IsADirectory, "is a folder: /")),
         Target::Path { wire, native } => Ok((wire, native)),
     }
@@ -620,6 +620,11 @@ fn walk_tree(root: &str, emit: &mut dyn FnMut(Vec<TreeEntry>) -> bool) -> Result
     let enter =
         |native: PathBuf, rel: String, mut entry: TreeEntry, stack: &mut Vec<Level>| -> TreeEntry {
             if entry.kind == EntryKind::Dir {
+                // A folder macOS would ask about is reported, not opened.
+                if let Err(e) = crate::tcc::check_native(&native) {
+                    entry.error = Some(e);
+                    return entry;
+                }
                 match list_children(&native) {
                     Ok(children) => stack.push(Level {
                         native,

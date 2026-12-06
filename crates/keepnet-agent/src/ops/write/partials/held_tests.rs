@@ -603,3 +603,60 @@ fn a_250_byte_name_is_recovered_under_a_name_that_fits() {
     assert!(found[0].len() <= 255);
     assert_eq!(fs::read(a.a.join(&found[0])).unwrap(), b"mine");
 }
+
+#[test]
+fn a_staged_item_in_a_protected_place_is_never_looked_at_until_the_grant() {
+    let a = area();
+    // The folder the item is staged in is a protected one (a Mac without
+    // Full Disk Access). Nothing is on disk: a look would find it gone and
+    // drop the entry, so a kept entry proves nothing was looked at.
+    let docs = a.b.join("Documents");
+    fs::create_dir(&docs).unwrap();
+    let staged = docs.join(STAGED);
+    let journal = a.open();
+    assert!(journal.record_held(
+        &staged,
+        &a.a.join("doc.txt"),
+        &docs.join("doc.txt"),
+        Shape::File
+    ));
+    drop(journal);
+    let policy = crate::tcc::force_policy_for_tests(&a.b, false);
+    let journal = a.open();
+    let guard = WriteGuard::with_case(&[], false).unwrap();
+    let counts = journal.recover_held(&guard);
+    assert_eq!((counts.kept, counts.dropped), (1, 0));
+    assert!(journal.contains(&staged));
+    // A later connect tries again, and still doesn't look.
+    let counts = journal.recover_held(&guard);
+    assert_eq!((counts.kept, counts.dropped), (1, 0));
+    // The grant arrives: the entry is looked at (and found gone).
+    policy.set_granted(true);
+    let counts = journal.recover_held(&guard);
+    assert_eq!((counts.kept, counts.dropped), (0, 1));
+    assert!(journal.is_empty());
+}
+
+#[test]
+fn an_item_is_never_put_back_into_a_protected_folder() {
+    let a = area();
+    let docs = a.b.join("Documents");
+    fs::create_dir(&docs).unwrap();
+    // Staged in an ordinary folder; its origin is in a protected one.
+    let journal = a.open();
+    assert!(journal.record_held(
+        &a.staged(),
+        &docs.join("doc.txt"),
+        &a.b.join("doc.txt"),
+        Shape::File
+    ));
+    drop(journal);
+    fs::write(a.staged(), b"mine").unwrap();
+    let _policy = crate::tcc::force_policy_for_tests(&a.b, false);
+    let (journal, counts) = a.restart(&[]);
+    // Not given back to the protected origin: finished at the destination.
+    assert_eq!(counts.to_dest, 1);
+    assert!(!docs.join("doc.txt").exists());
+    assert_eq!(fs::read(a.b.join("doc.txt")).unwrap(), b"mine");
+    assert!(journal.is_empty());
+}

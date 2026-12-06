@@ -116,6 +116,14 @@ pub fn filter_disks(
 
 /// Reads the OS's mounted volumes. Blocking: call from `spawn_blocking`.
 pub fn collect_blocking() -> Vec<Volume> {
+    // Without Full Disk Access, asking macOS about a network or removable
+    // volume's capacity can make it ask on screen: read the mount table only.
+    #[cfg(target_os = "macos")]
+    if crate::tcc::Policy::current().enforcing() {
+        return filter_disks(Flavor::CURRENT, mount_table_disks(), |m| {
+            std::path::Path::new(m).is_dir()
+        });
+    }
     let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else {
         return Vec::new();
     };
@@ -132,6 +140,93 @@ pub fn collect_blocking() -> Vec<Volume> {
         })
         .collect();
     filter_disks(Flavor::CURRENT, raw, |m| std::path::Path::new(m).is_dir())
+}
+
+/// The mounted filesystems as the kernel's mount table lists them (macOS),
+/// without touching any mount point. Names are the mount point's last
+/// segment; whether a disk is removable isn't known from here.
+#[cfg(target_os = "macos")]
+pub(crate) fn mount_table() -> Vec<RawDisk> {
+    let entries = mount_entries();
+    let text = |raw: &[libc::c_char]| {
+        let bytes: Vec<u8> = raw
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    entries
+        .iter()
+        .map(|e| {
+            let mount_point = text(&e.f_mntonname);
+            let block = u64::from(e.f_bsize);
+            RawDisk {
+                name: mount_point
+                    .rsplit('/')
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string(),
+                fs_type: text(&e.f_fstypename),
+                total: e.f_blocks.saturating_mul(block),
+                available: e.f_bavail.saturating_mul(block),
+                removable: false,
+                read_only: e.f_flags & (libc::MNT_RDONLY as u32) != 0,
+                mount_point,
+            }
+        })
+        .collect()
+}
+
+/// The kernel's mount table, copied into a buffer of our own with
+/// `getfsstat` (`getmntinfo` hands out a process-global buffer that another
+/// thread's call can free under the reader). Without waiting on any mount.
+#[cfg(target_os = "macos")]
+fn mount_entries() -> Vec<libc::statfs> {
+    let entry_size = std::mem::size_of::<libc::statfs>();
+    // SAFETY: with a null buffer `getfsstat` only returns how many entries
+    // the table holds; it writes nothing.
+    let mut wanted = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    let mut found = Vec::new();
+    // A mount can appear between the two calls: ask again with more room
+    // while the buffer came back full.
+    for _ in 0..4 {
+        let room = usize::try_from(wanted).unwrap_or(0) + 8;
+        let Ok(bytes) = libc::c_int::try_from(room * entry_size) else {
+            break;
+        };
+        if wanted <= 0 {
+            break;
+        }
+        // SAFETY: `statfs` is a plain C struct of integers and byte arrays,
+        // so all-zero is a valid value.
+        let mut buf: Vec<libc::statfs> = (0..room).map(|_| unsafe { std::mem::zeroed() }).collect();
+        // SAFETY: `buf` owns `room` initialized `statfs` entries, which is
+        // exactly `bytes` bytes; `getfsstat` writes at most that many and
+        // returns how many entries it filled in.
+        let got = unsafe { libc::getfsstat(buf.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+        let Ok(got) = usize::try_from(got) else {
+            break;
+        };
+        buf.truncate(got);
+        found = buf;
+        if got < room {
+            break;
+        }
+        wanted = libc::c_int::try_from(got).unwrap_or(libc::c_int::MAX);
+    }
+    found
+}
+
+/// [`mount_table`] without the volumes in protected locations (under
+/// `/Volumes`), for use while Full Disk Access isn't there.
+#[cfg(target_os = "macos")]
+fn mount_table_disks() -> Vec<RawDisk> {
+    let policy = crate::tcc::Policy::current();
+    mount_table()
+        .into_iter()
+        .filter(|d| policy.blocked(&d.mount_point).is_none())
+        .collect()
 }
 
 /// Async wrapper around [`collect_blocking`]. At most one scan runs at a time
@@ -413,6 +508,32 @@ mod tests {
             assert!(vol.mount_point.starts_with('/'));
             assert!(vol.used_bytes <= vol.total_bytes);
             assert_eq!(vol.used_bytes + vol.free_bytes, vol.total_bytes);
+        }
+    }
+
+    /// Runs on a Mac (CI): without Full Disk Access the list comes from the
+    /// kernel's mount table and holds nothing under `/Volumes`; with it, the
+    /// list is the usual one. Either way the boot volume is there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_a_mac_the_volume_list_keeps_away_from_protected_volumes() {
+        let enforcing = crate::tcc::Policy::current().enforcing();
+        let volumes = collect_blocking();
+        assert!(volumes.iter().any(|v| v.mount_point == "/"), "{volumes:?}");
+        if enforcing {
+            assert!(
+                volumes
+                    .iter()
+                    .all(|v| !v.mount_point.starts_with("/Volumes/")),
+                "{volumes:?}"
+            );
+            let table = mount_table_disks();
+            assert!(table.iter().any(|d| d.mount_point == "/" && d.total > 0));
+            assert!(
+                table
+                    .iter()
+                    .all(|d| !d.mount_point.starts_with("/Volumes/"))
+            );
         }
     }
 }

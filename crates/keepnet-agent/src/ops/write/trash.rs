@@ -478,8 +478,13 @@ fn entry_folder(ctx: &WriteCtx, id: &str) -> Result<PathBuf, ErrorBody> {
 /// trash: a configured root, or (unless `roots_only`) the home folder or a
 /// volume root.
 fn is_trash_place(ctx: &WriteCtx, place: &Path) -> bool {
+    // A configured root in a place macOS would ask about is compared as
+    // written: resolving it would open that place.
     let same = |a: &Path, b: &Path| {
-        a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+        a == b
+            || (crate::tcc::blocked_native(a).is_none()
+                && crate::tcc::blocked_native(b).is_none()
+                && matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y))
     };
     if ctx.trash.roots.iter().any(|r| same(r, place)) {
         return true;
@@ -530,6 +535,10 @@ fn trash_dirs(ctx: &WriteCtx) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for place in places {
+        // A place macOS would ask about isn't looked into.
+        if crate::tcc::blocked_native(&place).is_some() {
+            continue;
+        }
         let dir = place.join(names::TRASH_DIR_NAME);
         if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
             continue;
@@ -570,8 +579,18 @@ fn locate(ctx: &WriteCtx, native: &Path, wire: &str) -> Result<PathBuf, ErrorBod
     } else {
         volume_root_of(parent)
     };
-    let places = candidate_places(&ctx.trash, native, item_dev, volume_root.as_deref(), dev_of);
+    // A place macOS would ask about isn't a candidate (not even to look at).
+    let places = candidate_places(&ctx.trash, native, item_dev, volume_root.as_deref(), |p| {
+        if crate::tcc::blocked_native(p).is_some() {
+            None
+        } else {
+            dev_of(p)
+        }
+    });
     for place in places {
+        if crate::tcc::blocked_native(&place).is_some() {
+            continue;
+        }
         if let Some(dir) = ensure_trash_dir(ctx, &place) {
             return Ok(dir);
         }
@@ -835,6 +854,24 @@ mod tests {
 
     fn w(p: &Path) -> String {
         wire_of(p).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trash_root_in_a_protected_place_is_compared_as_written() {
+        let a = area();
+        let home = a.root.join("home");
+        fs::create_dir_all(home.join("Documents")).unwrap();
+        // A configured trash root that is a link, inside Documents.
+        let link = home.join("Documents/root");
+        std::os::unix::fs::symlink(&a.data, &link).unwrap();
+        let mut ctx = ctx_for(&a, &[]);
+        ctx.trash.roots = vec![link];
+        let policy = crate::tcc::force_policy_for_tests(&home, false);
+        // Resolving the root would open Documents: not the same place.
+        assert!(!is_trash_place(&ctx, &a.data));
+        policy.set_granted(true);
+        assert!(is_trash_place(&ctx, &a.data));
     }
 
     fn work() -> Work {

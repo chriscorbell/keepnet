@@ -25,6 +25,12 @@ pub fn build_entry(name: &str, wire: &str, native: &Path, meta: &Metadata) -> Fi
         entry.link_target = std::fs::read_link(native)
             .ok()
             .map(|t| t.to_string_lossy().into_owned());
+        if crate::tcc::blocked_native(native).is_some() {
+            // Leads into a place macOS would ask about: not looked at.
+            entry.unreadable = true;
+            entry.mtime_ms = mtime_ms(meta);
+            return entry;
+        }
         match std::fs::metadata(native) {
             Ok(target) => described = target,
             Err(e) => {
@@ -53,9 +59,14 @@ pub fn build_entry(name: &str, wire: &str, native: &Path, meta: &Metadata) -> Fi
 pub fn index_entry(name: &str, native: &Path, meta: &Metadata) -> IndexEntry {
     let hidden = is_hidden(name, meta);
     let (described, symlink) = if meta.file_type().is_symlink() {
-        match std::fs::metadata(native) {
-            Ok(target) => (target, true),
-            Err(_) => {
+        let target = if crate::tcc::blocked_native(native).is_some() {
+            None
+        } else {
+            std::fs::metadata(native).ok()
+        };
+        match target {
+            Some(target) => (target, true),
+            None => {
                 return IndexEntry {
                     name: name.to_string(),
                     kind: EntryKind::Other,
@@ -157,8 +168,9 @@ fn entry_from_metadata(
 
 /// `Stat`: one entry, following symlinks.
 pub async fn stat(wire: String) -> Result<FileEntry, ErrorBody> {
-    let target = paths::resolve_current(&wire)?;
-    tokio::task::spawn_blocking(move || stat_blocking(&target))
+    // The protected-place check looks at links on disk, which can hang on a
+    // dead network mount: it runs on the blocking pool with the rest.
+    tokio::task::spawn_blocking(move || stat_blocking(&paths::resolve_checked(&wire)?))
         .await
         .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("stat task failed: {e}")))?
 }
@@ -177,15 +189,16 @@ fn stat_blocking(target: &Target) -> Result<FileEntry, ErrorBody> {
 /// `tx`. An empty folder yields one empty chunk. Dropping the receiver stops
 /// the walk.
 pub async fn list_dir(wire: String, tx: mpsc::Sender<Result<Vec<FileEntry>, ErrorBody>>) {
-    let target = match paths::resolve_current(&wire) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = tx.send(Err(e)).await;
-            return;
-        }
-    };
     let tx2 = tx.clone();
-    let joined = tokio::task::spawn_blocking(move || list_blocking(&target, &tx2)).await;
+    // The protected-place check looks at links on disk, which can hang on a
+    // dead network mount: it runs on the blocking pool with the listing.
+    let joined = tokio::task::spawn_blocking(move || match paths::resolve_checked(&wire) {
+        Ok(target) => list_blocking(&target, &tx2),
+        Err(e) => {
+            let _ = tx2.blocking_send(Err(e));
+        }
+    })
+    .await;
     if let Err(e) = joined {
         let _ = tx
             .send(Err(ErrorBody::new(
