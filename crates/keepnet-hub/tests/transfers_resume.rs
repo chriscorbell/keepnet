@@ -339,7 +339,7 @@ async fn a_mismatch_in_one_file_of_a_folder_fails_only_that_file() {
     let bad = it.failures[0].rel.clone();
     assert_eq!(code_of(&it.failures[0].error), "hash_mismatch", "{it:?}");
     assert!(
-        want.get(&format!("{bad}")).is_some_and(|n| n.len > 0),
+        want.get(&bad).is_some_and(|n| n.len > 0),
         "{bad:?} is one of the files"
     );
     assert_eq!(
