@@ -211,7 +211,7 @@ test.describe("the right-click menu", () => {
     const target = row(page, ABOUT).locator("a.entry-name");
     await target.click({ button: "right" });
     await expect(menu(page, "about.txt")).toBeVisible();
-    expect(await labels(page, "about.txt")).toEqual(["Open", "Quick look", "Download", "Select", "Rename", "Copy to…", "Move to…", "Move to trash"]);
+    expect(await labels(page, "about.txt")).toEqual(["Open", "Quick look", "Download", "Select", "Star", "Rename", "Copy to…", "Move to…", "Move to trash"]);
     await expect(row(page, ABOUT)).toHaveAttribute("aria-selected", "true");
     await expect(row(page, REPORTS)).toHaveAttribute("aria-selected", "false");
 
@@ -244,7 +244,7 @@ test.describe("the right-click menu", () => {
     await row(page, NOTES).locator(".cell-size").click({ modifiers: ["ControlOrMeta"] });
     await row(page, NOTES).locator("a.entry-name").click({ button: "right" });
     await expect(menu(page, "2 items")).toBeVisible();
-    expect(await labels(page, "2 items")).toEqual(["Download as zip", "Copy to…", "Move to…", "Move to trash"]);
+    expect(await labels(page, "2 items")).toEqual(["Download as zip", "Add to Starred", "Copy to…", "Move to…", "Move to trash"]);
     await expect(page.getByTestId("item-count")).toContainText("2 of");
     const downloading = page.waitForEvent("download");
     await menu(page, "2 items").getByRole("menuitem", { name: "Download as zip", exact: true }).click();
