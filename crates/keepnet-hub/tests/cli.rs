@@ -143,6 +143,11 @@ async fn cli_token_enrolls_a_real_agent_once() {
     for key in ["os", "arch", "hostname", "agent_version"] {
         assert!(n[key].is_string(), "{key}");
     }
+    // The places fields are always there (null or a list).
+    for key in ["home_path", "start_path"] {
+        assert!(n[key].is_null() || n[key].is_string(), "{key}: {}", n[key]);
+    }
+    assert!(n["places"].is_array(), "{}", n["places"]);
     let id = n["id"].as_str().unwrap().to_string();
 
     let out = cli(hub.data.path(), &["node", "list"]).await;

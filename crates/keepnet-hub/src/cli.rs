@@ -8,6 +8,7 @@ use crate::nodes::{self, JOIN_TOKEN_TTL_MS, NewJoinToken, NodeRow};
 use crate::util::now_ms;
 use anyhow::{Context, Result, anyhow, bail};
 use keepnet_proto::ErrorCode;
+use keepnet_proto::fs::Place;
 use serde::{Deserialize, Serialize};
 
 /// Audit actor for everything done from the command line.
@@ -100,6 +101,15 @@ pub struct NodeStatus {
     pub hostname: String,
     pub agent_version: String,
     pub enrolled_at_ms: i64,
+    /// Wire path of the agent user's home folder, as the agent last
+    /// reported it; null when it has none (or never connected).
+    pub home_path: Option<String>,
+    /// Wire path the UI opens the node at (the agent config's `start_path`);
+    /// null when not set.
+    pub start_path: Option<String>,
+    /// The sidebar shortcuts the agent last reported (home, the well-known
+    /// user folders, the config's `places`).
+    pub places: Vec<Place>,
 }
 
 impl NodeStatus {
@@ -121,6 +131,9 @@ impl NodeStatus {
             hostname: row.hostname.clone(),
             agent_version: row.agent_version.clone(),
             enrolled_at_ms: row.enrolled_at,
+            home_path: row.home_path.clone(),
+            start_path: row.start_path.clone(),
+            places: serde_json::from_str(&row.places_json).unwrap_or_default(),
         }
     }
 }
@@ -318,6 +331,30 @@ mod tests {
     }
 
     #[test]
+    fn the_json_has_the_places() {
+        let mut r = row("node-a", Some(1), None);
+        r.home_path = Some("/home/alice".into());
+        r.start_path = Some("/srv/data".into());
+        r.places_json =
+            r#"[{"name":"Home","path":"/home/alice","kind":"home"},{"name":"Media","path":"/srv/data/media","kind":"custom"}]"#
+                .into();
+        let s = NodeStatus::from_row(&r, 1);
+        let raw: serde_json::Value = serde_json::from_str(&render_json(&[s]).unwrap()).unwrap();
+        assert_eq!(raw[0]["home_path"], "/home/alice");
+        assert_eq!(raw[0]["start_path"], "/srv/data");
+        assert_eq!(
+            raw[0]["places"],
+            serde_json::json!([
+                {"name": "Home", "path": "/home/alice", "kind": "home"},
+                {"name": "Media", "path": "/srv/data/media", "kind": "custom"},
+            ])
+        );
+        // A stored list that doesn't parse is shown as no places.
+        r.places_json = "not json".into();
+        assert!(NodeStatus::from_row(&r, 1).places.is_empty());
+    }
+
+    #[test]
     fn table_and_json() {
         let now = 1_800_000_000_000;
         let nodes = vec![
@@ -342,6 +379,9 @@ mod tests {
 
         let json: Vec<NodeStatus> = serde_json::from_str(&render_json(&nodes).unwrap()).unwrap();
         assert_eq!(json, nodes);
+        let raw: serde_json::Value = serde_json::from_str(&render_json(&nodes).unwrap()).unwrap();
+        assert!(raw[0]["home_path"].is_null() && raw[0]["start_path"].is_null());
+        assert_eq!(raw[0]["places"], serde_json::json!([]));
         assert_eq!(render_json(&[]).unwrap(), "[]");
         assert_eq!(render_table(&[], now).lines().count(), 1, "header only");
     }

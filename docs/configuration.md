@@ -140,7 +140,9 @@ same as the web UI. The Activity page records it as done by `cli`.
 `node list` prints a table of name, id, status, OS and agent version, or with
 `--json` an array of objects with `id`, `name`, `online`, `revoked`,
 `last_seen_ms` (null if the node never connected), `os`, `arch`, `hostname`,
-`agent_version` and `enrolled_at_ms`. A node is `online` when it isn't revoked
+`agent_version`, `enrolled_at_ms`, and what the agent last reported for the
+sidebar: `home_path` and `start_path` (wire paths, or null) and `places` (a list
+of `{name, path, kind}`). A node is `online` when it isn't revoked
 and the hub saw it in the last 150 seconds (a connected agent is recorded every
 60 seconds), so this comes from the database: it works with the hub stopped, and
 a node that just disconnected can still show as online for a couple of minutes.
