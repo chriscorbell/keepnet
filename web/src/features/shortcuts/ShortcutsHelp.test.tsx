@@ -67,6 +67,54 @@ describe('ShortcutsHelp', () => {
     expect(screen.queryByTestId('shortcuts-dialog')).toBeNull()
   })
 
+  it('opens on Ctrl+Shift+/ (layouts where / needs Shift)', async () => {
+    render(<ShortcutsHelp />)
+    act(() => void press(document.body, { key: '/', ctrlKey: true, shiftKey: true }))
+    expect(await screen.findByTestId('shortcuts-dialog')).toBeTruthy()
+  })
+
+  it('wins over a bubbling handler that took the key first, whatever order they were added in', async () => {
+    // A stand-in for the folder view's type-to-select: it registers before the help does, takes
+    // every printable key, and stands down only for a key somebody already handled.
+    const taken: string[] = []
+    const typeToSelect = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
+      taken.push(e.key)
+      e.preventDefault()
+    }
+    window.addEventListener('keydown', typeToSelect)
+    try {
+      render(<ShortcutsHelp />)
+      act(() => void press(document.body, { key: '?', shiftKey: true }))
+      expect(await screen.findByTestId('shortcuts-dialog')).toBeTruthy()
+      expect(taken).toEqual([])
+    } finally {
+      window.removeEventListener('keydown', typeToSelect)
+    }
+  })
+
+  it('leaves the key to the other handler while typing, and for ordinary letters', () => {
+    const taken: string[] = []
+    const typeToSelect = (e: KeyboardEvent) => {
+      if (!e.defaultPrevented) taken.push(e.key)
+    }
+    window.addEventListener('keydown', typeToSelect)
+    try {
+      render(
+        <>
+          <ShortcutsHelp />
+          <input aria-label="name" />
+        </>,
+      )
+      act(() => void press(screen.getByLabelText('name'), { key: '?', shiftKey: true }))
+      act(() => void press(document.body, { key: 'a' }))
+      expect(screen.queryByTestId('shortcuts-dialog')).toBeNull()
+      expect(taken).toEqual(['?', 'a'])
+    } finally {
+      window.removeEventListener('keydown', typeToSelect)
+    }
+  })
+
   it('opens from openShortcutsHelp()', async () => {
     render(<ShortcutsHelp />)
     act(() => openShortcutsHelp())

@@ -105,6 +105,45 @@ describe('useDropTarget with files from the desktop', () => {
     expect(screen.getByTestId('hovering').textContent).toBe('false')
   })
 
+  it('keeps the highlight steady while the pointer moves between children, whatever relatedTarget says', () => {
+    mount({ node: 'node-a', dir: '/srv/data' })
+    const row = screen.getByTestId('row')
+    const child = screen.getByTestId('row-child')
+    const dataTransfer = { ...files }
+    fireEvent.dragEnter(row, { dataTransfer })
+    // Into the child, then out of the row element with no relatedTarget (as some browsers report it).
+    fireEvent.dragEnter(child, { dataTransfer })
+    fireEvent.dragLeave(row, { dataTransfer, relatedTarget: null })
+    expect(row.className).toContain('is-drop-valid')
+    expect(screen.getByTestId('hovering').textContent).toBe('true')
+    // Out of the child and the row for real: the last leave clears it.
+    fireEvent.dragLeave(child, { dataTransfer, relatedTarget: null })
+    expect(row.className).not.toContain('is-drop')
+    expect(screen.getByTestId('hovering').textContent).toBe('false')
+  })
+
+  it('clears at once when a leave names a target outside the row', () => {
+    mount({ node: 'node-a', dir: '/srv/data' })
+    const row = screen.getByTestId('row')
+    const dataTransfer = { ...files }
+    fireEvent.dragEnter(row, { dataTransfer })
+    fireEvent.dragEnter(screen.getByTestId('row-child'), { dataTransfer })
+    const leave = new Event('dragleave', { bubbles: true, cancelable: true })
+    Object.defineProperty(leave, 'dataTransfer', { value: dataTransfer })
+    Object.defineProperty(leave, 'relatedTarget', { value: document.body })
+    act(() => void row.dispatchEvent(leave))
+    expect(row.className).not.toContain('is-drop')
+  })
+
+  it('forgets every hovered target, and what they show, when the drag ends without a leave', () => {
+    mount({ node: 'node-a', dir: '/srv/data' })
+    fireEvent.dragEnter(screen.getByTestId('row'), { dataTransfer: { ...files } })
+    expect(screen.getByTestId('hovering').textContent).toBe('true')
+    act(() => resetFileHover())
+    expect(screen.getByTestId('hovering').textContent).toBe('false')
+    expect(screen.getByTestId('row').className).not.toContain('is-drop')
+  })
+
   it('does nothing for text drags, and leaves Keepnet items to the move and copy rules', () => {
     mount({ node: 'node-a', dir: '/srv/data' })
     fireEvent.dragOver(screen.getByTestId('row'), { dataTransfer: { types: ['text/plain'], dropEffect: 'none' } })

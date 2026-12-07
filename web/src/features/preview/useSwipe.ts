@@ -94,7 +94,12 @@ export function useSwipe(options: Options): void {
 
     const card = () => latest.current.card.current
 
+    // Bumped by every write of the follow or exit styles. A snap-back clears its styles when it is
+    // done, but only if nothing wrote styles since: a swipe that began during it owns them now.
+    let generation = 0
+
     const style = (transform: string, opacity: number, ms: number, rootOpacity?: number) => {
+      generation++
       const el = card()
       if (el) {
         el.style.transition = ms > 0 ? `transform ${ms}ms var(--ease), opacity ${ms}ms var(--ease)` : 'none'
@@ -120,8 +125,9 @@ export function useSwipe(options: Options): void {
     }
     const settle = async () => {
       style('translate3d(0,0,0)', 1, SNAP_MS, 1)
+      const mine = generation
       await wait(SNAP_MS)
-      if (alive) clear()
+      if (alive && generation === mine) clear()
     }
 
     const run = async (outcome: Exclude<SwipeOutcome, 'snap'>) => {

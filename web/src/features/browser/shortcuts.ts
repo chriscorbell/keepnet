@@ -90,7 +90,7 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     group: 'navigation',
     scope: 'help',
     description: 'Show keyboard shortcuts',
-    combos: [{ key: '?', shift: 'any' }, { key: '/', mod: 'any' }],
+    combos: [{ key: '?', shift: 'any' }, { key: '/', mod: 'any', shift: 'any' }],
   },
 
   // Selection

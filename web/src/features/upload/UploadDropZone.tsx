@@ -42,10 +42,14 @@ export function UploadDropZone({ target }: { target: UploadTarget | null }) {
       setDragging(false)
       resetFileHover()
     }
+    // Entering and leaving are counted on every page, target or not: the drag is over when the count
+    // is back to 0, and whatever a folder row or place was still showing for it goes with it (a
+    // cancelled drag may never tell the row it left).
     const enter = (e: DragEvent) => {
-      if (!isFileDrag(e.dataTransfer) || !hasTarget()) return
-      e.preventDefault()
+      if (!isFileDrag(e.dataTransfer)) return
       depth++
+      if (!hasTarget()) return
+      e.preventDefault()
       setDragging(true)
     }
     const over = (e: DragEvent) => {
@@ -54,9 +58,9 @@ export function UploadDropZone({ target }: { target: UploadTarget | null }) {
       if (e.dataTransfer) e.dataTransfer.dropEffect = accepting() ? 'copy' : 'none'
     }
     const leave = (e: DragEvent) => {
-      if (!isFileDrag(e.dataTransfer) || !hasTarget()) return
+      if (!isFileDrag(e.dataTransfer)) return
       depth = Math.max(0, depth - 1)
-      if (depth === 0) setDragging(false)
+      if (depth === 0) reset()
     }
     const drop = (e: DragEvent) => {
       if (!isFileDrag(e.dataTransfer)) return

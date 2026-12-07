@@ -59,17 +59,41 @@ const fileHoverListeners = new Set<() => void>()
 function notifyFileHover(): void {
   for (const l of [...fileHoverListeners]) l()
 }
-function setFileHover(by: object, on: boolean): void {
+/** A drop target reports (or withdraws) that a desktop file drag hovers it. */
+export function setFileHover(by: object, on: boolean): void {
   if (hoveredByFileDrag.has(by) === on) return
   if (on) hoveredByFileDrag.add(by)
   else hoveredByFileDrag.delete(by)
   notifyFileHover()
 }
-/** Forgets every hovered target (the drag ended). */
+/**
+ * Forgets every hovered target (the desktop drag ended, was cancelled, or left the window): the
+ * set the page-wide overlay reads, and what each target itself shows (highlight and chip), for
+ * browsers that don't fire a `dragleave` on the target when a drag is cancelled.
+ */
 export function resetFileHover(): void {
-  if (hoveredByFileDrag.size === 0) return
+  const hovered = hoveredByFileDrag.size > 0
   hoveredByFileDrag.clear()
-  notifyFileHover()
+  if (hovered) {
+    resetDropChip()
+    for (const l of [...endListeners]) l()
+    notifyFileHover()
+  }
+}
+
+/**
+ * How deep a drag is inside an element, counting enters and leaves of the element and its
+ * descendants. Moving between two children fires "enter" on the new one before "leave" on the old
+ * one, so the count never touches 0 while the pointer stays inside. A leave whose `relatedTarget`
+ * is known to be outside the element ends it outright (so a missed leave can't leave it stuck);
+ * one with a null `relatedTarget` (some browsers) is left to the count.
+ */
+export function nextDragDepth(depth: number, event: 'enter' | 'over' | 'leave', into: 'inside' | 'outside' | 'unknown' = 'unknown'): number {
+  if (event === 'enter') return depth + 1
+  // A dragover with no enter before it (the count was reset) means the pointer is inside.
+  if (event === 'over') return Math.max(depth, 1)
+  if (into === 'outside') return 0
+  return Math.max(0, depth - 1)
 }
 /** True while a desktop file drag hovers a specific drop target (a folder, a place, a machine). */
 export function useFileDragOnTarget(): boolean {
@@ -201,10 +225,14 @@ export function useDropTarget(target: DropTarget | null): {
   const notices = useNotices()
   const [view, setView] = useState<View>(IDLE)
   const chipOwner = useRef({})
+  const depth = useRef(0)
 
   // A drag that ends somewhere else (Escape, dropped elsewhere) leaves no highlight behind.
   useEffect(() => {
-    const reset = () => setView(IDLE)
+    const reset = () => {
+      depth.current = 0
+      setView(IDLE)
+    }
     const by = chipOwner.current
     endListeners.add(reset)
     return () => {
@@ -248,6 +276,7 @@ export function useDropTarget(target: DropTarget | null): {
   const over = (e: DragEvent) => {
     const files = isFileDrag(e.dataTransfer)
     if (!files && !isInternalDrag(e.dataTransfer)) return
+    depth.current = nextDragDepth(depth.current, e.type === 'dragenter' ? 'enter' : 'over')
     const decision = files ? fileDecision() : decideDrop(facts(e))
     if (decision.state === 'idle') {
       show(IDLE)
@@ -276,14 +305,20 @@ export function useDropTarget(target: DropTarget | null): {
   }
 
   const leave = (e: DragEvent) => {
+    if (!isFileDrag(e.dataTransfer) && !isInternalDrag(e.dataTransfer)) return
+    // The count, not `relatedTarget`: some browsers leave it null on every leave, which would clear
+    // the highlight each time the pointer crosses from one child of the row to another.
     const into = e.relatedTarget
-    if (into instanceof Node && e.currentTarget.contains(into)) return
+    const where = into instanceof Node ? (e.currentTarget.contains(into) ? 'inside' : 'outside') : 'unknown'
+    depth.current = nextDragDepth(depth.current, 'leave', where)
+    if (depth.current > 0) return
     show(IDLE)
     hideDropChip(chipOwner.current)
     setFileHover(chipOwner.current, false)
   }
 
   const drop = (e: DragEvent) => {
+    depth.current = 0
     if (isFileDrag(e.dataTransfer)) {
       const decision = fileDecision()
       show(IDLE)

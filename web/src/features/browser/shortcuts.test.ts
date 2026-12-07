@@ -167,6 +167,21 @@ describe('the shortcut table', () => {
     expect(helpShortcut(k('?', { altKey: true }), false)).toBe(false)
   })
 
+  it('opens help on Cmd/Ctrl+Shift+/ too, for layouts where / needs Shift (German, Nordic: Ctrl+Shift+7)', () => {
+    expect(helpShortcut(k('/', { ctrlKey: true, shiftKey: true }), false)).toBe(true)
+    expect(helpShortcut(k('/', { metaKey: true, shiftKey: true }), true)).toBe(true)
+    // Alt still disqualifies it, and Shift alone is not enough.
+    expect(helpShortcut(k('/', { ctrlKey: true, shiftKey: true, altKey: true }), false)).toBe(false)
+    expect(helpShortcut(k('/', { shiftKey: true }), false)).toBe(false)
+  })
+
+  it('leaves every other shortcut alone: Shift stays exact where the table says so', () => {
+    expect(fileShortcut(k('s', { shiftKey: true }), false)).toBeNull()
+    expect(searchShortcut(k('k', { ctrlKey: true, shiftKey: true }), false)).toBe(false)
+    expect(browserShortcut(k('g', { ctrlKey: true }), false)).toBeNull()
+    expect(helpShortcut(k('k', { ctrlKey: true, shiftKey: true }), false)).toBe(false)
+  })
+
   it('keeps the viewer keys as they were: Escape closes with any modifier, Space and arrows only plain', () => {
     expect(viewerShortcut(k('Escape'), false)).toBe('close')
     expect(viewerShortcut(k('Escape', { shiftKey: true }), false)).toBe('close')

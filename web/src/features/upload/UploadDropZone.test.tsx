@@ -3,6 +3,7 @@ import { useEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TransferProvider, useTransfers } from '../transfers/TransferProvider'
 import type { TransferStore } from '../transfers/types'
+import { setFileHover, useFileDragOnTarget } from '../fileops/dnd'
 import { UploadDropZone, type UploadTarget } from './UploadDropZone'
 
 let store!: TransferStore
@@ -55,6 +56,34 @@ describe('UploadDropZone', () => {
     expect(screen.getByTestId('drop-overlay')).toBeTruthy()
     drag('dragleave', ['Files'])
     expect(screen.queryByTestId('drop-overlay')).toBeNull()
+  })
+
+  it('hides the overlay under a hovered target, and forgets that hover when the drag leaves the page without the target hearing', () => {
+    const hovering = vi.fn()
+    function Probe() {
+      const on = useFileDragOnTarget()
+      useEffect(() => hovering(on), [on])
+      return null
+    }
+    render(
+      <TransferProvider>
+        <Grab />
+        <UploadDropZone target={target} />
+        <Probe />
+      </TransferProvider>,
+    )
+    const owner = {}
+    drag('dragenter', ['Files'])
+    // A folder row takes the hover (it would also be highlighted) and hides the page overlay.
+    act(() => setFileHover(owner, true))
+    expect(screen.queryByTestId('drop-overlay')).toBeNull()
+    expect(hovering).toHaveBeenLastCalledWith(true)
+    // Escape during the drag: the window sees the last leave, the row never does.
+    drag('dragleave', ['Files'])
+    expect(hovering).toHaveBeenLastCalledWith(false)
+    // The next drag shows the page overlay again.
+    drag('dragenter', ['Files'])
+    expect(screen.getByTestId('drop-overlay')).toBeTruthy()
   })
 
   it('ends the drag, and starts no upload, when a drop target inside the page takes the drop', () => {

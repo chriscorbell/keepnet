@@ -10,6 +10,7 @@ import {
   isCopyModifier,
   isMoveModifier,
   isInternalDrag,
+  nextDragDepth,
   startInternalDrag,
   type DropFacts,
 } from './dnd'
@@ -164,5 +165,29 @@ describe('desktop file drags', () => {
 
   it('has no opinion without a target', () => {
     expect(decideFileDrop({ target: null, targetBlock: null })).toEqual({ state: 'idle' })
+  })
+})
+
+describe('nextDragDepth', () => {
+  it('stays above 0 while the pointer moves between children, even when leaves report no relatedTarget', () => {
+    let d = nextDragDepth(0, 'enter') // into the row
+    d = nextDragDepth(d, 'enter') // into its icon
+    d = nextDragDepth(d, 'leave') // out of the row element itself, relatedTarget null
+    expect(d).toBe(1)
+    d = nextDragDepth(d, 'enter') // into the name
+    d = nextDragDepth(d, 'leave') // out of the icon
+    expect(d).toBe(1)
+    expect(nextDragDepth(d, 'leave')).toBe(0) // out of the row
+  })
+
+  it('ends outright when a leave says where it went and that is outside', () => {
+    expect(nextDragDepth(3, 'leave', 'outside')).toBe(0)
+    expect(nextDragDepth(3, 'leave', 'inside')).toBe(2)
+  })
+
+  it('never goes negative, and a dragover with no enter before it counts as inside', () => {
+    expect(nextDragDepth(0, 'leave')).toBe(0)
+    expect(nextDragDepth(0, 'over')).toBe(1)
+    expect(nextDragDepth(2, 'over')).toBe(2)
   })
 })

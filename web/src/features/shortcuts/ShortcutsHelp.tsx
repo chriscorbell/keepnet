@@ -38,10 +38,13 @@ export function ShortcutsHelp() {
       setOpen(true)
     }
     const onOpen = () => setOpen(true)
-    window.addEventListener('keydown', onKey)
+    // The capture phase, so the help key is ours before any bubbling handler (the folder view's
+    // type-to-select takes `?` as a letter) sees it, whatever order the listeners were added in.
+    // preventDefault is what makes the others stand down: they all skip a handled key.
+    window.addEventListener('keydown', onKey, true)
     window.addEventListener(OPEN_EVENT, onOpen)
     return () => {
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKey, true)
       window.removeEventListener(OPEN_EVENT, onOpen)
     }
   }, [])
