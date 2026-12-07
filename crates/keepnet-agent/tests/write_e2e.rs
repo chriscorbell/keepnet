@@ -100,6 +100,14 @@ fn native(p: &Path) -> String {
 }
 
 /// The wire path of a native one (`/C:/Users/...` on Windows).
+/// A link to a folder (Windows tells folder links from file links).
+fn symlink_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(target, link).unwrap();
+}
+
 fn s(p: &Path) -> String {
     keepnet_agent::paths::native_to_wire(keepnet_agent::paths::Flavor::CURRENT, &native(p)).unwrap()
 }
@@ -236,9 +244,7 @@ async fn read_only_paths_refuse_changes_from_the_hub() {
     let mut env = setup(|root, cfg| {
         std::fs::create_dir_all(root.join("ro")).unwrap();
         std::fs::write(root.join("ro/keep.txt"), b"keep").unwrap();
-        // Symlinks need a privilege on Windows.
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(root.join("ro"), root.join("alias")).unwrap();
+        symlink_dir(&root.join("ro"), &root.join("alias"));
         cfg.read_only_paths = vec![s(&root.join("ro"))];
     })
     .await;
@@ -247,14 +253,12 @@ async fn read_only_paths_refuse_changes_from_the_hub() {
         WriteRequest::Mkdir {
             path: s(&root.join("ro/new")),
         },
-        #[cfg(unix)]
         WriteRequest::Mkdir {
             path: s(&root.join("alias/new")),
         },
         WriteRequest::Delete {
             path: s(&root.join("ro/keep.txt")),
         },
-        #[cfg(unix)]
         WriteRequest::Delete {
             path: s(&root.join("alias/keep.txt")),
         },
@@ -272,7 +276,6 @@ async fn read_only_paths_refuse_changes_from_the_hub() {
     assert_eq!(std::fs::read(root.join("ro/keep.txt")).unwrap(), b"keep");
     assert_eq!(std::fs::read_dir(root.join("ro")).unwrap().count(), 1);
     // The link itself isn't read-only content: it can be removed.
-    #[cfg(unix)]
     write(
         &mut env.conn,
         WriteRequest::Delete {

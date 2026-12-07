@@ -327,8 +327,9 @@ pub fn partial_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::symlink;
     #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::os::unix::fs::MetadataExt;
 
     fn tmp() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -372,16 +373,12 @@ mod tests {
             rename_noreplace(&a, &dir).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        // Symlinks need a privilege on Windows.
-        #[cfg(unix)]
-        {
-            let link = d.path().join("link");
-            symlink(d.path().join("nowhere"), &link).unwrap();
-            assert_eq!(
-                rename_noreplace(&a, &link).unwrap_err().kind(),
-                io::ErrorKind::AlreadyExists
-            );
-        }
+        let link = d.path().join("link");
+        symlink(d.path().join("nowhere"), &link).unwrap();
+        assert_eq!(
+            rename_noreplace(&a, &link).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         assert!(std::fs::read(dir.join("keep")).is_ok());
         assert_eq!(std::fs::read(&a).unwrap(), b"new");
     }
@@ -477,8 +474,6 @@ mod tests {
         );
     }
 
-    // Unix-only: needs symlinks, a privilege on Windows.
-    #[cfg(unix)]
     #[test]
     fn remove_tree_never_follows_symlinks() {
         let d = tmp();
@@ -524,7 +519,7 @@ mod tests {
         assert_eq!((e.name.as_str(), e.size, e.is_symlink), ("f.txt", 5, false));
         assert!(e.mtime_ms.is_some());
         let link = d.path().join("l");
-        crate::paths::symlink(&f, &link).unwrap();
+        symlink(&f, &link).unwrap();
         let e = entry_for(&link, &wire(&link)).unwrap();
         assert!(e.is_symlink);
         let target = e.link_target.as_deref().unwrap();
@@ -538,7 +533,7 @@ mod tests {
         assert_eq!(err.code, keepnet_proto::ErrorCode::NotFound);
     }
 
-    // Unix-only: needs inodes and symlinks.
+    // Unix-only: needs inodes (Windows judges identity by resolved path).
     #[cfg(unix)]
     #[test]
     fn same_entry_compares_identity() {

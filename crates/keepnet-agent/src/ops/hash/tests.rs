@@ -21,7 +21,7 @@ use keepnet_proto::api::ConflictMode;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 #[cfg(unix)]
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::AtomicUsize;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
@@ -349,15 +349,11 @@ async fn a_file_hashes_whole_or_by_prefix() {
         final_hash(&frames).unwrap_err().code,
         ErrorCode::RangeNotSatisfiable
     );
-    // A final symlink is followed, like `stat` (symlinks need a privilege on
-    // Windows).
-    #[cfg(unix)]
-    {
-        let link = rig.root.join("link.bin");
-        symlink(&p, &link).unwrap();
-        let frames = call(&rig, file_request(&link, None, None)).await;
-        assert_eq!(digest(final_hash(&frames)).0, digest_of(&data));
-    }
+    // A final symlink is followed, like `stat`.
+    let link = rig.root.join("link.bin");
+    crate::paths::symlink(&p, &link).unwrap();
+    let frames = call(&rig, file_request(&link, None, None)).await;
+    assert_eq!(digest(final_hash(&frames)).0, digest_of(&data));
 }
 
 #[tokio::test]

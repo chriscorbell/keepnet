@@ -160,13 +160,11 @@ mod tests {
         assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"abc");
     }
 
-    // Unix-only: needs symlinks, a privilege on Windows.
-    #[cfg(unix)]
     #[test]
     fn a_dangling_symlink_counts_as_taken() {
         let (_d, root) = base();
         let c = ctx(TrashConfig::default(), &[]);
-        std::os::unix::fs::symlink(root.join("nowhere"), root.join("l")).unwrap();
+        crate::paths::symlink(root.join("nowhere"), root.join("l")).unwrap();
         let dest = checked(&c, &root.join("l"));
         assert!(matches!(
             resolve(&c, &dest, ConflictMode::Ask, false, &Work::new()).unwrap(),

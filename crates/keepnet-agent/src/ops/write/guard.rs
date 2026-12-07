@@ -98,8 +98,8 @@ impl WriteGuard {
         })
     }
 
-    /// Replaces the identity lookup (tests; Windows has no file identities).
-    #[cfg(all(test, unix))]
+    /// Replaces the identity lookup (tests).
+    #[cfg(test)]
     fn with_id_fn(mut self, id_of: IdFn) -> Self {
         self.id_of = id_of;
         self
@@ -482,8 +482,7 @@ impl Identities {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    use crate::paths::symlink;
 
     /// A temp folder with its symlinks resolved (so expectations match).
     fn base() -> (tempfile::TempDir, PathBuf) {
@@ -620,9 +619,6 @@ mod tests {
         assert!(g.check(&wire(&root.join("data/other"))).is_ok());
     }
 
-    // Symlinks need a privilege on Windows, so the tests that make them are
-    // Unix-only.
-    #[cfg(unix)]
     #[test]
     fn a_symlink_in_the_parent_that_leads_into_a_read_only_folder_is_refused() {
         let (_d, root) = base();
@@ -643,15 +639,14 @@ mod tests {
         // The link itself is an entry of its own folder: it can be renamed
         // or deleted without touching the folder it points to.
         let c = g.check(&wire(&root.join("link"))).unwrap();
-        assert_eq!(c.native, root.join("link"));
+        same(&c.native, &root.join("link"));
         // A link to a folder that isn't read-only is fine.
         std::fs::create_dir(root.join("open")).unwrap();
         symlink(root.join("open"), root.join("openlink")).unwrap();
         let c = g.check(&wire(&root.join("openlink/f.txt"))).unwrap();
-        assert_eq!(c.native, root.join("open/f.txt"));
+        same(&c.native, &root.join("open/f.txt"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_read_only_path_configured_through_a_symlink_protects_the_real_folder() {
         let (_d, root) = base();
@@ -700,19 +695,15 @@ mod tests {
             code(g.check(&wire(&root.join("ro/a/b/c/f.txt")))),
             ErrorCode::ReadOnlyPath
         );
-        #[cfg(unix)]
-        {
-            symlink(&ro, root.join("link")).unwrap();
-            assert_eq!(
-                code(g.check(&wire(&root.join("link/a/b/c/f.txt")))),
-                ErrorCode::ReadOnlyPath
-            );
-        }
+        symlink(&ro, root.join("link")).unwrap();
+        assert_eq!(
+            code(g.check(&wire(&root.join("link/a/b/c/f.txt")))),
+            ErrorCode::ReadOnlyPath
+        );
         let c = g.check(&wire(&root.join("new/a/b/f.txt"))).unwrap();
         same(&c.native, &root.join("new/a/b/f.txt"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_dangling_link_in_the_parents_is_refused() {
         let (_d, root) = base();
@@ -734,11 +725,8 @@ mod tests {
         let g = guard(&[&ro]);
         assert!(g.is_read_only_native(&ro));
         assert!(g.is_read_only_native(&ro.join(".keepnet-trash")));
-        #[cfg(unix)]
-        {
-            symlink(&ro, root.join("link")).unwrap();
-            assert!(g.is_read_only_native(&root.join("link/.keepnet-trash")));
-        }
+        symlink(&ro, root.join("link")).unwrap();
+        assert!(g.is_read_only_native(&root.join("link/.keepnet-trash")));
         assert!(!g.is_read_only_native(&root.join(".keepnet-trash")));
         // A folder that holds a read-only one is not itself read-only.
         assert!(!g.is_read_only_native(&root));
@@ -768,7 +756,7 @@ mod tests {
         file_id(&cur, follow)
     }
 
-    // Identities (and symlinks) are Unix-only: Windows has no file identities.
+    // Identities are Unix-only: Windows has no file identities.
     #[cfg(unix)]
     #[test]
     fn another_spelling_of_a_read_only_folder_is_refused_by_identity() {
@@ -795,7 +783,7 @@ mod tests {
         assert!(plain.check(&wire(&root.join("backup"))).is_ok());
     }
 
-    // Identities (and symlinks) are Unix-only: Windows has no file identities.
+    // Identities are Unix-only: Windows has no file identities.
     #[cfg(unix)]
     #[test]
     fn another_spelling_of_a_folder_that_holds_a_read_only_one_is_refused() {
@@ -815,7 +803,7 @@ mod tests {
         assert!(g.check(&wire(&root.join("data/other"))).is_ok());
     }
 
-    // Identities (and symlinks) are Unix-only: Windows has no file identities.
+    // Identities are Unix-only: Windows has no file identities.
     #[cfg(unix)]
     #[test]
     fn a_hard_link_to_a_read_only_file_is_refused() {
@@ -833,8 +821,6 @@ mod tests {
         assert!(g.is_read_only_native(&root.join("alias.txt")));
     }
 
-    // Identities (and symlinks) are Unix-only: Windows has no file identities.
-    #[cfg(unix)]
     #[test]
     fn a_read_only_path_that_doesnt_exist_yet_is_found_through_a_symlinked_parent() {
         let (_d, root) = base();
@@ -899,11 +885,8 @@ mod tests {
             final_name_resolved(&root.join("f")).unwrap(),
             wire(&root.join("f"))
         );
-        #[cfg(unix)]
-        {
-            symlink(root.join("f"), root.join("l")).unwrap();
-            assert!(final_name_resolved(&root.join("l")).is_none());
-        }
+        symlink(root.join("f"), root.join("l")).unwrap();
+        assert!(final_name_resolved(&root.join("l")).is_none());
         assert!(final_name_resolved(&root.join("missing")).is_none());
     }
 
@@ -914,17 +897,14 @@ mod tests {
     }
 
     /// Everything the spy identity lookup was asked about.
-    #[cfg(unix)]
     static ASKED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-    #[cfg(unix)]
     fn spy_id(p: &Path, follow: bool) -> Option<FileId> {
         ASKED.lock().unwrap().push(p.to_path_buf());
         file_id(p, follow)
     }
 
-    // Models macOS rules on Unix paths with symlinks.
-    #[cfg(unix)]
+    // Models the macOS rules on any OS's paths.
     #[test]
     fn read_only_paths_in_protected_places_are_matched_by_spelling_only() {
         let (_d, root) = base();
@@ -958,8 +938,7 @@ mod tests {
         );
     }
 
-    // Models macOS rules on Unix paths with symlinks.
-    #[cfg(unix)]
+    // Models the macOS rules on any OS's paths.
     #[test]
     fn a_link_into_a_protected_folder_is_refused_before_it_is_resolved() {
         let (_d, root) = base();

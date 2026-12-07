@@ -105,9 +105,8 @@ mod tests {
     use super::super::trash::TrashConfig;
     use super::super::upload::UploadLocks;
     use super::*;
+    use crate::paths::symlink;
     use keepnet_proto::EntryKind;
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
     fn ctx(ro: &[&Path]) -> WriteCtx {
@@ -162,15 +161,9 @@ mod tests {
         let (_d, root) = base();
         let ro = root.join("ro");
         std::fs::create_dir(&ro).unwrap();
-        // Symlinks need a privilege on Windows.
-        #[cfg(unix)]
         symlink(&ro, root.join("link")).unwrap();
         let c = ctx(&[&ro]);
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut places = vec!["ro/new"];
-        #[cfg(unix)]
-        places.push("link/new");
-        for p in places {
+        for p in ["ro/new", "link/new"] {
             let e = mkdir(&c, &w(&root.join(p)), &Work::new()).unwrap_err();
             assert_eq!(e.code, ErrorCode::ReadOnlyPath, "{p}");
         }
@@ -279,8 +272,6 @@ mod tests {
         assert!(ro.join("a").exists());
     }
 
-    // Unix-only: needs symlinks, a privilege on Windows.
-    #[cfg(unix)]
     #[test]
     fn a_symlink_is_renamed_as_itself() {
         let (_d, root) = base();
@@ -301,7 +292,7 @@ mod tests {
         std::fs::write(root.join("tree/sub/f"), b"x").unwrap();
         std::fs::create_dir(root.join("outside")).unwrap();
         std::fs::write(root.join("outside/keep"), b"k").unwrap();
-        crate::paths::symlink(root.join("outside"), root.join("tree/link")).unwrap();
+        symlink(root.join("outside"), root.join("tree/link")).unwrap();
         assert_eq!(
             delete(&c, &w(&root.join("tree")), &Work::new()).unwrap(),
             WriteResponse::Ack
@@ -309,7 +300,7 @@ mod tests {
         assert!(!root.join("tree").exists());
         assert!(root.join("outside/keep").exists());
         // A link on its own.
-        crate::paths::symlink(root.join("outside"), root.join("l")).unwrap();
+        symlink(root.join("outside"), root.join("l")).unwrap();
         delete(&c, &w(&root.join("l")), &Work::new()).unwrap();
         assert!(root.join("outside/keep").exists());
         // Missing.
@@ -323,18 +314,9 @@ mod tests {
         let ro = root.join("data/ro");
         std::fs::create_dir_all(&ro).unwrap();
         std::fs::write(ro.join("f"), b"x").unwrap();
-        // Symlinks need a privilege on Windows.
-        #[cfg(unix)]
         symlink(&ro, root.join("link")).unwrap();
         let c = ctx(&[&ro]);
-        for p in [
-            "data/ro",
-            "data/ro/f",
-            #[cfg(unix)]
-            "link/f",
-            "data",
-            "",
-        ] {
+        for p in ["data/ro", "data/ro/f", "link/f", "data", ""] {
             let target = if p.is_empty() {
                 "/".to_string()
             } else {
@@ -344,11 +326,8 @@ mod tests {
         }
         assert!(ro.join("f").exists());
         // Deleting the link itself leaves the folder alone.
-        #[cfg(unix)]
-        {
-            delete(&c, &w(&root.join("link")), &Work::new()).unwrap();
-            assert!(ro.join("f").exists());
-        }
+        delete(&c, &w(&root.join("link")), &Work::new()).unwrap();
+        assert!(ro.join("f").exists());
     }
 
     #[test]
