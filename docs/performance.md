@@ -9,6 +9,7 @@ below can be reproduced (and compared after a change) on any machine.
 | UI ready, cold load, on a LAN | under 1 s | 101 ms median (small folder), 175 ms (10,000-entry folder) | pass |
 | Initial JavaScript | under 300 KiB gzipped, viewers on demand | 128 KiB on the wire, one script; viewers load only when opened | pass |
 | Search over 5 million indexed entries | under 100 ms | median 7 ms, p95 57 ms, slowest query 95 ms | pass, thin margin on a few queries |
+| Storage page: largest files over 5 million entries | a page well under 100 ms | under 2 ms for any page; 40 to 160 ms for the first page when hidden files are left out and several hundred thousand of the biggest files are hidden | pass, see [section 7](#7-the-largest-files-storage-page) |
 | Thumbnail after scrolling into view, uncached | about 500 ms | 90 ms image, 290 ms video poster, 7 ms PDF (hub side) | pass |
 | Cached thumbnail | immediate | 0-1 ms from the hub; none from the browser's cache | pass |
 | Agent at idle | under 30 MB RSS, near 0% CPU | 8 MiB at start, 10-11 MiB after indexing 100,000 files; 0.02% CPU over 60 s | pass |
@@ -37,6 +38,7 @@ same machine only.
 | `scripts/bench-list.sh` | 10,000-entry listing through the hub API with a real agent | seconds |
 | `scripts/bench-web.sh` | cold load, first rows of big folders, JS on the wire (Playwright) | a minute |
 | `scripts/bench-search.sh 5000000` | search over a synthetic 5M-entry index, and the index's size per entry | 4 minutes, 4.2 GB in `target/bench/` |
+| `scripts/bench-storage.sh 5000000` | the Storage page's largest-files query over a synthetic 5M-entry index, and what its index costs ingest | 2 minutes, 1 GB in `target/bench/` |
 | `scripts/bench-agent.sh` | agent idle memory and CPU, walk throughput, indexing throttle | 3 minutes |
 | `scripts/check-previews.sh -- --release --test perf_thumbs -- --ignored --nocapture` | thumbnail latency, in the tool container | 5 minutes the first time |
 
@@ -51,7 +53,7 @@ regression of an order of magnitude, never machine noise):
 
 The timing runs are kept out of the checks because they are slow, need a quiet machine and
 (for search) gigabytes of disk. Delete `target/bench/index-*.db` (about 0.85 GB per million entries) when you are done with
-the search benchmark.
+the search benchmark, and `target/bench/storage-*.db` (about 0.2 GB per million) after the storage one.
 
 ## 1. Listing a 10,000-entry folder
 
@@ -332,6 +334,78 @@ walk takes under a second (section 5).
 
 The I/O class (idle on Linux) cannot be shown on a warm page cache. It exists so a first walk
 of a large disk waits for any other process's disk requests.
+
+## 7. The largest files (Storage page)
+
+**Method.** `scripts/bench-storage.sh 5000000` (`crates/keepnet-hub/examples/storage_bench.rs`)
+builds a synthetic index of 5,000,000 rows in four nodes (95% files, heavy-tailed sizes up to
+about 1 GB, folders of about 500 files, 20% of the folders under a dot folder, one file in 20 a
+dotfile) and times `index::largest::largest`, the function behind
+`GET /api/v1/storage/largest`, with a warm cache, 8 rounds per case. It leaves out the HTTP
+request and the JSON of up to 200 rows (a few milliseconds). `--hidden-boost N` makes the
+files under the dot folders N times bigger, to control how many of the biggest files are
+hidden: the generator is the same, only that one number changes.
+
+**The index.** The query reads `entries_largest`, `entries(nkey, size DESC, id DESC) WHERE
+kind = 0`: files only, one range per node, ending in the sort key, so a page is a range scan
+that stops after `LIMIT` rows and never sorts (`EXPLAIN QUERY PLAN` shows `SEARCH e USING INDEX
+entries_largest (nkey=? AND size<?)`, and a test checks that). Paging is by keyset cursor on
+`(size, id)`, so a page 4 million files deep costs the same as the first. Several nodes are
+read one by one and merged, which keeps the single nkey-first index enough for both the
+all-nodes and the one-node query.
+
+It is created with `CREATE INDEX IF NOT EXISTS` every time `index.db` is opened, not through a
+`SCHEMA_VERSION` bump. A bump deletes the whole index, and every agent then walks its machine
+again; this index only adds a structure over rows that are already right, so upgrading a hub
+just builds it at the first start. That build is a single pass over the files: **4 to 11 s for
+4.75 million files** (it ran on a shared, loaded machine), during which the hub is not yet
+serving. It is **84 MB, 17.7 bytes per file**, about 2% of the size of the index (0.8 to 1 KB
+per entry with real paths, see section 3).
+
+**Result** (release build, warm cache, loaded machine, 5,000,000 entries; ms per call, median,
+and the slowest of 8 rounds in brackets):
+
+| case | no hidden filter | `exclude_hidden`, hidden files 1x | 3x | 20x |
+| --- | ---: | ---: | ---: | ---: |
+| first page, all nodes, 50 files | 0.4 (1.0) | 0.4 (0.5) | 155 (161) | 419 (457) |
+| first page, all nodes, 200 files | 1.2 (1.4) | 1.6 (1.8) | 162 (166) | 448 (474) |
+| a page 25% down the list, 50 files | 0.4 (0.5) | 0.5 (0.6) | 0.4 (0.5) | 0.4 (0.6) |
+| a page 10,000 files from the end | 0.4 (0.4) | 0.5 (0.5) | 0.3 (0.4) | 0.3 (0.3) |
+| one node, first page, 50 files | 0.1 (0.1) | 0.1 (0.3) | 38 (41) | 109 (115) |
+| one node, deep page, 50 files | 0.1 (0.1) | 0.2 (0.3) | 0.1 (0.2) | 0.1 (0.1) |
+
+Without the hidden filter every page is under 2 ms, at any depth. With it, the cost is the
+number of **hidden files bigger than the 50th visible one** that the walk has to read past,
+about half a microsecond to a microsecond each (each one is a lookup of its row for the
+hidden-file check; the machine was loaded, an idle one should be faster). The columns are three
+indexes, not three machines: with hidden files spread evenly through the sizes (1x), the first
+50 visible files come after about 20 hidden ones; with the hidden folders' files 3 times bigger,
+after 287,000; with 20 times bigger, after more than 400,000 (so far that a whole node's
+biggest files are hidden), which is a deliberately cruel index: a real one has the
+biggest files of a typical user in a few places (a games or VM folder, a download folder),
+and the number of hidden files that outrank the 50th visible one is more likely in the
+thousands than in the hundreds of thousands. Pages after the first start below the
+hidden giants and are fast again, because the cursor skips them.
+
+The walk that leaves hidden files out has a time budget, 1.5 s per request shared among
+the nodes (`largest::DEFAULT_BUDGET`), so an index whose biggest files are nearly all hidden
+can't hold an index reader for seconds. When it runs out the page holds what was found so far
+(possibly nothing) and `next_cursor` points just past the last row read; following it
+continues. The budget was not reached in any of the runs above. A cost that did show up would
+be removed by storing a "below a dot folder" bit on each row at ingest (it would need a
+backfill and care when a folder is renamed to or from a dot name); it is not done.
+
+**Ingest.** The extra index is maintained on every insert and size change of a file. Inserting
+400,000 file rows in 2,000-row batches into a fresh index with the search triggers in place,
+with and without it: 18.2 s and 25.9 s in one run (22,000 and 15,400 rows/s), 24.2 s and 24.0 s
+in the next (16,500 and 16,700 rows/s). The machine was shared with other builds, so the two
+runs disagree; the cost is somewhere between nothing and about 40% of ingest time, most of it
+the trigram index that is maintained anyway. A full walk of a 5-million-entry machine takes
+minutes either way.
+
+**Largest folders, not built.** Summing sizes per folder is a `GROUP BY` over every file:
+**440 to 490 ms for the top 50 folders over the 4.75 million files**, on every request,
+and it has no index to lean on. That is why the Storage page lists files only.
 
 ## What was fixed
 

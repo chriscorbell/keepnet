@@ -440,6 +440,7 @@ reports for the path (links followed, the same path checks, errors and timeout a
 | `mode` | Unix permission bits (`mode & 0o7777`, so `0o644` is `420`). Not set on Windows. |
 | `read_only` | Windows: the read-only attribute. Unix: no write bit for anyone. |
 | `item_count` | Folders only: the entries directly inside, hidden ones included, counted without looking at each entry (Keepnet's own `.keepnet-trash` and partial files and names that aren't UTF-8 are left out, as in a listing). Left out when the agent may not open the folder, when counting takes more than about 2 seconds, or when too many earlier counts are still stuck (see below). |
+| `width`, `height` | Images only: the pixel size, read from the file's header without decoding it (the agent reads only the first bytes of the file; the size is the stored one, before any rotation). Left out for other files, for a format it doesn't recognize, and when the header can't be read. |
 
 For a link, `details` describes the target, like `entry`. A path macOS privacy
 protection keeps the agent out of (no Full Disk Access) fails the way `stat` and
@@ -507,6 +508,41 @@ It is not a filter by itself: an empty `q` still needs another one.
 | `PUT /api/v1/index/nodes/{id}/network-mounts` | `{enabled: [mount path, ...]}`: the network mounts this node indexes. Answers with the settings. |
 | `POST /api/v1/index/nodes/{id}/rescan` | Ask the node's agent for a full rescan. `204`; `503 node_offline`; `501 unsupported` for an agent without `index`. |
 
+### Storage
+
+`GET /api/v1/storage/largest?node=<name>&limit=50&cursor=<opaque>&exclude_hidden=true`
+lists the largest **files** (never folders or other entries) from the hub's index,
+biggest first, across every node or one. It is the Storage page's list, and it works
+for offline nodes from the index too. Volume usage (used and free space per mount)
+comes from the node summaries, not from here.
+
+| Query | Meaning |
+| --- | --- |
+| `node` | A node name; every node when left out. An unknown name is `404 node_not_found`. Rows of nodes that have been removed never appear. |
+| `limit` | 1 to 200, default 50. Values outside the range are clamped (a non-number is `400 invalid_request`). |
+| `cursor` | The `next_cursor` of the previous page; the first page when left out. A value this endpoint didn't produce is `400 invalid_request`. |
+| `exclude_hidden` | Leaves out exactly what [search's `exclude_hidden`](#search-and-index) leaves out: the hidden flag, names starting with `.`, and everything inside a dot folder below the node's index root. Applied before the limit and the cursor. |
+
+The answer is `{items: [{node, online, entry}], next_cursor?}`. `entry` is an ordinary
+file entry (`kind` is always `file`) with its absolute `path`; `online` says whether the
+node is connected now (a row of an offline node can't be downloaded or trashed until it
+is back). `next_cursor` is left out on the last page. **A page can hold fewer than `limit` files,
+even none, while `next_cursor` is set**: with `exclude_hidden` the hub reads past hidden
+files for at most about 1.5 seconds per request, and when that runs out it returns what it
+found and a cursor just past the last file it looked at. Keep following `next_cursor`
+until it is gone (or you have enough files). Without `exclude_hidden` a page is short only
+on the last one.
+
+Order and paging: size descending, ties in descending order of the index row (stable
+while the index doesn't change, so every file is on exactly one page). The cursor is the
+sort key of the last item returned, or of the last file looked at when a page ended early
+(an opaque string; don't build or parse it), so a page
+is as cheap deep into the list as at the top, and files that appear or vanish between two
+requests never repeat or shift the rest. A new file bigger than the cursor shows up only
+when you start again from the first page. The query reads the index only (the partial
+index `entries_largest`, see [performance](performance.md#7-the-largest-files-storage-page)),
+so its freshness is the index's.
+
 ### File management
 
 All `POST` with JSON unless noted. Every one needs the node online with an agent
@@ -556,8 +592,8 @@ resumes from the last confirmed byte instead of starting over.
 
 | Route | Purpose |
 | --- | --- |
-| `GET` / `POST /api/v1/pins` | Pinned folders, stored on the hub; `POST {node, path}` pins one. |
-| `DELETE /api/v1/pins/{id}` | Unpin (`204`; `404 not_found`). |
+| `GET` / `POST /api/v1/pins` | Starred folders and files, stored on the hub (the API keeps the name "pins"; the UI says Starred). `GET` lists them oldest first as `{pins: [{id, node, path, name, kind, category, created_at_ms}]}`: `kind` is `dir` or `file`, and `category` is the file category of `name` (`folder` for a folder). `POST {node, path, kind?}` stars one: `kind` is `dir` (the default, so older clients keep working) or `file`; `other` and anything else is `400 invalid_request`, as is a file at `/`. Starring something already starred returns the existing star unchanged (the first request's kind stays). A star follows its path through renames and moves made in Keepnet (folders take the stars below them along) and goes away when the item is trashed or deleted. |
+| `DELETE /api/v1/pins/{id}` | Unstar (`204`; `404 not_found`). |
 | `GET /api/v1/recent?limit=` | Recent files, newest first; `limit` 1 to 200, default 50. |
 | `POST /api/v1/recent` | Record one: `{node, path, action}` with `opened`, `previewed` or `downloaded` (`204`). |
 | `DELETE /api/v1/recent` | Clear the list (`204`). |

@@ -8,9 +8,11 @@
 //! - [`settings`]: the ignore list and network-mount opt-ins (main database).
 //! - [`browse`]: cached folder listings for offline nodes.
 //! - [`search`]: the search engine behind `GET /api/v1/search`.
+//! - [`largest`]: the largest files, behind `GET /api/v1/storage/largest`.
 
 pub mod browse;
 pub mod ingest;
+pub mod largest;
 pub mod search;
 pub mod settings;
 pub mod store;

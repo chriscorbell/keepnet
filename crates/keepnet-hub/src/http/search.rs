@@ -27,7 +27,23 @@ async fn search_index(
     let started = Instant::now();
     validate(&query).map_err(ApiErr::invalid)?;
     // The index roots matter only for leaving out what is inside dot folders.
-    let want_roots = query.exclude_hidden == Some(true);
+    let nodes = load_nodes(&state, query.exclude_hidden == Some(true)).await?;
+    let tuning = state.config.search_tuning.clone();
+    let mut resp = search_with(&state.index, &nodes, &query, tuning)
+        .await
+        .map_err(|e| match e {
+            SearchError::Invalid(m) => ApiErr::invalid(m),
+            SearchError::Db(e) => ApiErr::from(e),
+        })?;
+    // Include the node lookup in the time reported.
+    resp.took_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    Ok(Json(resp))
+}
+
+/// Every node as the index code sees it: its live connection state and, when
+/// `want_roots`, the folders its index starts from (they decide what counts
+/// as inside a dot folder).
+pub(super) async fn load_nodes(state: &Shared, want_roots: bool) -> ApiResult<Vec<SearchNode>> {
     let (rows, mut index_rows) = state
         .db
         .call(move |c| {
@@ -40,7 +56,7 @@ async fn search_index(
         })
         .await?;
     let online = state.agents.online_ids();
-    let nodes: Vec<SearchNode> = rows
+    Ok(rows
         .into_iter()
         .map(|r| SearchNode {
             online: online.contains(&r.id),
@@ -52,15 +68,5 @@ async fn search_index(
             id: r.id,
             name: r.name,
         })
-        .collect();
-    let tuning = state.config.search_tuning.clone();
-    let mut resp = search_with(&state.index, &nodes, &query, tuning)
-        .await
-        .map_err(|e| match e {
-            SearchError::Invalid(m) => ApiErr::invalid(m),
-            SearchError::Db(e) => ApiErr::from(e),
-        })?;
-    // Include the node lookup in the time reported.
-    resp.took_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-    Ok(Json(resp))
+        .collect())
 }

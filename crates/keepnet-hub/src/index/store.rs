@@ -97,6 +97,8 @@ fn open_and_migrate(path: &Path) -> anyhow::Result<Connection> {
             super::search::SEARCH_SCHEMA
         ))?;
     }
+    // Additive indexes (see `largest::LARGEST_SCHEMA`): every open, no version bump.
+    conn.execute_batch(super::largest::LARGEST_SCHEMA)?;
     Ok(conn)
 }
 

@@ -68,3 +68,7 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"]
 [[example]]
 name = "search_bench"
 path = "examples/search_bench.rs"
+
+[[example]]
+name = "storage_bench"
+path = "examples/storage_bench.rs"

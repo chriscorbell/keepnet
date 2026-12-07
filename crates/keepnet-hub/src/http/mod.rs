@@ -16,6 +16,7 @@ pub mod preview;
 pub mod preview_media;
 pub mod search;
 pub mod session;
+pub mod storage;
 pub mod text;
 pub mod transfers;
 pub mod trash;
@@ -39,6 +40,7 @@ pub fn router(state: Shared) -> Router {
         .merge(preview::json_routes())
         .merge(index::routes())
         .merge(search::routes())
+        .merge(storage::routes())
         .merge(fileops::routes())
         .merge(trash::routes())
         .merge(audit::routes())

@@ -766,6 +766,20 @@ fn below_root<'a>(roots: Option<&Vec<String>>, parent: &'a str) -> &'a str {
     parent
 }
 
+/// The index roots of `node` that "hidden" is judged below: every root but
+/// `/`, longest first (empty when the whole machine is indexed or the roots
+/// are unknown). Feed these to [`not_hidden_sql`] by nkey.
+pub(crate) fn hidden_roots(node: &SearchNode) -> Vec<String> {
+    let mut rs: Vec<String> = node
+        .roots
+        .iter()
+        .filter(|r| r.as_str() != "/")
+        .cloned()
+        .collect();
+    rs.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    rs
+}
+
 /// An SQL string literal.
 fn sql_text(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
@@ -775,7 +789,7 @@ fn sql_text(s: &str) -> String {
 /// with `.`, or a folder on the way below the entry's index root (`parent`
 /// holds the whole folder path, which always starts with `/`) whose name
 /// starts with `.`.
-fn not_hidden_sql(roots: &HashMap<i64, Vec<String>>) -> String {
+pub(crate) fn not_hidden_sql(roots: &HashMap<i64, Vec<String>>) -> String {
     // Deepest roots first, so an entry is judged below the root it is in.
     let mut all: Vec<(i64, &String)> = roots
         .iter()
@@ -803,7 +817,7 @@ fn not_hidden_sql(roots: &HashMap<i64, Vec<String>>) -> String {
 }
 
 /// [`not_hidden_sql`] for a row read in Rust.
-fn is_hidden(
+pub(crate) fn is_hidden(
     roots: &HashMap<i64, Vec<String>>,
     nkey: i64,
     flags: i64,
@@ -832,13 +846,7 @@ impl Filters {
         };
         if f.exclude_hidden {
             for (nkey, node) in known {
-                let mut rs: Vec<String> = node
-                    .roots
-                    .iter()
-                    .filter(|r| r.as_str() != "/")
-                    .cloned()
-                    .collect();
-                rs.sort_by_key(|r| std::cmp::Reverse(r.len()));
+                let rs = hidden_roots(node);
                 if !rs.is_empty() {
                     f.roots.insert(*nkey, rs);
                 }

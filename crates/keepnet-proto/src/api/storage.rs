@@ -14,7 +14,7 @@ pub const STORAGE_DEFAULT_LIMIT: u32 = 50;
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct LargestFilesQuery {
     /// Only this node (its name). Every node when omitted. An unknown name is
-    /// 404 `not_found`.
+    /// 404 `node_not_found`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub node: Option<String>,
