@@ -467,35 +467,41 @@ mod tests {
 
     #[test]
     fn places_keys_parse_validate_and_stay_out_of_a_default_file() {
-        let text = r#"
+        // Literal TOML strings, so a Windows path's backslashes stay as they are.
+        let text = format!(
+            r#"
             hub_url = "https://hub.example.lan"
             node_id = "id"
             node_name = "node-a"
             credential = "kac_id.s"
-            start_path = "/data"
+            start_path = '{data}'
             default_places = false
 
             [[places]]
             name = "Media"
-            path = "/data/media"
+            path = '{media}'
 
             [[places]]
             name = "Backups"
-            path = "/data/backups"
+            path = '{backups}'
 
             [index]
-            roots = ["/data"]
-        "#;
-        let cfg: AgentConfig = toml::from_str(text).unwrap();
+            roots = ['{data}']
+        "#,
+            data = abs("/data"),
+            media = abs("/data/media"),
+            backups = abs("/data/backups"),
+        );
+        let cfg: AgentConfig = toml::from_str(&text).unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.start_path.as_deref(), Some("/data"));
+        assert_eq!(cfg.start_path, Some(abs("/data")));
         assert!(!cfg.default_places);
         assert_eq!(cfg.places.len(), 2);
         assert_eq!(
             cfg.places[1],
             PlaceConfig {
                 name: "Backups".into(),
-                path: "/data/backups".into()
+                path: abs("/data/backups"),
             }
         );
         // They survive a save and load.
@@ -547,12 +553,13 @@ mod tests {
     #[test]
     fn env_replaces_the_start_path() {
         let mut c = sample();
-        c.start_path = Some("/old".into());
-        c.apply_env(env(&[(ENV_START_PATH, "/data")])).unwrap();
-        assert_eq!(c.start_path.as_deref(), Some("/data"));
+        c.start_path = Some(abs("/old"));
+        c.apply_env(env(&[(ENV_START_PATH, &abs("/data"))]))
+            .unwrap();
+        assert_eq!(c.start_path, Some(abs("/data")));
         // Empty keeps the file's value; a relative path is an error naming it.
         c.apply_env(env(&[(ENV_START_PATH, " ")])).unwrap();
-        assert_eq!(c.start_path.as_deref(), Some("/data"));
+        assert_eq!(c.start_path, Some(abs("/data")));
         let err = c.apply_env(env(&[(ENV_START_PATH, "data")])).unwrap_err();
         assert!(format!("{err:#}").contains(ENV_START_PATH));
     }

@@ -602,6 +602,11 @@ mod tests {
         assert!(names(&r).contains(&"Documents"));
     }
 
+    /// The config holds native paths; the report gives wire paths.
+    fn native(p: &Path) -> String {
+        p.to_str().unwrap().to_string()
+    }
+
     #[test]
     fn config_places_follow_the_defaults_and_need_not_exist() {
         let f = fixture();
@@ -609,11 +614,11 @@ mod tests {
         c.places = vec![
             PlaceConfig {
                 name: "  Media ".into(),
-                path: wire(&f.home.join("Pictures")),
+                path: native(&f.home.join("Pictures")),
             },
             PlaceConfig {
                 name: "Archive".into(),
-                path: wire(&f.home.join("not-mounted-yet")),
+                path: native(&f.home.join("not-mounted-yet")),
             },
         ];
         let r = build(Flavor::CURRENT, &f.folders, &c, is_dir);
@@ -632,10 +637,10 @@ mod tests {
         let f = fixture();
         let mut c = config();
         c.default_places = false;
-        c.start_path = Some(wire(&f.home));
+        c.start_path = Some(native(&f.home));
         c.places = vec![PlaceConfig {
             name: "Media".into(),
-            path: wire(&f.home.join("Pictures")),
+            path: native(&f.home.join("Pictures")),
         }];
         let r = build(Flavor::CURRENT, &f.folders, &c, is_dir);
         assert_eq!(names(&r), ["Media"]);

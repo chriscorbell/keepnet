@@ -279,11 +279,13 @@ async fn rejoin_keeps_start_path_and_places() {
     let sb = Sandbox::new();
     enroll(&hub, &sb).await;
     let mut cfg = AgentConfig::load(&sb.config_path()).unwrap();
-    cfg.start_path = Some("/srv/data".into());
+    // Native paths the OS accepts (they needn't exist).
+    let data = sb.data();
+    cfg.start_path = Some(data.to_str().unwrap().to_string());
     cfg.default_places = false;
     cfg.places = vec![keepnet_agent::config::PlaceConfig {
         name: "Media".into(),
-        path: "/srv/data/media".into(),
+        path: data.join("media").to_str().unwrap().to_string(),
     }];
     cfg.save(&sb.config_path()).unwrap();
     hub.set_credential("kac_node-1.secret-two");
