@@ -1,11 +1,10 @@
 import { useEffect, useEffectEvent, useState } from 'react'
 import { Ban, Upload } from 'lucide-react'
 import { baseName } from '../../app/paths'
-import { isInternalDrag } from '../fileops/dnd'
+import { isFileDrag, resetFileHover, useFileDragOnTarget } from '../fileops/dnd'
 import { useConflictResolver, useNotices } from '../fileops/FileOpsProvider'
 import { useTransfers } from '../transfers/TransferProvider'
-import { startCollected } from './start'
-import { gatherFromDataTransfer } from './traverse'
+import { uploadDropped } from './dropFiles'
 import './upload.css'
 
 export interface UploadTarget {
@@ -15,27 +14,19 @@ export interface UploadTarget {
   disabledReason: string | null
 }
 
-/** A drag from outside the page that carries files (not Keepnet's own items, not selected text). */
-function isFileDrag(dt: DataTransfer | null): boolean {
-  return !!dt && Array.from(dt.types ?? []).includes('Files') && !isInternalDrag(dt)
-}
-
 /** Window-wide drop target for files and folders from the desktop. `null`: not on a folder. */
 export function UploadDropZone({ target }: { target: UploadTarget | null }) {
   const { store } = useTransfers()
   const resolveConflict = useConflictResolver()
   const notices = useNotices()
   const [dragging, setDragging] = useState(false)
+  // A folder, place or machine under the pointer takes the files itself and says so (highlight and chip):
+  // the full-page card would only hide it.
+  const overTarget = useFileDragOnTarget()
 
   const onDrop = useEffectEvent((e: DragEvent) => {
     if (!target || target.disabledReason !== null || !e.dataTransfer) return
-    // Read every dropped item now: the browser empties the DataTransfer when this handler returns.
-    const gathered = gatherFromDataTransfer(e.dataTransfer)
-    const { node, dir } = target
-    void gathered.then(
-      (collected) => startCollected({ node, dir, collected, store, resolveConflict, notices }),
-      () => notices.error("Couldn't read what was dropped. Try again, or use the Upload button."),
-    )
+    uploadDropped(e.dataTransfer, target, { store, resolveConflict, notices })
   })
 
   // Whether a drop here would be accepted; read by the window listeners without re-adding them.
@@ -49,6 +40,7 @@ export function UploadDropZone({ target }: { target: UploadTarget | null }) {
     const reset = () => {
       depth = 0
       setDragging(false)
+      resetFileHover()
     }
     const enter = (e: DragEvent) => {
       if (!isFileDrag(e.dataTransfer) || !hasTarget()) return
@@ -72,6 +64,11 @@ export function UploadDropZone({ target }: { target: UploadTarget | null }) {
       reset()
       onDrop(e)
     }
+    // A drop a target takes (a folder row, a place) never reaches the listener below, but it still ends the drag.
+    const settle = (e: DragEvent) => {
+      if (isFileDrag(e.dataTransfer)) reset()
+    }
+    window.addEventListener('drop', settle, true)
     window.addEventListener('dragenter', enter)
     window.addEventListener('dragover', over)
     window.addEventListener('dragleave', leave)
@@ -82,12 +79,13 @@ export function UploadDropZone({ target }: { target: UploadTarget | null }) {
       window.removeEventListener('dragover', over)
       window.removeEventListener('dragleave', leave)
       window.removeEventListener('drop', drop)
+      window.removeEventListener('drop', settle, true)
       window.removeEventListener('dragend', reset)
       reset()
     }
   }, [])
 
-  if (!target || !dragging) return null
+  if (!target || !dragging || overTarget) return null
   const refused = target.disabledReason !== null
   const folder = target.dir === '/' ? 'the top folder' : baseName(target.dir)
   return (

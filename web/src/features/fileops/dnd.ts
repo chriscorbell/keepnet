@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState, type DragEvent } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
 import { baseName } from '../../app/paths'
 import type { FileEntry } from '../../proto/generated'
 import { useNodes } from '../nodes/nodes'
+import { useTransfers } from '../transfers/TransferProvider'
+import { uploadDropped } from '../upload/dropFiles'
 import { isInsideOrSame } from './clipboard'
 import { hideDropChip, resetDropChip, showDropChip } from './dropChip'
+import { useConflictResolver, useNotices } from './FileOpsProvider'
 import { entryBlockReason, transferBlockReason, writeBlockReason } from './permissions'
 import { useFileOps } from './useFileOps'
 
@@ -42,6 +45,44 @@ export function endInternalDrag(): void {
 /** True while the drag carries Keepnet items (not files from the desktop). */
 export function isInternalDrag(dt: DataTransfer | null): boolean {
   return dt?.types.includes(INTERNAL_DRAG_MIME) ?? false
+}
+
+/** True while the drag carries files from outside the page (the desktop), not Keepnet's own items or selected text. */
+export function isFileDrag(dt: DataTransfer | null): boolean {
+  return !!dt && Array.from(dt.types ?? []).includes('Files') && !isInternalDrag(dt)
+}
+
+// Drop targets under a desktop file drag publish here, so the page-wide upload overlay can step aside:
+// the highlighted target and its chip say where the files go.
+const hoveredByFileDrag = new Set<object>()
+const fileHoverListeners = new Set<() => void>()
+function notifyFileHover(): void {
+  for (const l of [...fileHoverListeners]) l()
+}
+function setFileHover(by: object, on: boolean): void {
+  if (hoveredByFileDrag.has(by) === on) return
+  if (on) hoveredByFileDrag.add(by)
+  else hoveredByFileDrag.delete(by)
+  notifyFileHover()
+}
+/** Forgets every hovered target (the drag ended). */
+export function resetFileHover(): void {
+  if (hoveredByFileDrag.size === 0) return
+  hoveredByFileDrag.clear()
+  notifyFileHover()
+}
+/** True while a desktop file drag hovers a specific drop target (a folder, a place, a machine). */
+export function useFileDragOnTarget(): boolean {
+  return useSyncExternalStore(
+    (l) => {
+      fileHoverListeners.add(l)
+      return () => {
+        fileHoverListeners.delete(l)
+      }
+    },
+    () => hoveredByFileDrag.size > 0,
+    () => false,
+  )
 }
 
 export interface DropTarget {
@@ -110,6 +151,16 @@ export function decideDrop({ drag, target, transferBlock, targetBlock, sourceBlo
   }
 }
 
+/**
+ * What dropping files from the desktop on `target` would do: upload into that folder, or why it
+ * can't (offline, read-only). Pure, like `decideDrop`.
+ */
+export function decideFileDrop({ target, targetBlock }: { target: DropTarget | null; targetBlock: string | null }): DropDecision {
+  if (!target) return { state: 'idle' }
+  if (targetBlock) return { state: 'invalid', reason: targetBlock }
+  return { state: 'valid', op: 'copy', label: `Upload to ${baseName(target.dir) || target.node}`, hint: null }
+}
+
 /** Alt/Option copies on macOS, Ctrl copies elsewhere. */
 export function isCopyModifier(e: { altKey: boolean; ctrlKey: boolean }, mac: boolean): boolean {
   return mac ? e.altKey : e.ctrlKey
@@ -134,8 +185,9 @@ const IDLE: View = { state: 'idle', reason: null }
  * Makes an element a drop target for Keepnet items: within a node a drop moves (a modifier
  * copies); onto another node it copies, verified, through the hub (a modifier moves). While a
  * drag hovers, a chip next to the pointer says what the drop would do or why it can't. `state`
- * drives the highlight; `reason` is shown as the title while an invalid drag hovers. Drags from the desktop are left alone for
- * the upload drop zone.
+ * drives the highlight; `reason` is shown as the title while an invalid drag hovers. Files dragged
+ * in from the desktop work the same way: the folder takes them as an upload ("Upload to docs"),
+ * ahead of the page-wide upload zone, which only takes what no target does.
  */
 export function useDropTarget(target: DropTarget | null): {
   handlers: DropTargetProps
@@ -144,6 +196,9 @@ export function useDropTarget(target: DropTarget | null): {
 } {
   const { nodes } = useNodes()
   const ops = useFileOps()
+  const { store } = useTransfers()
+  const resolveConflict = useConflictResolver()
+  const notices = useNotices()
   const [view, setView] = useState<View>(IDLE)
   const chipOwner = useRef({})
 
@@ -155,6 +210,7 @@ export function useDropTarget(target: DropTarget | null): {
     return () => {
       endListeners.delete(reset)
       hideDropChip(by)
+      setFileHover(by, false)
     }
   }, [])
 
@@ -184,16 +240,26 @@ export function useDropTarget(target: DropTarget | null): {
     }
   }
 
+  const fileDecision = (): DropDecision => {
+    const targetNode = target ? nodes.find((n) => n.name === target.node) : undefined
+    return decideFileDrop({ target, targetBlock: target ? writeBlockReason(targetNode, target.dir) : null })
+  }
+
   const over = (e: DragEvent) => {
-    if (!isInternalDrag(e.dataTransfer)) return
-    const decision = decideDrop(facts(e))
+    const files = isFileDrag(e.dataTransfer)
+    if (!files && !isInternalDrag(e.dataTransfer)) return
+    const decision = files ? fileDecision() : decideDrop(facts(e))
     if (decision.state === 'idle') {
       show(IDLE)
       hideDropChip(chipOwner.current)
+      setFileHover(chipOwner.current, false)
       return
     }
-    // The innermost target that has an opinion wins; the folder view behind it stays quiet.
-    e.stopPropagation()
+    // The innermost target that has an opinion wins; the folder view behind it stays quiet. A file
+    // drag keeps entering and leaving events flowing to the upload zone (it counts them), but its
+    // dragover stops here: the target decides the cursor.
+    if (!files || e.type === 'dragover') e.stopPropagation()
+    if (files) setFileHover(chipOwner.current, true)
     const at = { x: e.clientX, y: e.clientY }
     if (decision.state === 'valid') {
       e.preventDefault()
@@ -201,6 +267,8 @@ export function useDropTarget(target: DropTarget | null): {
       show({ state: 'valid', reason: null })
       showDropChip(chipOwner.current, { ...at, kind: 'valid', text: decision.label, hint: decision.hint })
     } else {
+      // A refused file drag still cancels the event, or the browser would open the file.
+      if (files) e.preventDefault()
       e.dataTransfer.dropEffect = 'none'
       show({ state: 'invalid', reason: decision.reason })
       showDropChip(chipOwner.current, { ...at, kind: 'invalid', text: decision.reason, hint: null })
@@ -212,9 +280,22 @@ export function useDropTarget(target: DropTarget | null): {
     if (into instanceof Node && e.currentTarget.contains(into)) return
     show(IDLE)
     hideDropChip(chipOwner.current)
+    setFileHover(chipOwner.current, false)
   }
 
   const drop = (e: DragEvent) => {
+    if (isFileDrag(e.dataTransfer)) {
+      const decision = fileDecision()
+      show(IDLE)
+      hideDropChip(chipOwner.current)
+      setFileHover(chipOwner.current, false)
+      if (decision.state === 'idle' || !target) return
+      // Never let the browser open the file; the page-wide zone doesn't get this drop.
+      e.preventDefault()
+      e.stopPropagation()
+      if (decision.state === 'valid') uploadDropped(e.dataTransfer, target, { store, resolveConflict, notices })
+      return
+    }
     if (!isInternalDrag(e.dataTransfer)) return
     const decision = decideDrop(facts(e))
     show(IDLE)

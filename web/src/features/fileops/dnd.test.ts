@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { entry, folder } from '../browser/testData'
 import {
   decideDrop,
+  decideFileDrop,
+  isFileDrag,
   endInternalDrag,
   getInternalDrag,
   INTERNAL_DRAG_MIME,
@@ -130,5 +132,37 @@ describe('the internal drag', () => {
     expect(isInternalDrag({ types: ['Files'] } as unknown as DataTransfer)).toBe(false)
     expect(isInternalDrag({ types: ['DownloadURL', INTERNAL_DRAG_MIME] } as unknown as DataTransfer)).toBe(true)
     expect(isInternalDrag(null)).toBe(false)
+  })
+})
+
+describe('desktop file drags', () => {
+  const dt = (types: string[]) => ({ types }) as unknown as DataTransfer
+
+  it('tells a drag of files from the desktop from Keepnet items and from text', () => {
+    expect(isFileDrag(dt(['Files']))).toBe(true)
+    expect(isFileDrag(dt(['text/plain']))).toBe(false)
+    expect(isFileDrag(dt(['Files', INTERNAL_DRAG_MIME]))).toBe(false)
+    expect(isFileDrag(null)).toBe(false)
+  })
+
+  it('uploads into the hovered folder, and says which', () => {
+    expect(decideFileDrop({ target: { node: 'node-a', dir: '/srv/data/photos' }, targetBlock: null })).toEqual({
+      state: 'valid',
+      op: 'copy',
+      label: 'Upload to photos',
+      hint: null,
+    })
+    expect(decideFileDrop({ target: { node: 'node-a', dir: '/' }, targetBlock: null })).toMatchObject({ label: 'Upload to node-a' })
+  })
+
+  it('gives the reason when the folder is read-only or its machine is offline', () => {
+    expect(decideFileDrop({ target: { node: 'node-a', dir: '/srv/ro' }, targetBlock: 'node-a is offline.' })).toEqual({
+      state: 'invalid',
+      reason: 'node-a is offline.',
+    })
+  })
+
+  it('has no opinion without a target', () => {
+    expect(decideFileDrop({ target: null, targetBlock: null })).toEqual({ state: 'idle' })
   })
 })

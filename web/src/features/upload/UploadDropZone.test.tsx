@@ -57,6 +57,24 @@ describe('UploadDropZone', () => {
     expect(screen.queryByTestId('drop-overlay')).toBeNull()
   })
 
+  it('ends the drag, and starts no upload, when a drop target inside the page takes the drop', () => {
+    mount(target)
+    drag('dragenter', ['Files'])
+    expect(screen.getByTestId('drop-overlay')).toBeTruthy()
+    // A folder row handles the drop and stops it before it bubbles to the window.
+    const row = document.createElement('div')
+    row.addEventListener('drop', (e) => e.stopPropagation())
+    document.body.append(row)
+    const drop = new Event('drop', { bubbles: true, cancelable: true })
+    Object.defineProperty(drop, 'dataTransfer', { value: { types: ['Files'], dropEffect: 'none', items: [], files: [] } })
+    act(() => {
+      row.dispatchEvent(drop)
+    })
+    row.remove()
+    expect(screen.queryByTestId('drop-overlay')).toBeNull()
+    expect(store.getSnapshot()).toHaveLength(0)
+  })
+
   it('allows the drop with a copy cursor', () => {
     mount(target)
     const dt = { types: ['Files'], dropEffect: 'none' }
