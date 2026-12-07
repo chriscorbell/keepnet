@@ -493,7 +493,7 @@ note?: string, };
 export type LargestFilesQuery = { 
 /**
  * Only this node (its name). Every node when omitted. An unknown name is
- * 404 `not_found`.
+ * 404 `node_not_found`.
  */
 node?: string, 
 /**
