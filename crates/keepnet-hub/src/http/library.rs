@@ -1,4 +1,4 @@
-//! Pinned folders and recent files.
+//! Starred folders and files (the API keeps the name "pins") and recent files.
 
 use super::extract::{ApiJson, ApiQuery};
 use super::nodes::resolve_node;
@@ -40,12 +40,16 @@ fn pin_name(node: &str, path: &str) -> String {
 fn pin_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pin> {
     let node: String = r.get(1)?;
     let path: String = r.get(2)?;
-    // Skeleton: every pin is a folder until the kind column exists (0008).
+    let kind = if r.get::<_, String>(4)? == "file" {
+        EntryKind::File
+    } else {
+        EntryKind::Dir
+    };
     let name = pin_name(&node, &path);
     Ok(Pin {
         id: r.get(0)?,
-        kind: EntryKind::Dir,
-        category: FileCategory::from_name(&name, EntryKind::Dir),
+        kind,
+        category: FileCategory::from_name(&name, kind),
         name,
         node,
         path,
@@ -53,8 +57,7 @@ fn pin_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pin> {
     })
 }
 
-const PIN_SELECT: &str =
-    "SELECT p.id, n.name, p.path, p.created_at FROM pins p JOIN nodes n ON n.id = p.node_id";
+const PIN_SELECT: &str = "SELECT p.id, n.name, p.path, p.created_at, p.kind FROM pins p JOIN nodes n ON n.id = p.node_id";
 
 async fn list_pins(State(state): State<Shared>) -> ApiResult<Json<PinList>> {
     let pins = state
@@ -71,15 +74,25 @@ async fn create_pin(
     State(state): State<Shared>,
     ApiJson(req): ApiJson<CreatePinRequest>,
 ) -> ApiResult<Json<Pin>> {
+    let kind = match req.kind {
+        None | Some(EntryKind::Dir) => "dir",
+        Some(EntryKind::File) => "file",
+        Some(_) => return Err(ApiErr::invalid("a starred item is a folder or a file")),
+    };
     let node = resolve_node(&state, &req.node).await?;
     let wire = path::normalize(&req.path).map_err(|e| ApiErr::invalid(e.to_string()))?;
+    if kind == "file" && wire == "/" {
+        return Err(ApiErr::invalid("a starred file needs a file path"));
+    }
     let now = now_ms();
+    // Starring what is already starred returns the existing star, whichever
+    // kind it was starred as.
     let pin = state
         .db
         .call(move |c| {
             c.execute(
-                "INSERT OR IGNORE INTO pins(node_id, path, created_at) VALUES (?1, ?2, ?3)",
-                params![node.id, wire, now],
+                "INSERT OR IGNORE INTO pins(node_id, path, created_at, kind) VALUES (?1, ?2, ?3, ?4)",
+                params![node.id, wire, now, kind],
             )?;
             c.query_row(
                 &format!("{PIN_SELECT} WHERE p.node_id = ?1 AND p.path = ?2"),

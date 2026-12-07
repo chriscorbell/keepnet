@@ -37,6 +37,7 @@ const MIGRATIONS: &[Migration] = &[
     migration!("0005_transfers"),
     migration!("0006_prefs_places"),
     migration!("0007_audit_dest"),
+    migration!("0008_starred"),
     migration!("0009_transfer_dest"),
 ];
 
