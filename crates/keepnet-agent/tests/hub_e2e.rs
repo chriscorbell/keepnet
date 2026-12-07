@@ -820,21 +820,19 @@ async fn places_are_sent_again_when_full_disk_access_changes() {
     let media = sb.data().join("media");
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::create_dir_all(&media).unwrap();
-    let wire = |p: &Path| {
-        keepnet_agent::paths::native_to_wire(keepnet_agent::paths::Flavor::CURRENT, s(p)).unwrap()
-    };
+    let native = |p: &Path| p.to_str().unwrap().to_string();
     let mut cfg = AgentConfig::load(&sb.config_path()).unwrap();
     cfg.index.enabled = false;
     cfg.default_places = false;
-    cfg.start_path = Some(s(&docs).to_string());
+    cfg.start_path = Some(native(&docs));
     cfg.places = vec![
         keepnet_agent::config::PlaceConfig {
             name: "Docs".into(),
-            path: s(&docs).to_string(),
+            path: native(&docs),
         },
         keepnet_agent::config::PlaceConfig {
             name: "Media".into(),
-            path: s(&media).to_string(),
+            path: native(&media),
         },
     ];
     cfg.save(&sb.config_path()).unwrap();
@@ -867,17 +865,14 @@ async fn places_are_sent_again_when_full_disk_access_changes() {
         home_path, conn.hello.home_path,
         "the home folder is unchanged"
     );
-    assert_eq!(start_path, Some(wire(&docs)));
+    assert_eq!(start_path, Some(s(&docs)));
     let got: Vec<_> = places
         .iter()
         .map(|p| (p.name.as_str(), p.path.as_str()))
         .collect();
     assert_eq!(
         got,
-        [
-            ("Docs", wire(&docs).as_str()),
-            ("Media", wire(&media).as_str())
-        ]
+        [("Docs", s(&docs).as_str()), ("Media", s(&media).as_str())]
     );
     assert!(
         conn.next_places_within(Duration::from_millis(500))
