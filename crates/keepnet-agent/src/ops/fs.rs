@@ -527,6 +527,9 @@ mod tests {
         }
     }
 
+    /// A gate keyed by a fixed mount table with Unix rules on every OS (the
+    /// mounts are wire paths), so two folders of one Windows drive can stand
+    /// in for two mounts.
     fn stuck_gate(mounts: &[&str]) -> std::sync::Arc<Gate> {
         use super::super::gate::{Limits, Mounts};
         std::sync::Arc::new(Gate::new(
@@ -555,7 +558,7 @@ mod tests {
             let m = dir.path().join(name);
             std::fs::create_dir(&m).unwrap();
             std::fs::write(m.join("f"), b"x").unwrap();
-            mounts.push(m.to_str().unwrap().to_string());
+            mounts.push(crate::paths::wire(&m));
         }
         let gate = stuck_gate(&["/", &mounts[0], &mounts[1]]);
         let hang = super::super::gate::hang::Hang::new();

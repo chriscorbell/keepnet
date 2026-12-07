@@ -347,6 +347,7 @@ mod tests {
         assert_eq!(dimensions(&text), None);
     }
 
+    // Unix only: named pipes in the file system (mkfifo) are a Unix thing.
     #[cfg(unix)]
     #[test]
     fn a_pipe_in_place_of_the_file_does_not_block() {

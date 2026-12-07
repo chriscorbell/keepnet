@@ -500,6 +500,11 @@ mod gated_file {
     use futures_util::StreamExt;
     use std::io::Write;
 
+    /// The wire path the gate keys the files by. These gates have a Unix
+    /// mount table, so it is a Unix path on every OS; the file itself is in a
+    /// temp folder, which the gate never looks at.
+    const WIRE: &str = "/data/f";
+
     fn open_new(path: &std::path::Path) -> std::fs::File {
         std::fs::OpenOptions::new()
             .write(true)
@@ -512,7 +517,7 @@ mod gated_file {
     async fn writes_and_reads_round_trip_through_the_gate() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.bin");
-        let wire = path.to_str().unwrap().to_string();
+        let wire = WIRE.to_string();
         let gate = Arc::new(gate(&["/"], 2, 2, 10));
         let data: Vec<u8> = (0..=255u8).cycle().take(3 * 1024 * 1024 + 17).collect();
 
@@ -554,7 +559,7 @@ mod gated_file {
             .unwrap()
             .write_all(&[9; 1000])
             .unwrap();
-        let wire = path.to_str().unwrap().to_string();
+        let wire = WIRE.to_string();
         let gate = Arc::new(gate(&["/"], 2, 2, 10));
         for (ask, want) in [(10u64, 10usize), (1000, 1000), (5000, 1000), (0, 0)] {
             let file = GatedFile::new(
@@ -578,7 +583,7 @@ mod gated_file {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         std::fs::write(&path, [1u8; 4096]).unwrap();
-        let wire = path.to_str().unwrap().to_string();
+        let wire = WIRE.to_string();
         let gate = Arc::new(gate(&["/"], 2, 2, 10));
         // Open succeeded (so a quick slot sufficed), then the mount hung and
         // two long calls are stuck in it.
@@ -643,7 +648,7 @@ mod gated_file {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         std::fs::write(&path, [7u8; 4096]).unwrap();
-        let wire = path.to_str().unwrap().to_string();
+        let wire = WIRE.to_string();
         let gate = Arc::new(gate(&["/"], 2, 1, 10).with_file_wait(Duration::from_secs(5)));
         let mut reader = GatedFile::new(
             Arc::clone(&gate),
@@ -668,7 +673,7 @@ mod gated_file {
         // must not free the stuck call's.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
-        let wire = path.to_str().unwrap().to_string();
+        let wire = WIRE.to_string();
         let gate = Arc::new(gate(&["/"], 2, 1, 10));
         let mut file = GatedFile::new(Arc::clone(&gate), &wire, open_new(&path));
         let hang = Hang::new();

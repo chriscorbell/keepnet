@@ -266,13 +266,15 @@ mod tests {
     #[tokio::test]
     async fn opening_on_a_mount_with_every_slot_stuck_fails_fast_and_other_mounts_open() {
         use super::super::gate::{Limits, Mounts, hang::Hang};
+        // The mounts are wire paths keyed with Unix rules on every OS, so two
+        // folders of one Windows drive can stand in for two mounts.
         let dir = tempfile::tempdir().unwrap();
         let mut mounts = Vec::new();
         for name in ["mount-a", "mount-b"] {
             let m = dir.path().join(name);
             std::fs::create_dir(&m).unwrap();
             std::fs::write(m.join("f"), b"hello").unwrap();
-            mounts.push(m.to_str().unwrap().to_string());
+            mounts.push(crate::paths::wire(&m));
         }
         let gate = Arc::new(Gate::new(
             Mounts::fixed(crate::paths::Flavor::Unix, &["/", &mounts[0], &mounts[1]]),
@@ -310,7 +312,7 @@ mod tests {
             let m = dir.path().join(name);
             std::fs::create_dir(&m).unwrap();
             std::fs::write(m.join("f"), vec![7u8; 100_000]).unwrap();
-            mounts.push(m.to_str().unwrap().to_string());
+            mounts.push(crate::paths::wire(&m));
         }
         let gate = Arc::new(Gate::new(
             Mounts::fixed(crate::paths::Flavor::Unix, &["/", &mounts[0], &mounts[1]]),
@@ -364,6 +366,8 @@ mod tests {
         }
     }
 
+    // Unix only: named pipes in the file system (mkfifo) are a Unix thing.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_file_swapped_for_a_pipe_is_not_waited_on() {
         use std::ffi::CString;
