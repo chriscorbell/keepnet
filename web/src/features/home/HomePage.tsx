@@ -1,9 +1,9 @@
 import { Clock, Compass, Plus } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { browseHref, rawHref } from '../../api/urls'
 import { navigate } from '../../app/location'
 import { parentPath } from '../../app/paths'
-import type { FileEntry, RecentItem } from '../../proto/generated'
+import type { FileEntry, Pin, RecentItem } from '../../proto/generated'
 import { EmptyState } from '../../ui/EmptyState'
 import { useDocumentTitle, useNow, useTapOpens } from '../../ui/hooks'
 import { Link } from '../../ui/Link'
@@ -13,11 +13,12 @@ import type { EntryAction, EntryMenuItem } from '../browser/entryMenu'
 import { useNotices } from '../fileops/FileOpsProvider'
 import { recordRecent } from '../library/api'
 import { usePins } from '../library/pins'
+import { starredItem } from '../library/starredItem'
 import { useRecent } from '../library/recent'
 import { useNodes } from '../nodes/nodes'
 import { QuickLook } from '../preview/QuickLook'
 import { useThumbExtensions } from '../preview/Thumb'
-import { MachineCards, PinnedChips } from './Machines'
+import { MachineCards, StarredChips } from './Machines'
 import { fallbackEntry, itemKey, useRecentEntries } from './recentEntries'
 import { RecentFiles } from './RecentFiles'
 import './home.css'
@@ -33,18 +34,20 @@ function useFrozen<T>(value: T, frozen: boolean): T {
   return frozen && snapshot !== null ? snapshot : value
 }
 
-/** `/`: the machines, the pinned folders and the recent files from all of them. */
+/** `/`: the machines, the starred folders and files and the recent files from all of them. */
 export function HomePage() {
   useDocumentTitle('Keepnet')
   const { nodes, status } = useNodes()
   const now = useNow()
   const notices = useNotices()
-  const { pins } = usePins()
+  const { pins, toggle } = usePins()
   const recent = useRecent(HOME_RECENT)
   const thumbs = useThumbExtensions()
   const tapOpens = useTapOpens()
 
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  /** Which list the viewer steps through: the recent files, or the starred files. */
+  const [source, setSource] = useState<'recent' | 'starred'>('recent')
   const [quickLook, setQuickLook] = useState(false)
   /** A recent file whose machine didn't answer a stat: quick look still tries it, with what the list knows. */
   const [unknownKey, setUnknownKey] = useState<string | null>(null)
@@ -52,43 +55,51 @@ export function HomePage() {
   const guarded = useCallback((action: () => void) => (guardRef.current ? guardRef.current(action) : action()), [])
 
   const isOnline = useCallback((node: string) => nodes.find((n) => n.name === node)?.online ?? false, [nodes])
-  const items = useFrozen<readonly RecentItem[]>(recent.items, quickLook)
-  const entries = useRecentEntries(items, isOnline)
+  const starredFiles = useMemo(() => pins.filter((p) => p.kind === 'file').map(starredItem), [pins])
+  const recentItems = useFrozen<readonly RecentItem[]>(recent.items, quickLook && source === 'recent')
+  const starredItems = useFrozen<readonly RecentItem[]>(starredFiles, quickLook && source === 'starred')
+  const items = source === 'starred' ? starredItems : recentItems
+  const entries = useRecentEntries(useMemo(() => [...recentItems, ...starredItems], [recentItems, starredItems]), isOnline)
   const selected = items.find((i) => itemKey(i) === selectedKey) ?? null
   const selectedIndex = selected ? items.indexOf(selected) : -1
 
   const select = useCallback(
     (item: RecentItem) => {
-      if (itemKey(item) === selectedKey) return
-      guarded(() => setSelectedKey(itemKey(item)))
+      if (itemKey(item) === selectedKey && source === 'recent') return
+      guarded(() => {
+        setSource('recent')
+        setSelectedKey(itemKey(item))
+      })
     },
-    [guarded, selectedKey],
+    [guarded, selectedKey, source],
   )
   const open = useCallback(
-    (item: RecentItem) => {
+    (item: RecentItem, from: 'recent' | 'starred' = 'recent') => {
       if (entries.isGone(item)) {
         notices.error(`${item.name} is no longer on ${item.node}.`)
         return
       }
       guarded(() => {
+        setSource(from)
         setSelectedKey(itemKey(item))
         setQuickLook(true)
       })
     },
     [entries, guarded, notices],
   )
+  const openStarred = useCallback((pin: Pin) => open(starredItem(pin), 'starred'), [open])
   const closeQuickLook = useCallback(() => {
     setQuickLook(false)
     // The arrow keys should land on the card again.
     window.requestAnimationFrame(() => {
-      const card = document.querySelector<HTMLElement>('.rc.is-selected .rc-open')
+      const card = document.querySelector<HTMLElement>('.rc.is-selected .rc-open, .chip.is-selected')
       card?.scrollIntoView?.({ block: 'nearest' })
       card?.focus({ preventScroll: true })
     })
   }, [])
   // Stepping through files in quick look keeps the selected card in view beside it.
   useEffect(() => {
-    if (quickLook && selectedKey) document.querySelector('.rc.is-selected')?.scrollIntoView?.({ block: 'nearest' })
+    if (quickLook && selectedKey) document.querySelector('.rc.is-selected, .chip.is-selected')?.scrollIntoView?.({ block: 'nearest' })
   }, [quickLook, selectedKey])
 
   // Quick look needs the file as the machine has it now: ask when it isn't known yet, once per
@@ -155,14 +166,14 @@ export function HomePage() {
         </section>
 
         {pins.length > 0 && (
-          <section className="home-section" aria-labelledby="home-pins-h">
+          <section className="home-section" aria-labelledby="home-starred-h">
             <div className="home-section-head">
-              <h2 id="home-pins-h">Pinned folders</h2>
+              <h2 id="home-starred-h">Starred</h2>
               <Link href="/starred" className="home-more">
-                Manage
+                Show all
               </Link>
             </div>
-            <PinnedChips pins={pins} nodes={nodes} />
+            <StarredChips pins={pins} nodes={nodes} selectedKey={source === 'starred' ? selectedKey : null} onOpenFile={openStarred} />
           </section>
         )}
 
@@ -173,12 +184,12 @@ export function HomePage() {
               Show all
             </Link>
           </div>
-          {items.length > 0 ? (
+          {recentItems.length > 0 ? (
             <RecentFiles
-              items={items}
+              items={recentItems}
               nodes={nodes}
               entries={entries}
-              selectedKey={selected ? itemKey(selected) : null}
+              selectedKey={source === 'recent' && selected ? itemKey(selected) : null}
               now={now}
               thumbs={thumbs}
               tapOpens={tapOpens}
@@ -206,8 +217,10 @@ export function HomePage() {
   }
 
   // The viewer's "⋯" menu: what the cards' own menu offers (Quick look being what is on screen).
+  const selectedStarred = selected ? pins.some((p) => p.node === selected.node && p.path === selected.path) : false
   const viewerMenu: EntryMenuItem[] = [
     { action: 'showInFolder', label: 'Show in folder', reason: null },
+    { action: 'star', label: selectedStarred ? 'Remove from Starred' : 'Star', reason: null, testId: 'action-star' },
     { action: 'download', label: 'Download', reason: selectedOnline ? null : `${selected?.node ?? 'This machine'} is offline. Downloads need it online.` },
   ]
   const onViewerAction = (entry: FileEntry, action: EntryAction) => {
@@ -215,6 +228,8 @@ export function HomePage() {
     if (action === 'showInFolder') {
       // navigate() asks about unsaved edits itself, and Home unmounts (the viewer with it) on arrival.
       navigate(browseHref(selected.node, parentPath(entry.path)))
+    } else if (action === 'star') {
+      void toggle(selected.node, selected.path, 'file')
     } else if (action === 'download') {
       triggerDownload(rawHref(selected.node, entry.path, { download: true }), entry.name)
       recordRecent(selected.node, entry.path, 'downloaded')

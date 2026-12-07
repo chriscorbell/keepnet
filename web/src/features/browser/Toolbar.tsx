@@ -10,11 +10,10 @@ import {
   List,
   ListChecks,
   Pencil,
-  Pin,
-  PinOff,
   RefreshCw,
   Scissors,
   SlidersHorizontal,
+  Star,
   Trash2,
 } from 'lucide-react'
 import { describeError } from '../../api/client'
@@ -132,22 +131,21 @@ function ActionButton({
   )
 }
 
-function PinToggle({ node, path }: { node: string; path: string }) {
+function StarToggle({ node, path }: { node: string; path: string }) {
   const pins = usePins()
   const notices = useNotices()
-  const pin = pins.findPin(node, path)
+  const starred = pins.findPin(node, path) !== undefined
   const toggle = () => {
-    const done = pin ? pins.unpin(pin.id) : pins.pin(node, path)
-    done.catch((e: unknown) => notices.error(describeError(e)))
+    pins.toggle(node, path, 'dir').catch((e: unknown) => notices.error(describeError(e)))
   }
   return (
     <ActionButton
-      testId="pin-folder"
-      icon={pin ? <PinOff size={16} aria-hidden="true" /> : <Pin size={16} aria-hidden="true" />}
-      label={pin ? 'Unpin folder' : 'Pin folder'}
-      title={pin ? 'Remove this folder from the pinned list' : 'Pin this folder to the sidebar'}
+      testId="star-folder"
+      icon={<Star size={16} aria-hidden="true" fill={starred ? 'currentColor' : 'none'} />}
+      label={starred ? 'Remove from Starred' : 'Star folder'}
+      title={starred ? 'Remove this folder from Starred' : 'Star this folder to keep it in the sidebar'}
       reason={null}
-      pressed={pin !== undefined}
+      pressed={starred}
       onClick={toggle}
     />
   )
@@ -262,7 +260,7 @@ export function Toolbar({ node, path, total, zipTotal, selection, view, onView, 
       <div className="toolbar-sep" />
       <UploadButton node={node} dir={path} disabledReason={actions.writeReason} />
       <NewButton variant="toolbar" />
-      <PinToggle node={node} path={path} />
+      <StarToggle node={node} path={path} />
       <ViewOptionsButton options={viewOptions} />
 
       {selection.length > 0 && !selectMode && (

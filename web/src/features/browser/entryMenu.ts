@@ -10,6 +10,7 @@ export type EntryAction =
   | 'quickLook'
   | 'showInFolder'
   | 'details'
+  | 'star'
   | 'download'
   | 'select'
   | 'rename'
@@ -72,7 +73,17 @@ const item = (action: EntryAction, label: string, reason: string | null, danger 
   ...extra,
 })
 
-export function entryMenuItems(kind: EntryKind, reasons: EntryMenuReasons, name = '', opts: { details?: boolean } = {}): EntryMenuItem[] {
+/** "Star" or, when it already is, "Remove from Starred". */
+function starItem(starred: boolean): EntryMenuItem {
+  return item('star', starred ? 'Remove from Starred' : 'Star', null, false, { testId: 'action-star' })
+}
+
+export function entryMenuItems(
+  kind: EntryKind,
+  reasons: EntryMenuReasons,
+  name = '',
+  opts: { details?: boolean; starred?: boolean } = {},
+): EntryMenuItem[] {
   const tail = [
     item('rename', 'Rename', reasons.change),
     item('copyTo', 'Copy to…', reasons.copy),
@@ -82,7 +93,14 @@ export function entryMenuItems(kind: EntryKind, reasons: EntryMenuReasons, name 
   // On a phone the Details pane has no room beside the list: the menu opens it as a sheet.
   const details = opts.details ? [item('details', 'Details', null, false, { testId: 'action-details' })] : []
   if (kind === 'dir') {
-    return [item('open', 'Open', null), item('download', 'Download', reasons.download), ...details, item('select', 'Select', null), ...tail]
+    return [
+      item('open', 'Open', null),
+      item('download', 'Download', reasons.download),
+      ...details,
+      item('select', 'Select', null),
+      starItem(opts.starred ?? false),
+      ...tail,
+    ]
   }
   if (kind === 'file') {
     return [
@@ -91,6 +109,7 @@ export function entryMenuItems(kind: EntryKind, reasons: EntryMenuReasons, name 
       item('download', 'Download', reasons.download),
       ...details,
       item('select', 'Select', null),
+      starItem(opts.starred ?? false),
       ...tail,
     ]
   }
@@ -101,17 +120,26 @@ export function entryMenuItems(kind: EntryKind, reasons: EntryMenuReasons, name 
  * The "⋯" menu of the viewer: the file's row menu without what is already on screen (Quick look,
  * Select, and Open, which is the header's "Open in a new tab"; Details is the viewer's own button, and its sheet on a phone is added by the viewer).
  */
-export function viewerMenuItems(reasons: EntryMenuReasons, name: string): EntryMenuItem[] {
-  return entryMenuItems('file', reasons, name).filter((i) => i.action !== 'quickLook' && i.action !== 'select' && i.action !== 'open')
+export function viewerMenuItems(reasons: EntryMenuReasons, name: string, starred = false): EntryMenuItem[] {
+  return entryMenuItems('file', reasons, name, { starred }).filter((i) => i.action !== 'quickLook' && i.action !== 'select' && i.action !== 'open')
+}
+
+/** What the selection menu needs to know about Starred: whether anything in it can be starred, and whether all of it is. */
+export interface SelectionStars {
+  starrable: boolean
+  allStarred: boolean
 }
 
 /**
  * The menu a right-click inside a selection of several items opens: only what applies to all of
  * them at once (no Open, Quick look or Rename). The download is one zip.
  */
-export function selectionMenuItems(reasons: EntryMenuReasons): EntryMenuItem[] {
+export function selectionMenuItems(reasons: EntryMenuReasons, stars: SelectionStars = { starrable: true, allStarred: false }): EntryMenuItem[] {
   return [
     item('download', 'Download as zip', reasons.download),
+    item('star', stars.allStarred ? 'Remove from Starred' : 'Add to Starred', stars.starrable ? null : "Sockets and devices can't be starred.", false, {
+      testId: 'action-star',
+    }),
     item('copyTo', 'Copy to…', reasons.copy),
     item('moveTo', 'Move to…', reasons.change),
     item('trash', 'Move to trash', reasons.change, true),

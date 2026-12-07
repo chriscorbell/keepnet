@@ -350,15 +350,15 @@ test.describe("signed in", () => {
     await page.screenshot({ path: path.join(SHOTS, `${testInfo.project.name}-admin-ignore-editor.png`) });
   });
 
-  test("pinned", async ({ page }, testInfo) => {
+  test("starred", async ({ page }, testInfo) => {
     const pin = await page.request.post("/api/v1/pins", { headers: CSRF, data: { node: "node-a", path: `${NODE_A_DIR}/docs` } });
     expect(pin.status()).toBeLessThan(300);
     const { id } = (await pin.json()) as { id: number };
     try {
-      await page.goto("/pinned");
-      await expect(page.getByTestId("pinned-page")).toBeVisible();
-      await expect(page.getByTestId("pinned-list")).toBeVisible();
-      await checkLayout(page, testInfo, "pinned");
+      await page.goto("/starred");
+      await expect(page.getByTestId("starred-page")).toBeVisible();
+      await expect(page.getByTestId("starred-list")).toBeVisible();
+      await checkLayout(page, testInfo, "starred");
       // Drawer shows the pin with a reachable remove button.
       if (await hasMobileBar(page)) {
         await openDrawer(page);
@@ -367,7 +367,7 @@ test.describe("signed in", () => {
         const box = (await x.boundingBox())!;
         expect(box.width).toBeGreaterThanOrEqual(MIN);
         expect(box.height).toBeGreaterThanOrEqual(MIN);
-        await page.screenshot({ path: path.join(SHOTS, `${testInfo.project.name}-drawer-pins.png`) });
+        await page.screenshot({ path: path.join(SHOTS, `${testInfo.project.name}-drawer-starred.png`) });
       }
     } finally {
       await page.request.delete(`/api/v1/pins/${id}`, { headers: CSRF });

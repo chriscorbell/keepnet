@@ -20,6 +20,7 @@ import {
   List,
   Pencil,
   Sparkles,
+  Star,
   Trash2,
   type LucideIcon,
 } from 'lucide-react'
@@ -34,6 +35,7 @@ const ICONS: Record<EntryAction, LucideIcon> = {
   quickLook: Eye,
   showInFolder: FolderOpen,
   details: Info,
+  star: Star,
   download: Download,
   select: CheckSquare,
   rename: Pencil,

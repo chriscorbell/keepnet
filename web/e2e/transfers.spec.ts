@@ -80,7 +80,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 const rowFor = (page: Page, p: string) => page.locator(`[data-testid="file-row"][data-path="${p}"]`);
-const pinFor = (page: Page, name: string) => page.getByTestId("pin-item").filter({ hasText: name });
+const pinFor = (page: Page, name: string) => page.getByTestId("starred-item").filter({ hasText: name });
 
 async function openFolder(page: Page, node: string, dir: string): Promise<void> {
   await page.goto(browseUrl(node, dir));

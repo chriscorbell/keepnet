@@ -32,6 +32,7 @@ interface TileProps
   rename: RenameState | null
   selectMode: boolean
   menuOpen: boolean
+  starred: boolean
 }
 
 const Tile = memo(function Tile(p: TileProps) {
@@ -72,7 +73,7 @@ const Tile = memo(function Tile(p: TileProps) {
         })()}
       </div>
       <div className={`tile-name${renaming ? ' is-renaming' : ''}`}>
-        <EntryName node={p.node} entry={entry} disabled={p.disabled} icon={false} rename={renaming} />
+        <EntryName node={p.node} entry={entry} disabled={p.disabled} icon={false} rename={renaming} starred={p.starred} />
       </div>
       <div className="tile-meta">{entry.kind === 'dir' ? 'Folder' : formatSize(entry.size)}</div>
     </div>
@@ -101,6 +102,7 @@ export function FileGrid({
   selectMode = false,
   onEntryMenu,
   menuPath = null,
+  starred,
   onColumns,
   ref,
 }: Props) {
@@ -174,6 +176,7 @@ export function FileGrid({
                     selectMode={selectMode}
                     onEntryMenu={onEntryMenu}
                     menuOpen={menuPath === entry.path}
+                    starred={starred?.has(entry.path) ?? false}
                   />
                 ))}
               </div>

@@ -34,6 +34,8 @@ export interface EntryViewProps {
   onEntryMenu?: (entry: FileEntry, trigger: HTMLElement) => void
   /** The entry whose actions menu is open, if any. */
   menuPath?: string | null
+  /** Paths (in this folder) that are starred: they get a small star after the name. */
+  starred?: ReadonlySet<string>
   ref?: Ref<ViewHandle>
 }
 

@@ -1,9 +1,10 @@
-import { Folder, Server } from 'lucide-react'
+import { Server } from 'lucide-react'
 import { browseHref } from '../../api/urls'
 import { formatRelative } from '../../app/format'
 import { usePrefs } from '../../app/prefs'
 import type { NodeSummary, Pin } from '../../proto/generated'
 import { Link } from '../../ui/Link'
+import { CategoryIcon } from '../browser/icons'
 import { startPathOf } from '../nodes/startFolder'
 import { VolumeBars } from '../nodes/VolumeBars'
 
@@ -45,24 +46,58 @@ export function MachineCards({ nodes, now }: { nodes: readonly NodeSummary[]; no
   )
 }
 
-/** Pinned folders as chips. A folder on an offline machine is dimmed (its listing still comes from the index). */
-export function PinnedChips({ pins, nodes }: { pins: readonly Pin[]; nodes: readonly NodeSummary[] }) {
+/**
+ * Starred folders and files as chips. A folder navigates; a file opens in the viewer (`onOpenFile`).
+ * Anything on an offline machine is dimmed (a folder's listing still comes from the index).
+ */
+export function StarredChips({
+  pins,
+  nodes,
+  selectedKey = null,
+  onOpenFile,
+}: {
+  pins: readonly Pin[]
+  nodes: readonly NodeSummary[]
+  /** The starred file open in the viewer, as `itemKey`. */
+  selectedKey?: string | null
+  onOpenFile: (pin: Pin) => void
+}) {
   return (
-    <ul className="home-pins" aria-label="Pinned folders" data-testid="home-pins">
+    <ul className="home-pins" aria-label="Starred" data-testid="home-starred">
       {pins.map((p) => {
         const online = nodes.find((n) => n.name === p.node)?.online ?? false
+        const title = `${p.node}:${p.path}${online ? '' : ' (offline)'}`
+        const inner = (
+          <>
+            <CategoryIcon category={p.kind === 'dir' ? 'folder' : p.category} size={16} />
+            <span className="chip-name">{p.name}</span>
+            <span className="chip-node">{p.node}</span>
+          </>
+        )
         return (
           <li key={p.id}>
-            <Link
-              href={browseHref(p.node, p.path)}
-              className={`chip${online ? '' : ' is-off'}`}
-              data-testid="home-pin"
-              title={`${p.node}:${p.path}${online ? '' : ' (offline)'}`}
-            >
-              <Folder size={16} aria-hidden="true" className="cat-folder" />
-              <span className="chip-name">{p.name}</span>
-              <span className="chip-node">{p.node}</span>
-            </Link>
+            {p.kind === 'dir' ? (
+              <Link
+                href={browseHref(p.node, p.path)}
+                className={`chip${online ? '' : ' is-off'}`}
+                data-testid="home-starred-item"
+                data-kind="dir"
+                title={title}
+              >
+                {inner}
+              </Link>
+            ) : (
+              <button
+                type="button"
+                className={`chip${online ? '' : ' is-off'}${selectedKey === `${p.node}\n${p.path}` ? ' is-selected' : ''}`}
+                data-testid="home-starred-item"
+                data-kind="file"
+                title={title}
+                onClick={() => onOpenFile(p)}
+              >
+                {inner}
+              </button>
+            )}
           </li>
         )
       })}

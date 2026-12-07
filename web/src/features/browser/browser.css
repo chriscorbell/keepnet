@@ -411,6 +411,12 @@
   flex: none;
   color: var(--text-faint);
 }
+/* The small star after the name of a starred file or folder. */
+.star-badge {
+  display: inline-flex;
+  flex: none;
+  color: var(--c-folder);
+}
 .is-hidden-file .entry-name,
 .is-hidden-file .entry-icon {
   opacity: 0.6;

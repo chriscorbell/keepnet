@@ -1,4 +1,4 @@
-import { Link2 } from 'lucide-react'
+import { Link2, Star } from 'lucide-react'
 import type { MouseEvent } from 'react'
 import { browseHref, rawHref } from '../../api/urls'
 import type { FileEntry } from '../../proto/generated'
@@ -24,6 +24,8 @@ interface Props {
   iconSize?: number
   /** Set while this entry is being renamed: the name becomes an input. */
   rename?: EntryRename | null
+  /** The entry is starred: a small star follows the name. */
+  starred?: boolean
 }
 
 /**
@@ -31,18 +33,28 @@ interface Props {
  * "Save link as", "Open in new tab" and drag-out. A plain click on either only selects (see
  * keepOnRow).
  */
-export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, rename = null }: Props) {
+export function EntryName({ node, entry, disabled, icon = true, iconSize = 18, rename = null, starred = false }: Props) {
   const glyph = icon ? <CategoryIcon category={entry.category} size={iconSize} /> : null
-  const tail = entry.is_symlink ? (
-    <span
-      className="entry-link-badge"
-      role="img"
-      aria-label="Symbolic link"
-      title={entry.link_target ? `Link to ${entry.link_target}` : 'Symbolic link'}
-    >
-      <Link2 size={13} aria-hidden="true" />
-    </span>
-  ) : null
+  const tail =
+    entry.is_symlink || starred ? (
+      <>
+        {entry.is_symlink && (
+          <span
+            className="entry-link-badge"
+            role="img"
+            aria-label="Symbolic link"
+            title={entry.link_target ? `Link to ${entry.link_target}` : 'Symbolic link'}
+          >
+            <Link2 size={13} aria-hidden="true" />
+          </span>
+        )}
+        {starred && (
+          <span className="star-badge" data-testid="star-badge" role="img" aria-label="Starred" title="Starred">
+            <Star size={12} fill="currentColor" aria-hidden="true" />
+          </span>
+        )}
+      </>
+    ) : null
 
   if (rename) {
     return (

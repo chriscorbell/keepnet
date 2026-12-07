@@ -21,6 +21,12 @@ interface Props {
   onClose: () => void
   /** The copy or move was started (the dialog closes). */
   onStarted: () => void
+  /**
+   * Asked when a destination is confirmed, before anything starts. Resolves false to keep the dialog
+   * open and do nothing (a refused "discard unsaved changes?"); the picker itself changes nothing
+   * until the answer is true.
+   */
+  beforeStart?: () => Promise<boolean>
 }
 
 type Listing = { key: string; data: ListResponse } | { key: string; error: ApiError }
@@ -51,7 +57,7 @@ function useFolders(node: string, dir: string, reloads: number) {
  * confirm with "Copy here" or "Move here". Everything the destination or source forbids is said
  * in plain words and turns the confirm button off.
  */
-export function DestinationPicker({ op, node, dir, entries, onClose, onStarted }: Props) {
+export function DestinationPicker({ op, node, dir, entries, onClose, onStarted, beforeStart }: Props) {
   const nodes = useNodeList()
   const fileOps = useFileOps()
   const [destNode, setDestNode] = useState(node)
@@ -110,8 +116,16 @@ export function DestinationPicker({ op, node, dir, entries, onClose, onStarted }
     }
   }, [creating, names, fileOps, destNode, destDir])
 
-  const confirm = () => {
-    if (reason) return
+  // A second press while the question is open must not ask again or start twice.
+  const starting = useRef(false)
+  const confirm = async () => {
+    if (reason || starting.current) return
+    starting.current = true
+    try {
+      if (beforeStart && !(await beforeStart())) return
+    } finally {
+      starting.current = false
+    }
     onStarted()
     void fileOps.transfer(op, node, entries, destDir, destNode)
   }
@@ -123,7 +137,7 @@ export function DestinationPicker({ op, node, dir, entries, onClose, onStarted }
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" disabled={reason !== null} onClick={confirm}>
+          <Button variant="primary" disabled={reason !== null} onClick={() => void confirm()}>
             {verb} here
           </Button>
         </>

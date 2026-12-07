@@ -29,6 +29,7 @@ import { useNotices } from '../fileops/FileOpsProvider'
 import { entryBlockReason, writeBlockReason } from '../fileops/permissions'
 import { useFileOps } from '../fileops/useFileOps'
 import { recordRecent } from '../library/api'
+import { usePins } from '../library/pins'
 import { useNodeList } from '../nodes/nodes'
 import { startPathOf } from '../nodes/startFolder'
 import { useDetailsOpen, setDetailsOpen } from '../details/state'
@@ -143,6 +144,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const clipboard = useClipboard()
   const nodeList = useNodeList()
   const notices = useNotices()
+  const stars = usePins()
 
   // Changes whenever the listing does, so the Details pane asks again about the folder itself.
   const revision = useMemo(() => `${entries.length}-${entries.reduce((m, e) => Math.max(m, e.mtime_ms ?? 0), 0)}`, [entries])
@@ -161,6 +163,14 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   }
   const prevFileIndex = neighbor(-1)
   const nextFileIndex = neighbor(1)
+
+  /** Paths in this folder that are starred (the badge after the name). */
+  const starredPaths = useMemo(() => {
+    const set = new Set<string>()
+    for (const p of stars.pins) if (p.node === node) set.add(p.path)
+    return set
+  }, [stars.pins, node])
+  const isStarred = (e: FileEntry) => starredPaths.has(e.path)
 
   const dispatch = useCallback((action: SelectionAction) => setSel((s) => reduceSelection(s, action, order)), [order])
   const setColumns = useCallback((n: number) => {
@@ -349,6 +359,23 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     else once('paste', () => fileOps.paste({ node, dir: path }))
   }
 
+  /**
+   * Stars `items`, or takes them all off Starred when every one already is. Sockets and devices
+   * can't be starred. Says what happened (the star badge alone is easy to miss on a key press).
+   */
+  const starEntries = (items: readonly FileEntry[]) => {
+    const list = items.filter((e) => e.kind === 'dir' || e.kind === 'file')
+    if (list.length === 0) return
+    const remove = list.every(isStarred)
+    const targets = remove ? list : list.filter((e) => !isStarred(e))
+    for (const e of targets) {
+      const kind = e.kind === 'dir' ? 'dir' : 'file'
+      void (remove ? stars.toggle(node, e.path, kind) : stars.pin(node, e.path, kind))
+    }
+    const what = targets.length === 1 ? `“${targets[0]!.name}”` : `${targets.length} items`
+    notices.info(remove ? `Removed ${what} from Starred` : `Added ${what} to Starred`)
+  }
+
   const exitSelectMode = () => {
     setSelectMode(false)
     dispatch({ type: 'clear' })
@@ -384,13 +411,23 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   const openPicker = (op: 'copy' | 'move', items: readonly FileEntry[]) => {
     const reason = op === 'copy' ? offlineReason : firstReason(items.map(entryReason))
     if (reason) notices.error(reason)
-    else if (op === 'move' && quickLook && editWithin(node, items)) {
-      // Moving the file the viewer holds unsaved edits of: ask once, then close the viewer first (see trashNow).
-      guarded(() => {
-        afterViewer.current = () => setPicker({ op, entries: items })
-        closeQuickLook()
-      })
-    } else setPicker({ op, entries: items })
+    else setPicker({ op, entries: items })
+  }
+
+  /**
+   * Moving the file the viewer holds unsaved edits of loses them, but only once a destination is
+   * confirmed: the picker opens with the edits and the viewer untouched, and this runs when
+   * "Move here" is pressed. It asks once; a "no" keeps the edits, the viewer and the picker. A
+   * "yes" closes the viewer first (see trashNow) and resolves once it is gone, so nothing asks again.
+   */
+  const discardEditsForMove = async (items: readonly FileEntry[]): Promise<boolean> => {
+    if (!quickLook || !editWithin(node, items)) return true
+    if (!(await confirmDiscardEdits())) return false
+    await new Promise<void>((resolve) => {
+      afterViewer.current = resolve
+      closeQuickLook(false)
+    })
+    return true
   }
 
   // The list is inert behind the viewer, so the keyboard goes back to it (and queued work starts) once the viewer is gone.
@@ -436,6 +473,9 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       case 'details':
         setDetailsEntry(entry)
         break
+      case 'star':
+        starEntries([entry])
+        break
       case 'select':
         // It moves the keyboard cursor (and with it the quick look entry): ask about unsaved edits first.
         guarded(() => {
@@ -466,6 +506,9 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       case 'download':
         downloadEntries([entry])
         break
+      case 'star':
+        starEntries([entry])
+        break
       case 'rename':
         // The name is edited in the list: leave the viewer first (through the unsaved-edits check).
         guarded(() => {
@@ -488,6 +531,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   /** The right-click menu of a multi-selection: everything in it acts on all of `items`. */
   const runSelectionAction = (items: readonly FileEntry[], action: EntryAction) => {
     if (action === 'download') downloadEntries(items)
+    else if (action === 'star') starEntries(items)
     else if (action === 'copyTo') openPicker('copy', items)
     else if (action === 'moveTo') openPicker('move', items)
     else if (action === 'trash') trashEntries(items)
@@ -629,8 +673,9 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
         void newFolder()
         return true
       case 'star':
-        // Skeleton: the Starred builder wires this up.
-        return false
+        if (downloadTargets.filter((e) => e.kind !== 'other').length === 0) return false
+        starEntries(downloadTargets)
+        return true
       case 'download':
         if (downloadTargets.length === 0) return false
         downloadEntries(downloadTargets)
@@ -809,9 +854,11 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       return
     }
 
-    // Type-to-select: letters jump to the first entry that starts with them.
+    // Type-to-select: letters jump to the first entry that starts with them. A first S is the
+    // star shortcut instead; in the middle of a word ("sa…", "re-s-ume") it is a letter like the rest.
     const now = Date.now()
-    if (inScope && !e.repeat && isTypeKey(e, typing.current, now)) {
+    const starKey = inScope && fileShortcut(e, isApplePlatform()) === 'star' && !isTyping(typing.current, now)
+    if (inScope && !e.repeat && !starKey && isTypeKey(e, typing.current, now)) {
       e.preventDefault()
       const result = typeAhead(typing.current, e.key, now, sorted.map((x) => x.name), focusIndex)
       typing.current = result.state
@@ -959,6 +1006,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
     selectMode,
     onEntryMenu,
     menuPath: menu?.kind === 'entry' && menu.anchor ? menu.entry.path : null,
+    starred: starredPaths,
     ref: handle,
   }
 
@@ -1036,6 +1084,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
               ? viewerMenuItems(
                   { download: disabled ? offlineTitle(node) : null, change: entryReason(quickEntry), copy: offlineReason },
                   quickEntry.name,
+                  isStarred(quickEntry),
                 )
               : undefined
           }
@@ -1079,7 +1128,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
               copy: offlineReason,
             },
             menu.entry.name,
-            { details: phone },
+            { details: phone, starred: isStarred(menu.entry) },
           )}
           onSelect={(action) => runEntryAction(menu.entry, action)}
           onClose={() => setMenu(null)}
@@ -1098,6 +1147,9 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
                 : ZIP_TOO_LARGE_TITLE,
             change: firstReason(menu.entries.map(entryReason)),
             copy: offlineReason,
+          }, {
+            starrable: menu.entries.some((e) => e.kind === 'dir' || e.kind === 'file'),
+            allStarred: menu.entries.filter((e) => e.kind !== 'other').every(isStarred),
           })}
           onSelect={(action) => runSelectionAction(menu.entries, action)}
           onClose={() => setMenu(null)}
@@ -1165,6 +1217,7 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
           node={node}
           dir={path}
           entries={picker.entries}
+          beforeStart={picker.op === 'move' ? () => discardEditsForMove(picker.entries) : undefined}
           onClose={() => setPicker(null)}
           onStarted={() => {
             setPicker(null)

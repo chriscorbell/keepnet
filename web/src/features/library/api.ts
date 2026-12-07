@@ -1,11 +1,13 @@
 import { request } from '../../api/client'
-import type { Pin, PinList, RecentAction, RecentList, RecordRecentRequest } from '../../proto/generated'
+import type { CreatePinRequest, EntryKind, Pin, PinList, RecentAction, RecentList, RecordRecentRequest } from '../../proto/generated'
 import { ROUTES } from '../../proto/generated'
 
 export const listPins = (signal?: AbortSignal) => request<PinList>(ROUTES.pins, { signal })
 
-export const createPin = (node: string, path: string) =>
-  request<Pin>(ROUTES.pins, { method: 'POST', json: { node, path } })
+export const createPin = (node: string, path: string, kind: EntryKind = 'dir') => {
+  const body: CreatePinRequest = { node, path, kind }
+  return request<Pin>(ROUTES.pins, { method: 'POST', json: body })
+}
 
 export const deletePin = (id: number) => request<void>(ROUTES.pin.replace('{id}', String(id)), { method: 'DELETE' })
 

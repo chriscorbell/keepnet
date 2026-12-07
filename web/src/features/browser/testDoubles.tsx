@@ -26,6 +26,7 @@ const idlePins = {
   status: 'ready' as const,
   pin: async () => undefined,
   unpin: async () => undefined,
+  toggle: async () => undefined,
   findPin: () => undefined,
 }
 export const useIdlePins = () => idlePins

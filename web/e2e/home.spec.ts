@@ -1,4 +1,4 @@
-// Home (`/`): the machines with their status, the pinned folders and the recent files from every
+// Home (`/`): the machines with their status, the starred items and the recent files from every
 // machine. A click selects a recent file, a double-click or Enter opens quick look, "Show in folder"
 // goes to its folder, and a machine card opens the machine at its start folder.
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
@@ -35,7 +35,7 @@ test.afterEach(async ({ page }) => {
   await resetPrefs(page.request);
 });
 
-test("Home is the landing page: machines, pinned folders and recent files", async ({ page }) => {
+test("Home is the landing page: machines, starred items and recent files", async ({ page }) => {
   await page.goto("/");
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByTestId("topbar")).toBeVisible();
@@ -47,7 +47,7 @@ test("Home is the landing page: machines, pinned folders and recent files", asyn
     await expect(machine.getByRole("progressbar").first()).toBeVisible();
   }
 
-  const pin = page.getByTestId("home-pin").filter({ hasText: "docs" });
+  const pin = page.getByTestId("home-starred-item").filter({ hasText: "docs" });
   await expect(pin).toHaveAttribute("href", browseUrl("node-a", DOCS));
 
   await expect(card(page, ABOUT)).toBeVisible();

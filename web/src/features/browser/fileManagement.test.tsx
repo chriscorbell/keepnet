@@ -35,7 +35,7 @@ const h = vi.hoisted(() => {
     drop: { state: 'idle' as 'idle' | 'valid' | 'invalid', reason: null as string | null },
     dropTargets: [] as unknown[],
     recordRecent: vi.fn(),
-    pins: { findPin: vi.fn(), pin: vi.fn(), unpin: vi.fn() },
+    pins: { findPin: vi.fn(), pin: vi.fn(), unpin: vi.fn(), toggle: vi.fn() },
     uploadProps: [] as { node: string; dir: string; disabledReason: string | null }[],
   }
 })
@@ -202,6 +202,7 @@ beforeEach(() => {
   h.pins.findPin.mockReturnValue(undefined)
   h.pins.pin.mockResolvedValue(undefined)
   h.pins.unpin.mockResolvedValue(undefined)
+  h.pins.toggle.mockResolvedValue(undefined)
 })
 afterEach(() => {
   cleanup()
@@ -541,7 +542,7 @@ describe('blocked writes', () => {
 })
 
 describe('toolbar', () => {
-  it('has upload, the New menu and pin with nothing selected, and gives upload the write reason', async () => {
+  it('has upload, the New menu and star with nothing selected, and gives upload the write reason', async () => {
     mockHub()
     mount()
     await screen.findAllByTestId('file-row')
@@ -551,7 +552,7 @@ describe('toolbar', () => {
       expect(newMenuItem(id).getAttribute('aria-disabled')).toBeNull()
     }
     closeNewMenu()
-    expect(screen.getByTestId('pin-folder')).toBeTruthy()
+    expect(screen.getByTestId('star-folder')).toBeTruthy()
     expect(screen.queryByTestId('rename')).toBeNull()
     expect(screen.queryByTestId('trash')).toBeNull()
     expect(screen.queryByTestId('paste')).toBeNull()
@@ -638,19 +639,21 @@ describe('toolbar', () => {
     expect(screen.getByTestId('trash').getAttribute('aria-disabled')).toBeNull()
   })
 
-  it('toggles the pin of the current folder', async () => {
+  it('stars and unstars the current folder', async () => {
     mockHub()
     mount()
     await screen.findAllByTestId('file-row')
-    fireEvent.click(screen.getByTestId('pin-folder'))
-    expect(h.pins.pin).toHaveBeenCalledWith('node-a', '/data')
+    expect(screen.getByTestId('star-folder').getAttribute('aria-label')).toBe('Star folder')
+    fireEvent.click(screen.getByTestId('star-folder'))
+    expect(h.pins.toggle).toHaveBeenCalledWith('node-a', '/data', 'dir')
     cleanup()
     h.pins.findPin.mockReturnValue({ id: 7, node: 'node-a', path: '/data' })
     mount()
     await screen.findAllByTestId('file-row')
-    expect(screen.getByTestId('pin-folder').getAttribute('aria-pressed')).toBe('true')
-    fireEvent.click(screen.getByTestId('pin-folder'))
-    expect(h.pins.unpin).toHaveBeenCalledWith(7)
+    expect(screen.getByTestId('star-folder').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('star-folder').getAttribute('aria-label')).toBe('Remove from Starred')
+    fireEvent.click(screen.getByTestId('star-folder'))
+    expect(h.pins.toggle).toHaveBeenCalledTimes(2)
   })
 })
 

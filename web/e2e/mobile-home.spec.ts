@@ -69,7 +69,7 @@ test("a tap opens a recent file in quick look, and the menu shows it in its fold
 
 test("a machine card and a pinned folder open by tapping", async ({ page }) => {
   await page.goto("/");
-  await page.getByTestId("home-pin").filter({ hasText: "docs" }).tap();
+  await page.getByTestId("home-starred-item").filter({ hasText: "docs" }).tap();
   await expect(page).toHaveURL(new RegExp(`${browseUrl("node-a", DOCS)}$`));
   await page.goto("/");
   await page.locator('[data-testid="machine-card"][data-node="node-a"]').getByTestId("machine-link").tap();

@@ -26,6 +26,7 @@ interface RowProps
   rename: RenameState | null
   selectMode: boolean
   menuOpen: boolean
+  starred: boolean
 }
 
 const Row = memo(function Row(p: RowProps) {
@@ -61,7 +62,7 @@ const Row = memo(function Row(p: RowProps) {
     >
       <div role="gridcell" className={`cell cell-name${renaming ? ' is-renaming' : ''}`}>
         {p.selectMode && <SelectCheck selected={p.selected} />}
-        <EntryName node={p.node} entry={entry} disabled={p.disabled} rename={renaming} />
+        <EntryName node={p.node} entry={entry} disabled={p.disabled} rename={renaming} starred={p.starred} />
       </div>
       <div role="gridcell" className="cell cell-size">
         {entry.kind === 'dir' ? '—' : formatSize(entry.size)}
@@ -116,6 +117,7 @@ export function FileList({
   selectMode = false,
   onEntryMenu,
   menuPath = null,
+  starred,
   ref,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -199,6 +201,7 @@ export function FileList({
                 selectMode={selectMode}
                 onEntryMenu={onEntryMenu}
                 menuOpen={menuPath === entry.path}
+                starred={starred?.has(entry.path) ?? false}
               />
             )
           })}

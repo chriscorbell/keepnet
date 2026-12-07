@@ -106,7 +106,7 @@ beforeEach(() => {
     recentItem('node-a', '/home/alice/pics/cat.png', { category: 'image' }),
     recentItem('node-b', '/srv/old/notes.md'),
   ]
-  pins = [{ id: 1, node: 'node-a', path: '/home/alice/docs', name: 'docs', created_at_ms: 1 }]
+  pins = [{ id: 1, node: 'node-a', path: '/home/alice/docs', name: 'docs', kind: 'dir', category: 'folder', created_at_ms: 1 }]
   statCalls = []
   missing = new Set()
   notices.error.mockReset()
@@ -167,19 +167,63 @@ describe('Home', () => {
     await screen.findAllByTestId('recent-card')
   })
 
-  it('lists pinned folders as links with their machine', async () => {
+  it('lists starred folders as links with their machine', async () => {
     mount()
-    const pin = await screen.findByTestId('home-pin')
+    const pin = await screen.findByTestId('home-starred-item')
     expect(pin.getAttribute('href')).toBe('/n/node-a/home/alice/docs')
     expect(pin.textContent).toContain('docs')
     expect(pin.textContent).toContain('node-a')
   })
 
-  it('hides the pinned section when nothing is pinned', async () => {
+  it('hides the Starred section when nothing is starred', async () => {
     pins = []
     mount()
     await screen.findAllByTestId('recent-card')
-    expect(screen.queryByTestId('home-pins')).toBeNull()
+    expect(screen.queryByTestId('home-starred')).toBeNull()
+  })
+
+  it('lists starred files too; a file opens in the viewer and a folder stays a link', async () => {
+    pins = [
+      ...(pins as unknown[]),
+      { id: 2, node: 'node-a', path: '/home/alice/docs/budget.txt', name: 'budget.txt', kind: 'file', category: 'document', created_at_ms: 2 },
+      { id: 3, node: 'node-a', path: '/home/alice/docs/plan.txt', name: 'plan.txt', kind: 'file', category: 'document', created_at_ms: 3 },
+    ]
+    mount()
+    const items = await screen.findAllByTestId('home-starred-item')
+    expect(items.map((i) => i.getAttribute('data-kind'))).toEqual(['dir', 'file', 'file'])
+    expect(items[0]!.tagName).toBe('A')
+    expect(items[1]!.tagName).toBe('BUTTON')
+    expect(screen.queryByTestId('quicklook')).toBeNull()
+
+    fireEvent.click(items[1]!)
+    await waitFor(() => expect(screen.getByTestId('ql-entry').textContent).toBe('node-a:budget.txt:1234'))
+    expect(items[1]!.className).toContain('is-selected')
+    // Stepping goes through the starred files (not the recent ones), and stops at the ends.
+    expect((screen.getByRole('button', { name: 'Prev' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(screen.getByTestId('ql-entry').textContent).toBe('node-a:plan.txt:1234'))
+    expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('the viewer’s menu on a starred file offers Remove from Starred, which unstars it', async () => {
+    pins = [{ id: 2, node: 'node-a', path: '/home/alice/docs/budget.txt', name: 'budget.txt', kind: 'file', category: 'document', created_at_ms: 2 }]
+    const deleted: string[] = []
+    const base = globalThis.fetch as unknown as (u: string, i?: RequestInit) => Promise<Response>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (u: string, i?: RequestInit) => {
+        if (u.startsWith('/api/v1/pins/') && i?.method === 'DELETE') {
+          deleted.push(u)
+          return new Response(null, { status: 204 })
+        }
+        return base(u, i)
+      }),
+    )
+    mount()
+    fireEvent.click(await screen.findByTestId('home-starred-item'))
+    await screen.findByTestId('ql-entry')
+    fireEvent.click(screen.getByRole('button', { name: 'menu: Remove from Starred' }))
+    await waitFor(() => expect(deleted).toEqual(['/api/v1/pins/2']))
   })
 
   it('shows the add-a-node empty state when there are no machines', () => {

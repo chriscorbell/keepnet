@@ -7,24 +7,35 @@ const labels = (kind: Parameters<typeof entryMenuItems>[0], reasons = free) => e
 
 describe('entryMenuItems', () => {
   it('a file offers every action the contract names', () => {
-    expect(labels('file')).toEqual(['Open', 'Quick look', 'Download', 'Select', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(labels('file')).toEqual(['Open', 'Quick look', 'Download', 'Select', 'Star', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
   })
 
   it('a folder has no quick look', () => {
-    expect(labels('dir')).toEqual(['Open', 'Download', 'Select', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(labels('dir')).toEqual(['Open', 'Download', 'Select', 'Star', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
   })
 
   it('a phone adds Details right after Download, files and folders alike', () => {
     const l = (kind: Parameters<typeof entryMenuItems>[0]) => entryMenuItems(kind, free, 'a.txt', { details: true }).map((i) => i.label)
-    expect(l('file')).toEqual(['Open', 'Quick look', 'Download', 'Details', 'Select', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
-    expect(l('dir')).toEqual(['Open', 'Download', 'Details', 'Select', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(l('file')).toEqual(['Open', 'Quick look', 'Download', 'Details', 'Select', 'Star', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(l('dir')).toEqual(['Open', 'Download', 'Details', 'Select', 'Star', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
     expect(entryMenuItems('file', free, 'a.txt', { details: true }).find((i) => i.action === 'details')?.testId).toBe('action-details')
   })
 
   it('the viewer menu is the file menu without Open, Quick look and Select', () => {
-    expect(viewerMenuItems(free, 'a.txt').map((i) => i.label)).toEqual(['Download', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(viewerMenuItems(free, 'a.txt').map((i) => i.label)).toEqual(['Download', 'Star', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
     const offline = viewerMenuItems({ download: 'node-a is offline.', change: 'read-only', copy: null }, 'a.txt')
-    expect(offline.map((i) => i.reason)).toEqual(['node-a is offline.', 'read-only', null, 'read-only', 'read-only'])
+    expect(offline.map((i) => i.reason)).toEqual(['node-a is offline.', null, 'read-only', null, 'read-only', 'read-only'])
+  })
+
+  it('the star item says Star, or Remove from Starred for an item that is starred', () => {
+    const starLabel = (kind: Parameters<typeof entryMenuItems>[0], starred: boolean) =>
+      entryMenuItems(kind, free, 'a.txt', { starred }).find((i) => i.action === 'star')?.label
+    expect(starLabel('file', false)).toBe('Star')
+    expect(starLabel('file', true)).toBe('Remove from Starred')
+    expect(starLabel('dir', false)).toBe('Star')
+    expect(starLabel('dir', true)).toBe('Remove from Starred')
+    expect(viewerMenuItems(free, 'a.txt', true).find((i) => i.action === 'star')?.label).toBe('Remove from Starred')
+    expect(entryMenuItems('file', free).find((i) => i.action === 'star')?.reason).toBeNull()
   })
 
   it('anything else can only be renamed or trashed (and selected)', () => {
@@ -51,10 +62,15 @@ describe('entryMenuItems', () => {
 
 describe('selectionMenuItems', () => {
   it('offers only what applies to several items: a zip, copy, move and trash (no Open, Quick look or Rename)', () => {
-    expect(selectionMenuItems(free).map((i) => i.label)).toEqual(['Download as zip', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(selectionMenuItems(free).map((i) => i.label)).toEqual(['Download as zip', 'Add to Starred', 'Copy to…', 'Move to…', 'Move to trash'])
     const items = selectionMenuItems({ download: 'too large', change: 'read-only', copy: null })
-    expect(items.map((i) => i.reason)).toEqual(['too large', null, 'read-only', 'read-only'])
+    expect(items.map((i) => i.reason)).toEqual(['too large', null, null, 'read-only', 'read-only'])
     expect(items.at(-1)).toMatchObject({ action: 'trash', danger: true })
+  })
+
+  it('the star item removes when everything selected is starred, and is off when nothing can be starred', () => {
+    expect(selectionMenuItems(free, { starrable: true, allStarred: true }).find((i) => i.action === 'star')?.label).toBe('Remove from Starred')
+    expect(selectionMenuItems(free, { starrable: false, allStarred: false }).find((i) => i.action === 'star')?.reason).toMatch(/can't be starred/)
   })
 })
 
@@ -118,6 +134,7 @@ describe('files the hub only downloads', () => {
       'Quick look',
       'Download',
       'Select',
+      'Star',
       'Rename',
       'Copy to…',
       'Move to…',

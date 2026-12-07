@@ -166,6 +166,7 @@ describe('the actions menu', () => {
       'Quick look',
       'Download',
       'Select',
+      'Star',
       'Rename',
       'Copy to…',
       'Move to…',
@@ -819,7 +820,7 @@ describe('the right-click menu', () => {
     // false: the browser's own menu was prevented.
     expect(rightClick(rowFor('b.txt').querySelector('a.entry-name')!)).toBe(false)
     const menu = await screen.findByRole('menu', { name: 'Actions for b.txt' })
-    expect(labels(menu)).toEqual(['Open', 'Quick look', 'Download', 'Select', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(labels(menu)).toEqual(['Open', 'Quick look', 'Download', 'Select', 'Star', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
     expect(selectedPaths()).toEqual(['/data/b.txt'])
     // A popover at the pointer, not a sheet.
     expect(document.querySelector('.entry-menu')?.classList.contains('is-sheet')).toBe(false)
@@ -846,7 +847,7 @@ describe('the right-click menu', () => {
     fireEvent.click(rowFor('b.txt'), { ctrlKey: true })
     rightClick(rowFor('b.txt'))
     const menu = await screen.findByRole('menu', { name: 'Actions for 2 items' })
-    expect(labels(menu)).toEqual(['Download as zip', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(labels(menu)).toEqual(['Download as zip', 'Add to Starred', 'Copy to…', 'Move to…', 'Move to trash'])
     expect(selectedPaths()).toEqual(['/data/a.png', '/data/b.txt'])
     fireEvent.click(item(menu, 'Move to trash'))
     expect(h.ops.trash).toHaveBeenCalledWith('node-a', [

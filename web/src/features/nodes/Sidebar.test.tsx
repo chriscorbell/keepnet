@@ -55,7 +55,7 @@ vi.mock('./nodes', () => ({
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 
-let pins: { id: number; node: string; path: string; name: string; created_at_ms: number }[]
+let pins: { id: number; node: string; path: string; name: string; kind: string; category: string; created_at_ms: number }[]
 let recent: unknown[]
 let deleted: string[]
 
@@ -66,7 +66,7 @@ beforeEach(() => {
   dropTargets.length = 0
   dropState = 'idle'
   deleted = []
-  pins = [{ id: 1, node: 'node-a', path: '/docs/taxes', name: 'taxes', created_at_ms: 1 }]
+  pins = [{ id: 1, node: 'node-a', path: '/docs/taxes', name: 'taxes', kind: 'dir', category: 'folder', created_at_ms: 1 }]
   recent = Array.from({ length: 8 }, (_, i) => ({ node: 'node-a', path: `/docs/f${i}.txt`, name: `f${i}.txt`, category: 'document', action: 'previewed', at_ms: 100 - i }))
   resetPins()
   resetRecent()
@@ -92,18 +92,28 @@ afterEach(() => {
 const mountSidebar = (route: Parameters<typeof Sidebar>[0]['route'] = { name: 'home' }) => render(<Sidebar route={route} onClose={() => undefined} />)
 
 describe('Sidebar library', () => {
-  it('lists pinned folders as links to their folder, with the node muted', async () => {
+  it('lists starred folders as links to their folder, with the node muted', async () => {
     mountSidebar()
-    const list = await screen.findByTestId('sidebar-pins')
+    const list = await screen.findByTestId('sidebar-starred')
     const link = within(list).getByRole('link', { name: /taxes/ })
     expect(link.getAttribute('href')).toBe('/n/node-a/docs/taxes')
     expect(link.textContent).toContain('node-a')
   })
 
-  it('unpins from the X button', async () => {
+  it('lists a starred file as a link that opens it in its folder, and it is not a drop target', async () => {
+    pins = [...pins, { id: 2, node: 'node-a', path: '/docs/report.pdf', name: 'report.pdf', kind: 'file', category: 'document', created_at_ms: 2 }]
     mountSidebar()
-    fireEvent.click(await screen.findByRole('button', { name: 'Unpin taxes' }))
-    await waitFor(() => expect(screen.queryByTestId('sidebar-pins')).toBeNull())
+    const list = await screen.findByTestId('sidebar-starred')
+    const link = within(list).getByRole('link', { name: /report\.pdf/ })
+    expect(link.getAttribute('href')).toBe('/n/node-a/docs?open=%2Fdocs%2Freport.pdf')
+    expect(dropTargets).not.toContainEqual({ node: 'node-a', dir: '/docs/report.pdf' })
+    expect(screen.getByRole('button', { name: 'Remove report.pdf from Starred' })).toBeTruthy()
+  })
+
+  it('removes from Starred with the X button', async () => {
+    mountSidebar()
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove taxes from Starred' }))
+    await waitFor(() => expect(screen.queryByTestId('sidebar-starred')).toBeNull())
     expect(deleted).toEqual(['/api/v1/pins/1'])
   })
 
@@ -115,12 +125,12 @@ describe('Sidebar library', () => {
     expect(screen.getByRole('link', { name: 'Show all' }).getAttribute('href')).toBe('/recent')
   })
 
-  it('hides Pinned and Recent when there is nothing in them', async () => {
+  it('hides Starred and Recent when there is nothing in them', async () => {
     pins = []
     recent = []
     mountSidebar()
     await screen.findByRole('link', { name: 'Trash' })
-    expect(screen.queryByTestId('sidebar-pins')).toBeNull()
+    expect(screen.queryByTestId('sidebar-starred')).toBeNull()
     expect(screen.queryByTestId('sidebar-recent')).toBeNull()
   })
 
@@ -133,9 +143,9 @@ describe('Sidebar library', () => {
     expect(screen.queryByText('Coming in a later version')).toBeNull()
   })
 
-  it('makes every node and every pin a drop target', async () => {
+  it('makes every node and every starred folder a drop target', async () => {
     mountSidebar()
-    await screen.findByTestId('sidebar-pins')
+    await screen.findByTestId('sidebar-starred')
     expect(dropTargets).toContainEqual({ node: 'node-a', dir: '/home/alice/files' })
     expect(dropTargets).toContainEqual({ node: 'node-b', dir: '/' })
     expect(dropTargets).toContainEqual({ node: 'node-a', dir: '/docs/taxes' })
@@ -143,7 +153,7 @@ describe('Sidebar library', () => {
 
   it('makes every place a drop target too', async () => {
     mountSidebar({ name: 'browse', node: 'node-a', path: '/home/alice' })
-    await screen.findByTestId('sidebar-pins')
+    await screen.findByTestId('sidebar-starred')
     expect(dropTargets).toContainEqual({ node: 'node-a', dir: '/home/alice/Downloads' })
     expect(dropTargets).toContainEqual({ node: 'node-a', dir: '/mnt/storage' })
   })

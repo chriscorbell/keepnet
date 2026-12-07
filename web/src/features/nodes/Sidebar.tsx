@@ -1,4 +1,4 @@
-import { Activity, ChevronRight, Folder, HardDrive, Settings2, Sun, Moon, Trash2, Layers, X } from 'lucide-react'
+import { Activity, ChevronRight, HardDrive, Settings2, Sun, Moon, Trash2, Layers, X } from 'lucide-react'
 import { useCallback, useId, useState } from 'react'
 import { browseHref, openFileHref } from '../../api/urls'
 import { usePrefs } from '../../app/prefs'
@@ -117,24 +117,32 @@ function NodeItem({ n, openPath, now, expanded, onToggle }: NodeItemProps) {
   )
 }
 
-/** A pinned folder: a link, its node in muted text, an unpin button on hover, and a drop target. */
-function PinItem({ pin, active, onUnpin }: { pin: Pin; active: boolean; onUnpin: (id: number) => void }) {
-  const drop = useDropTarget({ node: pin.node, dir: pin.path })
+/** A starred folder or file: a link, its node in muted text, a remove button on hover. Folders are drop targets; files aren't. */
+function StarredItem({ pin, active, onRemove }: { pin: Pin; active: boolean; onRemove: (id: number) => void }) {
+  const isDir = pin.kind === 'dir'
+  const drop = useDropTarget(isDir ? { node: pin.node, dir: pin.path } : null)
   return (
     <li className="pin-item">
       <Link
-        href={browseHref(pin.node, pin.path)}
+        href={isDir ? browseHref(pin.node, pin.path) : openFileHref(pin.node, pin.path)}
         className={`side-link${drop.state === 'idle' ? '' : ` is-drop-${drop.state}`}`}
-        data-testid="pin-item"
+        data-testid="starred-item"
+        data-kind={pin.kind}
         aria-current={active ? 'page' : undefined}
         title={drop.state === 'invalid' ? (drop.reason ?? undefined) : `${pin.node}:${pin.path}`}
         {...drop.handlers}
       >
-        <Folder size={16} aria-hidden="true" />
+        <CategoryIcon category={isDir ? 'folder' : pin.category} size={16} />
         <span className="side-link-name">{pin.name}</span>
         <span className="side-link-node">{pin.node}</span>
       </Link>
-      <button type="button" className="icon-btn pin-x" aria-label={`Unpin ${pin.name}`} title="Unpin" onClick={() => onUnpin(pin.id)}>
+      <button
+        type="button"
+        className="icon-btn pin-x"
+        aria-label={`Remove ${pin.name} from Starred`}
+        title="Remove from Starred"
+        onClick={() => onRemove(pin.id)}
+      >
         <X size={14} aria-hidden="true" />
       </button>
     </li>
@@ -203,16 +211,16 @@ export function Sidebar({ route, onClose }: { route: Route; onClose: () => void 
           <>
             <h2 className="side-heading">
               <Link href="/starred" className="side-heading-link">
-                Pinned
+                Starred
               </Link>
             </h2>
-            <ul className="side-items" data-testid="sidebar-pins">
+            <ul className="side-items" data-testid="sidebar-starred">
               {pins.map((p) => (
-                <PinItem
+                <StarredItem
                   key={p.id}
                   pin={p}
-                  active={route.name === 'browse' && route.node === p.node && route.path === p.path}
-                  onUnpin={(id) => void unpin(id)}
+                  active={p.kind === 'dir' && route.name === 'browse' && route.node === p.node && route.path === p.path}
+                  onRemove={(id) => void unpin(id)}
                 />
               ))}
             </ul>

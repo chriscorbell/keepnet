@@ -138,7 +138,7 @@
   width: 84px;
 }
 
-/* Pinned folders */
+/* Starred folders and files */
 .home-pins {
   list-style: none;
   margin: 0;
@@ -167,6 +167,14 @@
 }
 .chip.is-off {
   opacity: 0.65;
+}
+button.chip {
+  font: inherit;
+  cursor: pointer;
+}
+.chip.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-bg);
 }
 .chip svg {
   flex: none;
