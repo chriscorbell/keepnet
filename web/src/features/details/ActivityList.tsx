@@ -9,6 +9,8 @@ import { actionLabel, parseLocation } from '../audit/filters'
 import type { useActivity } from './useDetails'
 
 interface Props {
+  /** The machine the log is for. */
+  node: string
   /** The wire path the log is for: rows about something inside it say which. */
   path: string
   state: ReturnType<typeof useActivity>
@@ -19,20 +21,40 @@ function actorLabel(actor: string): string {
   return actor === 'owner' ? 'You' : actor
 }
 
+/** Separates the source from the destination in a transfer's target. */
+const TRANSFER_ARROW = ' -> '
+
 /**
  * What to say about a row's target besides the action: the part below `path` (`docs/a.txt`)
  * when it is inside, just its name when it is somewhere else (the old name of a renamed item),
  * and nothing when it is `path` itself.
+ *
+ * A copy or move between machines has a target like `node-a:/docs/a.txt -> node-b:/backup`.
+ * On the source's own Activity (same machine, same path) the row says where it went
+ * (`to node-b:/backup`); inside a folder that holds the source, the source's path below it; and
+ * anywhere else (it was found by where it arrived) where it came from (`from node-a:/docs/a.txt`).
  */
-export function relativeTarget(target: string, path: string): string {
+export function relativeTarget(action: string, target: string, node: string, path: string): string {
+  const base = path === '/' ? '/' : `${path}/`
+  if (action.startsWith('transfer.')) {
+    const at = target.indexOf(TRANSFER_ARROW)
+    if (at >= 0) {
+      const from = target.slice(0, at)
+      const source = parseLocation(from)
+      if (source?.node === node) {
+        if (source.path === path) return `to ${target.slice(at + TRANSFER_ARROW.length)}`
+        if (source.path.startsWith(base)) return source.path.slice(base.length)
+      }
+      return `from ${from}`
+    }
+  }
   const loc = parseLocation(target)
   if (!loc || loc.path === path) return ''
-  const base = path === '/' ? '/' : `${path}/`
   return loc.path.startsWith(base) ? loc.path.slice(base.length) : baseName(loc.path)
 }
 
-function Row({ item, path, now }: { item: AuditEntry; path: string; now: number }) {
-  const inside = relativeTarget(item.target, path)
+function Row({ item, node, path, now }: { item: AuditEntry; node: string; path: string; now: number }) {
+  const inside = relativeTarget(item.action, item.target, node, path)
   const failed = item.result !== 'ok'
   return (
     <li className="details-act-row" data-testid="details-activity-row">
@@ -64,7 +86,7 @@ function Row({ item, path, now }: { item: AuditEntry; path: string; now: number 
 }
 
 /** The Activity tab: what happened to this path, newest first. */
-export function ActivityList({ path, state }: Props) {
+export function ActivityList({ node, path, state }: Props) {
   const now = useNow()
   if (state.status === 'idle' || state.status === 'loading') {
     return (
@@ -96,7 +118,7 @@ export function ActivityList({ path, state }: Props) {
     <>
       <ol className="details-act" aria-label="Activity" data-testid="details-activity-list">
         {state.entries.map((item) => (
-          <Row key={item.id} item={item} path={path} now={now} />
+          <Row key={item.id} item={item} node={node} path={path} now={now} />
         ))}
       </ol>
       {state.moreError && (

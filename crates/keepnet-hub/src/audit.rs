@@ -118,24 +118,34 @@ pub fn parse_target(raw: &str) -> Result<(String, String), String> {
 /// The `target` filter's clause and arguments for the location `node:path`
 /// (already normalized): rows whose target is that location or inside it, plus
 /// the changes that put something there (a successful rename, move or copy
-/// records where the item went in `dest`; see migration 0007).
+/// records where the item went in `dest`; see migrations 0007 and 0009), plus
+/// the transfers that took it as their source.
+///
+/// A transfer's target is `node-a:/src -> node-b:/dir`, which is neither the
+/// source path nor inside it, so its own branch matches the targets that start
+/// with `node:/path -> `. (Its source's folders match as "inside"; its
+/// destination, an item of `dir`, matches through `dest`.)
 ///
 /// Both columns are indexed, and "inside" is the range of strings that start
 /// with `node:/path/`: from that prefix up to the same text with its last `/`
-/// replaced by the next character (`0`). Comparisons are binary (so exact:
+/// replaced by the next character (`0`); the transfer form is the same with
+/// ` -> ` and its last space replaced by `!`. Comparisons are binary (so exact:
 /// the match is case-sensitive, and `%` and `_` are ordinary characters, as
 /// there is no `LIKE`), and `/a/b` never matches `/a/bc`.
 ///
-/// `EXPLAIN QUERY PLAN` shows `MULTI-INDEX OR` over `audit_target_idx` and
-/// `audit_dest_idx` for this clause (see the test `the_target_filter_uses_its_indexes`).
+/// `EXPLAIN QUERY PLAN` shows one search of `audit_target_idx` or `audit_dest_idx`
+/// per branch, merged as a union (see the test `the_target_filter_uses_its_indexes`).
 fn target_clause(node: &str, path: &str, args: &mut Vec<Value>) -> String {
     let exact = format!("{node}:{path}");
     // The root's prefix is `node:/` too, so everything on the node is inside.
     let prefix = format!("{node}:{}/", path.trim_end_matches('/'));
     let upper = format!("{}0", &prefix[..prefix.len() - 1]);
+    let source = format!("{exact} -> ");
+    let source_upper = format!("{}!", &source[..source.len() - 1]);
     // One indexed lookup per column and shape, so the planner can't pick a
     // walk down the primary key (which is what it does for a `before` cursor,
-    // and would read the whole table for a location with few rows).
+    // and would read the whole table for a location with few rows). The
+    // arguments are pushed in the order of the branches' placeholders.
     let mut branches = Vec::new();
     for col in ["target", "dest"] {
         branches.push(format!("SELECT id FROM audit_log WHERE {col} = ?"));
@@ -148,8 +158,8 @@ fn target_clause(node: &str, path: &str, args: &mut Vec<Value>) -> String {
             Value::Text(upper.clone()),
         ]);
     }
-    // The arguments above were pushed per column; the placeholders per branch
-    // consume them in that same order (exact, prefix, upper).
+    branches.push("SELECT id FROM audit_log WHERE target >= ? AND target < ?".to_string());
+    args.extend([Value::Text(source), Value::Text(source_upper)]);
     format!("id IN ({})", branches.join(" UNION "))
 }
 
@@ -859,6 +869,366 @@ mod tests {
         );
     }
 
+    /// Transfer rows as a hub writes them: action, target, result, the `dest`
+    /// a current hub records, and the `dest` the backfill gives the same row
+    /// from the job records the legacy database below keeps.
+    type TransferRow = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+
+    const TRANSFERS: &[TransferRow] = &[
+        // A copy of a file, a move of a folder, a copy that was renamed.
+        (
+            "transfer.copy",
+            "node-a:/src/a.txt -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/a.txt"),
+            Some("node-b:/dst/a.txt"),
+        ),
+        (
+            "transfer.move",
+            "node-a:/src/dir -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/dir"),
+            Some("node-b:/dst/dir"),
+        ),
+        (
+            "transfer.copy",
+            "node-a:/src/b.txt -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/b (2).txt"),
+            Some("node-b:/dst/b (2).txt"),
+        ),
+        // The same source copied over itself twice: both jobs agree.
+        (
+            "transfer.copy",
+            "node-a:/src/e.txt -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/e.txt"),
+            Some("node-b:/dst/e.txt"),
+        ),
+        (
+            "transfer.copy",
+            "node-a:/src/e.txt -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/e.txt"),
+            Some("node-b:/dst/e.txt"),
+        ),
+        // Failed: nothing arrived anywhere.
+        (
+            "transfer.copy",
+            "node-a:/src/c.txt -> node-b:/dst",
+            "io",
+            None,
+            None,
+        ),
+        // Its job was dismissed.
+        (
+            "transfer.copy",
+            "node-a:/src/gone.txt -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/gone.txt"),
+            None,
+        ),
+        // Two jobs with this source and folder ended differently; which row is
+        // which can't be told, so the backfill leaves both.
+        (
+            "transfer.copy",
+            "node-a:/src/d.txt -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/d.txt"),
+            None,
+        ),
+        (
+            "transfer.copy",
+            "node-a:/src/d.txt -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/d (2).txt"),
+            None,
+        ),
+        // Copied twice into one folder; the first job (saved as g.txt) was
+        // dismissed, the second (saved as "g (2).txt") is left. One job for
+        // two rows: the first row must not take the second's path, and which
+        // row is which can't be told, so both stay empty.
+        (
+            "transfer.copy",
+            "node-a:/src/g.txt -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/g.txt"),
+            None,
+        ),
+        (
+            "transfer.copy",
+            "node-a:/src/g.txt -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/g (2).txt"),
+            None,
+        ),
+        // Only a copy's job is left, not a move's.
+        (
+            "transfer.move",
+            "node-a:/src/f.txt -> node-b:/dst",
+            "ok",
+            Some("node-b:/dst/f.txt"),
+            None,
+        ),
+        // Between folders of one node.
+        (
+            "transfer.copy",
+            "node-b:/dst/a.txt -> node-b:/other",
+            "ok",
+            Some("node-b:/other/a.txt"),
+            Some("node-b:/other/a.txt"),
+        ),
+    ];
+
+    async fn transfers() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("k.db")).unwrap();
+        for (a, t, r, dest, _) in TRANSFERS {
+            record_with_dest(&db, "owner", a, t, r, "", *dest).await;
+        }
+        (dir, db)
+    }
+
+    /// The same rows as a release from before transfers recorded `dest`, with
+    /// the job records it kept (all but the dismissed job's), migrated by this
+    /// one.
+    async fn transfers_legacy() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        crate::db::create_at_version(&path, 7, |c| {
+            for (id, name) in [("na", "node-a"), ("nb", "node-b")] {
+                c.execute(
+                    "INSERT INTO nodes(id, name, credential_hash, enrolled_at) \
+                     VALUES (?1, ?2, 'x', 1)",
+                    params![id, name],
+                )?;
+            }
+            // job, kind, source node, dest node, dest dir, then the item's
+            // source, status and final path.
+            let items = [
+                (
+                    "j1",
+                    "copy",
+                    "na",
+                    "nb",
+                    "/dst",
+                    "/src/a.txt",
+                    "done",
+                    Some("/dst/a.txt"),
+                ),
+                (
+                    "j2",
+                    "move",
+                    "na",
+                    "nb",
+                    "/dst",
+                    "/src/dir",
+                    "done",
+                    Some("/dst/dir"),
+                ),
+                (
+                    "j3",
+                    "copy",
+                    "na",
+                    "nb",
+                    "/dst",
+                    "/src/b.txt",
+                    "done",
+                    Some("/dst/b (2).txt"),
+                ),
+                (
+                    "j4",
+                    "copy",
+                    "na",
+                    "nb",
+                    "/dst",
+                    "/src/e.txt",
+                    "done",
+                    Some("/dst/e.txt"),
+                ),
+                (
+                    "j5",
+                    "copy",
+                    "na",
+                    "nb",
+                    "/dst",
+                    "/src/e.txt",
+                    "done",
+                    Some("/dst/e.txt"),
+                ),
+                (
+                    "j6",
+                    "copy",
+                    "na",
+                    "nb",
+                    "/dst",
+                    "/src/c.txt",
+                    "failed",
+                    None,
+                ),
+                (
+                    "j7",
+                    "copy",
+                    "na",
+                    "nb",
+                    "/dst",
+                    "/src/d.txt",
+                    "done",
+                    Some("/dst/d.txt"),
+                ),
+                (
+                    "j8",
+                    "copy",
+                    "na",
+                    "nb",
+                    "/dst",
+                    "/src/d.txt",
+                    "done",
+                    Some("/dst/d (2).txt"),
+                ),
+                (
+                    "j9",
+                    "copy",
+                    "na",
+                    "nb",
+                    "/dst",
+                    "/src/f.txt",
+                    "done",
+                    Some("/dst/f.txt"),
+                ),
+                (
+                    "j10",
+                    "copy",
+                    "nb",
+                    "nb",
+                    "/other",
+                    "/dst/a.txt",
+                    "done",
+                    Some("/other/a.txt"),
+                ),
+                (
+                    "j11",
+                    "copy",
+                    "na",
+                    "nb",
+                    "/dst",
+                    "/src/g.txt",
+                    "done",
+                    Some("/dst/g (2).txt"),
+                ),
+            ];
+            for (job, kind, sn, dn, dir, source, status, dest) in items {
+                c.execute(
+                    "INSERT INTO transfer_jobs(id, kind, source_node_id, dest_node_id, \
+                     dest_dir, state, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'done', 1, 1)",
+                    params![job, kind, sn, dn, dir],
+                )?;
+                c.execute(
+                    "INSERT INTO transfer_items(job_id, idx, source, name, kind, status, \
+                     conflict, receive_id, dest) \
+                     VALUES (?1, 0, ?2, 'n', 'file', ?3, 'ask', ?1, ?4)",
+                    params![job, source, status, dest],
+                )?;
+            }
+            for (a, t, r, _, _) in TRANSFERS {
+                c.execute(
+                    "INSERT INTO audit_log(at, actor, action, target, result, detail) \
+                     VALUES (1, 'owner', ?1, ?2, ?3, '')",
+                    params![a, t, r],
+                )?;
+            }
+            Ok(())
+        });
+        let db = Db::open(&path).unwrap();
+        (dir, db)
+    }
+
+    #[tokio::test]
+    async fn the_transfer_backfill_fills_what_a_current_hub_writes_and_no_more() {
+        let (_a, new) = transfers().await;
+        let (_b, old) = transfers_legacy().await;
+        let (new, old) = (dests(&new).await, dests(&old).await);
+        assert_eq!(new.len(), TRANSFERS.len());
+        assert_eq!(old.len(), TRANSFERS.len());
+        for (i, (_, _, _, written, backfilled)) in TRANSFERS.iter().enumerate() {
+            assert_eq!(new[i].1.as_deref(), *written, "new row {i}");
+            assert_eq!(old[i].1.as_deref(), *backfilled, "backfilled row {i}");
+        }
+        // Rows that don't need the backfill are the same either way.
+        assert_eq!(new[0], old[0]);
+    }
+
+    #[tokio::test]
+    async fn the_target_filter_finds_a_transfer_at_its_source_and_its_destination() {
+        for (_dir, db) in [transfers().await, transfers_legacy().await] {
+            // The source file itself, not another file in its folder.
+            assert_eq!(
+                at(&db, "node-a:/src/a.txt").await,
+                ["transfer.copy node-a:/src/a.txt -> node-b:/dst"]
+            );
+            // The source folder, and the source's folder's parents.
+            assert_eq!(
+                at(&db, "node-a:/src/dir").await,
+                ["transfer.move node-a:/src/dir -> node-b:/dst"]
+            );
+            assert_eq!(at(&db, "node-a:/src").await.len(), TRANSFERS.len() - 1);
+            assert_eq!(at(&db, "node-a:/").await.len(), TRANSFERS.len() - 1);
+            // A source path that is only a prefix of another source.
+            assert!(at(&db, "node-a:/src/a").await.is_empty());
+            // The destination file, under the name it was saved as.
+            assert_eq!(
+                at(&db, "node-b:/dst/a.txt").await,
+                [
+                    "transfer.copy node-a:/src/a.txt -> node-b:/dst",
+                    "transfer.copy node-b:/dst/a.txt -> node-b:/other",
+                ],
+                "the first arrived here; the second took it as its source"
+            );
+            assert_eq!(
+                at(&db, "node-b:/dst/b (2).txt").await,
+                ["transfer.copy node-a:/src/b.txt -> node-b:/dst"]
+            );
+            assert!(at(&db, "node-b:/dst/b.txt").await.is_empty());
+            assert_eq!(
+                at(&db, "node-b:/other/a.txt").await,
+                ["transfer.copy node-b:/dst/a.txt -> node-b:/other"]
+            );
+            // A failed transfer arrived nowhere.
+            assert!(at(&db, "node-b:/dst/c.txt").await.is_empty());
+            assert_eq!(
+                at(&db, "node-a:/src/c.txt").await,
+                ["transfer.copy node-a:/src/c.txt -> node-b:/dst"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_target_filter_finds_a_transfer_at_its_destination_folder() {
+        let (_dir, db) = transfers().await;
+        // Everything that arrived in /dst, and what left it for /other.
+        let got = at(&db, "node-b:/dst").await;
+        assert_eq!(got.len(), TRANSFERS.len() - 1, "{got:?}");
+        assert!(got.iter().all(|g| !g.contains("c.txt")), "{got:?}");
+        assert_eq!(
+            at(&db, "node-b:/other").await,
+            ["transfer.copy node-b:/dst/a.txt -> node-b:/other"]
+        );
+        // The destination node's root holds all that arrived (not the failed one).
+        assert_eq!(at(&db, "node-b:/").await.len(), TRANSFERS.len() - 1);
+        // A backfilled database finds the transfers that have a job.
+        let (_dir, old) = transfers_legacy().await;
+        let got = at(&old, "node-b:/dst").await;
+        assert!(got.iter().any(|g| g.contains("b.txt")), "{got:?}");
+        assert!(got.iter().all(|g| !g.contains("gone.txt")), "{got:?}");
+    }
+
     #[tokio::test]
     async fn a_target_match_is_exact_not_case_folded() {
         let (_dir, db) = located().await;
@@ -898,13 +1268,14 @@ mod tests {
             .unwrap();
         for plan in plans {
             assert!(!plan.contains("SCAN audit_log"), "{plan}");
-            for index in [
-                "COVERING INDEX audit_target_idx (target=?)",
-                "COVERING INDEX audit_target_idx (target>? AND target<?)",
-                "COVERING INDEX audit_dest_idx (dest=?)",
-                "COVERING INDEX audit_dest_idx (dest>? AND dest<?)",
+            for (index, times) in [
+                ("COVERING INDEX audit_target_idx (target=?)", 1),
+                // The "inside" range and the transfer-source range.
+                ("COVERING INDEX audit_target_idx (target>? AND target<?)", 2),
+                ("COVERING INDEX audit_dest_idx (dest=?)", 1),
+                ("COVERING INDEX audit_dest_idx (dest>? AND dest<?)", 1),
             ] {
-                assert!(plan.contains(index), "{index} in {plan}");
+                assert_eq!(plan.matches(index).count(), times, "{index} in {plan}");
             }
         }
     }

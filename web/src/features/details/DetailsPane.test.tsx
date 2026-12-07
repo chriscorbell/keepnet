@@ -307,6 +307,42 @@ describe('DetailsPane: Activity', () => {
     expect(within(row).queryByText('node-a:/srv/data/old name.txt')).toBeNull()
   })
 
+  const copyRow = auditRow(1, {
+    action: 'transfer.copy',
+    target: 'node-a:/srv/data/a.txt -> node-b:/srv/backup',
+  })
+
+  it("says where a copied file went on the source's own Activity", async () => {
+    installHub({ audit: () => ({ entries: [copyRow] }) })
+    mount([file('a.txt')])
+    open()
+    const row = await screen.findByTestId('details-activity-row')
+    expect(within(row).getByText('to node-b:/srv/backup')).toBeTruthy()
+  })
+
+  it("names a transfer by its source in a folder's Activity, not by its destination", async () => {
+    installHub({
+      audit: () => ({
+        entries: [auditRow(1, { action: 'transfer.move', target: 'node-a:/srv/data/sub/a.txt -> node-b:/srv/backup' })],
+      }),
+    })
+    mount([], '/srv/data')
+    open()
+    const row = await screen.findByTestId('details-activity-row')
+    expect(within(row).getByText('sub/a.txt')).toBeTruthy()
+    expect(within(row).queryByText(/node-b/)).toBeNull()
+  })
+
+  it('says where a transfer came from on the Activity of what it brought, even at the same path', async () => {
+    // Mirrored layouts: node-b's /srv/data/a.txt arrived from node-a's /srv/data/a.txt.
+    installHub({ audit: () => ({ entries: [auditRow(1, { action: 'transfer.copy', target: 'node-b:/srv/data/a.txt -> node-a:/srv/data' })] }) })
+    mount([file('a.txt')])
+    open()
+    const row = await screen.findByTestId('details-activity-row')
+    expect(within(row).getByText('from node-b:/srv/data/a.txt')).toBeTruthy()
+    expect(within(row).queryByText(/^to /)).toBeNull()
+  })
+
   it('stays on the Activity tab when the selection changes', async () => {
     const hub = installHub()
     const { rerender } = mount([file('a.txt')])

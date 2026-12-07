@@ -105,6 +105,10 @@ pub struct AuditRow {
     pub target: String,
     pub result: String,
     pub detail: String,
+    /// Where a done item ended up (`node-b:/srv/data/a (2)`), so the
+    /// destination's audit filter finds the transfer. None for every item
+    /// that didn't finish.
+    pub dest: Option<String>,
 }
 
 impl AuditRow {
@@ -119,22 +123,28 @@ impl AuditRow {
                 None => ("io".to_string(), detail),
             },
         };
+        let dest = match (item.status, &item.dest) {
+            (TransferItemStatus::Done, Some(path)) => Some(location(&job.dest_node, path)),
+            _ => None,
+        };
         AuditRow {
             action: job.action(),
             target: job.target(item),
             result,
             detail,
+            dest,
         }
     }
 
     pub fn insert(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-        crate::audit::insert(
+        crate::audit::insert_with_dest(
             conn,
             "owner",
             self.action,
             &self.target,
             &self.result,
             &self.detail,
+            self.dest.as_deref(),
         )
     }
 }
@@ -219,5 +229,27 @@ mod tests {
         i.files_failed = 2;
         let d = detail(&facts(TransferKind::Copy), &i);
         assert_eq!(d, "12 bytes, 3 files, 2 files failed");
+    }
+
+    #[test]
+    fn a_done_item_records_where_it_ended_up() {
+        let f = facts(TransferKind::Copy);
+        let mut i = item();
+        i.dest = Some("/srv/data/a (2)".into());
+        let row = AuditRow::of(&f, &i);
+        assert_eq!(row.dest.as_deref(), Some("node-b:/srv/data/a (2)"));
+        assert_eq!(row.target, "node-a:/srv/data/a -> node-b:/srv/data");
+        // Failed, skipped and cancelled items put nothing anywhere.
+        for status in [
+            TransferItemStatus::Failed,
+            TransferItemStatus::Skipped,
+            TransferItemStatus::Cancelled,
+        ] {
+            i.status = status;
+            assert_eq!(AuditRow::of(&f, &i).dest, None, "{status:?}");
+        }
+        let mut no_dest = item();
+        no_dest.dest = None;
+        assert_eq!(AuditRow::of(&f, &no_dest).dest, None);
     }
 }

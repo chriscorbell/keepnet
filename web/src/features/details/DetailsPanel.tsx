@@ -285,7 +285,7 @@ export function DetailsPanel({ node, folder, selection, onClose, layout, revisio
         ) : active === 'details' ? (
           <SingleDetails node={node} entry={entry} state={state} tab={active} onNavigate={layout === 'sheet' ? onClose : undefined} />
         ) : (
-          <ActivityList path={path ?? '/'} state={activity} />
+          <ActivityList node={node.name} path={path ?? '/'} state={activity} />
         )}
       </div>
     </div>

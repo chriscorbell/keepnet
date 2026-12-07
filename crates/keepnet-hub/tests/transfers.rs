@@ -944,6 +944,40 @@ async fn audit_rows_per_item() {
             .contains(&format!("node-b:{}", p.pb("inbox"))),
         "{moves:?}"
     );
+
+    // The Details pane's Activity finds a finished transfer by the source
+    // file, by the file it made, and by the folders around them.
+    let found = |place: String| {
+        let p = &p;
+        async move {
+            let resp = p
+                .hub
+                .req(Method::GET, routes::AUDIT, Some(&p.cookie))
+                .query(&[("target", place.as_str()), ("limit", "200")])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let list: keepnet_proto::api::AuditList = resp.json().await.unwrap();
+            let mut actions: Vec<_> = list.entries.into_iter().map(|e| e.action).collect();
+            actions.sort();
+            actions
+        }
+    };
+    let one_dest = format!("node-b:{}/one.txt", p.pb("inbox"));
+    assert_eq!(found(one_dest).await, ["transfer.copy"]);
+    let moved_dest = format!("node-b:{}/moved.txt", p.pb("inbox"));
+    assert_eq!(found(moved_dest).await, ["transfer.move"]);
+    assert_eq!(
+        found(format!("node-a:{}", p.pa("one.txt"))).await,
+        ["transfer.copy"],
+        "the source file"
+    );
+    assert_eq!(
+        found(format!("node-b:{}", p.pb("inbox"))).await,
+        ["transfer.copy", "transfer.copy", "transfer.move"],
+        "the destination folder"
+    );
     p.stop().await;
 }
 
