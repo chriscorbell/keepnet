@@ -538,7 +538,8 @@ while the index doesn't change, so every file is on exactly one page). The curso
 sort key of the last item returned, or of the last file looked at when a page ended early
 (an opaque string; don't build or parse it), so a page
 is as cheap deep into the list as at the top, and files that appear or vanish between two
-requests never repeat or shift the rest. A new file bigger than the cursor shows up only
+requests never repeat or shift the rest (a file resized between two requests can be
+skipped or listed twice, as it crosses the cursor). A new file bigger than the cursor shows up only
 when you start again from the first page. The query reads the index only (the partial
 index `entries_largest`, see [performance](performance.md#7-the-largest-files-storage-page)),
 so its freshness is the index's.

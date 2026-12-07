@@ -184,7 +184,10 @@ fn walk_sql(with_cursor: bool) -> String {
         ""
     };
     format!(
-        "SELECT e.id, {cols} FROM entries e \
+        // INDEXED BY pins the plan: with statistics in the file (a manual
+        // ANALYZE, a future `PRAGMA optimize`) SQLite could otherwise pick
+        // entries_loc and sort every file of the node on each page.
+        "SELECT e.id, {cols} FROM entries e INDEXED BY entries_largest \
          WHERE e.nkey = ?1 AND e.kind = {KIND_FILE}{after} \
          ORDER BY e.size DESC, e.id DESC LIMIT ?2",
         cols = ENTRY_COLS
