@@ -12,9 +12,9 @@
 //! * [`tree`] walks a folder (or a file) without ever following links.
 
 use super::fs::mtime_ms;
+use super::gate::file::GatedFile;
 use super::gate::{Class, Gate, Scope};
 use super::io_error;
-use super::read::CHUNK_BYTES;
 use super::write::{CancelOnDrop, Work, blocking};
 use crate::dispatch::{Ctx, Out, respond};
 use crate::paths::{self, Target};
@@ -30,9 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
-use tokio_util::io::ReaderStream;
 
 /// How often a running hash request tells the hub it is alive (the hub's
 /// per-frame timeout is 30 s).
@@ -382,7 +380,7 @@ async fn read(
             .file
             .try_clone()
             .map_err(|e| io_error(&e, &source.wire))?;
-        let body = hashing_body(file, length, &hasher, &sent, work);
+        let body = hashing_body(file, &source.wire, length, &hasher, &sent, work);
         let url = ctx.endpoints.transfer_url(transfer_id);
         let response = ctx
             .http
@@ -457,24 +455,27 @@ async fn read(
 /// hashed as it is read.
 fn hashing_body(
     file: File,
+    wire: &str,
     length: u64,
     hasher: &Arc<Mutex<blake3::Hasher>>,
     sent: &Arc<AtomicU64>,
     work: &Work,
 ) -> reqwest::Body {
     let (hasher, sent, work) = (hasher.clone(), sent.clone(), work.clone());
-    let reader = tokio::fs::File::from_std(file).take(length);
-    let stream = ReaderStream::with_capacity(reader, CHUNK_BYTES).map(move |chunk| {
-        if let Ok(bytes) = &chunk {
-            hasher
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .update(bytes);
-            sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            work.add_bytes(bytes.len() as u64);
-        }
-        chunk
-    });
+    // Every read goes through the gate, on the long slots of the file's mount.
+    let stream = GatedFile::on_system(wire, file)
+        .into_stream(length)
+        .map(move |chunk| {
+            if let Ok(bytes) = &chunk {
+                hasher
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .update(bytes);
+                sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                work.add_bytes(bytes.len() as u64);
+            }
+            chunk
+        });
     reqwest::Body::wrap_stream(stream)
 }
 

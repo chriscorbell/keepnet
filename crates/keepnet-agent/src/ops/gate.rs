@@ -16,17 +16,25 @@
 //!   affected.
 //! * Quick metadata work (stat, listing, opening, rename) and long work
 //!   (copying, hashing, uploading, deleting trees) have separate slot pools
-//!   per key. A handful of big transfers on a mount must not make browsing it
-//!   fail, and a stuck listing must not block a transfer that is already
-//!   running; each pool is only filled by its own kind of work.
+//!   per key, and so does optional work (a folder's item count, an image's
+//!   size, which Details leaves out when it can't be had). A handful of big
+//!   transfers on a mount must not make browsing it fail, and a stuck listing
+//!   must not block a transfer that is already running; each pool is only
+//!   filled by its own kind of work.
+//! * Reading and writing an open file is gated too ([`file::GatedFile`]): each
+//!   read or write is one long call on the mount the file is on. Opening
+//!   through the gate and then reading through an ungated handle would let a
+//!   mount that hangs after the open park one more thread per retry.
 //! * A ceiling over all keys keeps the agent well under the blocking pool's
 //!   size even when many mounts hang at once.
 //!
 //! The key is found without touching the disk (a `stat` to find the device
 //! could itself hang): a lexical longest-prefix match over the mount points
 //! the OS lists. On Linux that is `/proc/self/mounts`, on macOS the kernel's
-//! mount table (`getfsstat` without waiting), refreshed every few seconds. On
-//! Windows the key is the drive (`/C:`) or the share (`/UNC/server/share`).
+//! mount table (`getfsstat` without waiting), refreshed every few seconds in
+//! the background: reading the table can itself wait on the kernel while a
+//! hung mount is being unmounted, so a lookup is never made to wait for it and
+//! uses the previous list meanwhile. On Windows the key is the drive (`/C:`) or the share (`/UNC/server/share`).
 //! A symbolic link that leads onto another mount is judged by where the link
 //! sits, since following it would mean touching the disk.
 //!
@@ -47,10 +55,16 @@ use tokio::task::JoinHandle;
 pub const QUICK_SLOTS: usize = 16;
 /// Long slots per mount: copies, hashing, uploads, tree removal, tree walks.
 pub const LONG_SLOTS: usize = 32;
+/// Optional slots per mount: a folder's item count, an image's size. Small,
+/// because the answer is simply left out when none is free.
+pub const OPTIONAL_SLOTS: usize = 4;
 /// Slots over every mount together (the blocking pool holds 512 threads).
 pub const GLOBAL_SLOTS: usize = 256;
 /// How long the list of mount points is trusted.
 const MOUNTS_TTL: Duration = Duration::from_secs(15);
+/// After an operation was refused (a mount may have just been made, or may be
+/// hanging), the list is read again early, but no more often than this.
+const MOUNTS_EARLY_REFRESH: Duration = Duration::from_secs(1);
 /// Past this many keys, keys with nothing running are forgotten.
 const MAX_KEYS: usize = 256;
 
@@ -61,6 +75,9 @@ pub enum Class {
     Quick,
     /// Work that legitimately holds a thread for a long time.
     Long,
+    /// Extras that are skipped when no slot is free, so few slots: the
+    /// answer is better left out than queued behind a stuck read.
+    Optional,
 }
 
 /// What a blocking call is keyed by: a mount point (a wire path), a drive or
@@ -76,6 +93,16 @@ impl MountKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The key as a person reads it in an error: the root of the machine is
+    /// "the system drive", not a bare "/".
+    fn describe(&self) -> &str {
+        match self.as_str() {
+            "/" => "the system drive",
+            "other" => "other places",
+            key => key,
+        }
+    }
 }
 
 /// Where the mount points come from.
@@ -84,14 +111,33 @@ type MountSource = dyn Fn() -> Vec<String> + Send + Sync;
 /// The mount points of this machine as wire paths, cheap to ask.
 pub struct Mounts {
     flavor: Flavor,
-    source: Box<MountSource>,
     ttl: Duration,
-    cached: Mutex<Cached>,
+    shared: Arc<SharedMounts>,
 }
 
-struct Cached {
+struct SharedMounts {
+    source: Box<MountSource>,
+    state: Mutex<MountState>,
+}
+
+struct MountState {
+    /// When the set was last read; `None` before the first read.
     at: Option<Instant>,
     set: Arc<HashSet<String>>,
+    /// A read is running on its thread (at most one at a time).
+    refreshing: bool,
+    /// Something suggests the set is out of date (an operation was refused).
+    stale: bool,
+}
+
+/// Clears `refreshing` when the reading thread ends, whatever happens to it.
+struct RefreshDone(Arc<SharedMounts>);
+
+impl Drop for RefreshDone {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.refreshing = false;
+    }
 }
 
 impl Mounts {
@@ -102,11 +148,15 @@ impl Mounts {
     ) -> Mounts {
         Mounts {
             flavor,
-            source: Box::new(source),
             ttl,
-            cached: Mutex::new(Cached {
-                at: None,
-                set: Arc::default(),
+            shared: Arc::new(SharedMounts {
+                source: Box::new(source),
+                state: Mutex::new(MountState {
+                    at: None,
+                    set: Arc::default(),
+                    refreshing: false,
+                    stale: false,
+                }),
             }),
         }
     }
@@ -122,13 +172,54 @@ impl Mounts {
         Mounts::new(Flavor::CURRENT, MOUNTS_TTL, system_mounts)
     }
 
+    /// The mount points as last read. The very first call has nothing to
+    /// serve and reads them itself; after that a stale list is read again on
+    /// a thread of its own, and this returns the old one without waiting:
+    /// listing the mounts can block in the kernel while a hung mount is being
+    /// unmounted, and that must not stall the caller (an async worker) nor
+    /// whoever asks next.
     fn set(&self) -> Arc<HashSet<String>> {
-        let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        if cached.at.is_none_or(|at| at.elapsed() >= self.ttl) {
-            cached.set = Arc::new((self.source)().into_iter().collect());
-            cached.at = Some(Instant::now());
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = state.at else {
+            state.set = Arc::new((self.shared.source)().into_iter().collect());
+            state.at = Some(Instant::now());
+            return Arc::clone(&state.set);
+        };
+        let age = at.elapsed();
+        let due = age >= self.ttl || (state.stale && age >= MOUNTS_EARLY_REFRESH);
+        if due && !state.refreshing {
+            state.refreshing = true;
+            state.stale = false;
+            let shared = Arc::clone(&self.shared);
+            let spawned = std::thread::Builder::new()
+                .name("keepnet-mounts".into())
+                .spawn(move || {
+                    let _done = RefreshDone(Arc::clone(&shared));
+                    let set: HashSet<String> = (shared.source)().into_iter().collect();
+                    let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.set = Arc::new(set);
+                    state.at = Some(Instant::now());
+                });
+            if spawned.is_err() {
+                state.refreshing = false;
+            }
         }
-        Arc::clone(&cached.set)
+        Arc::clone(&state.set)
+    }
+
+    /// Asks for the list to be read again soon (a call was refused: a mount
+    /// made since the last read may be charged to its parent, or one may be
+    /// hanging). Cheap; never waits.
+    pub fn note_refusal(&self) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stale = true;
     }
 
     /// The key of `wire`: its mount (the longest mount point that is a
@@ -229,7 +320,18 @@ fn unescape_mount(raw: &str) -> String {
 pub struct Limits {
     pub quick: usize,
     pub long: usize,
+    pub optional: usize,
     pub global: usize,
+}
+
+impl Limits {
+    fn of(&self, class: Class) -> usize {
+        match class {
+            Class::Quick => self.quick,
+            Class::Long => self.long,
+            Class::Optional => self.optional,
+        }
+    }
 }
 
 impl Default for Limits {
@@ -237,6 +339,7 @@ impl Default for Limits {
         Limits {
             quick: QUICK_SLOTS,
             long: LONG_SLOTS,
+            optional: OPTIONAL_SLOTS,
             global: GLOBAL_SLOTS,
         }
     }
@@ -340,16 +443,16 @@ impl Gate {
     fn pool(&self, key: &MountKey, class: Class) -> Arc<Semaphore> {
         let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
         if pools.len() >= MAX_KEYS && !pools.contains_key(&(key.clone(), class)) {
-            // Keys with nothing running hold no state worth keeping.
-            let (quick, long) = (self.limits.quick, self.limits.long);
-            pools.retain(|(_, c), sem| {
-                sem.available_permits() < if *c == Class::Quick { quick } else { long }
-            });
+            // Pools nothing holds hold no state worth keeping. Every handle
+            // out there (a caller about to take a slot, a slot in use, even
+            // one stuck on a hung thread) is a clone of the `Arc`, and clones
+            // are only made under this lock: a pool with no clone but this
+            // one is idle, and one that was just handed out is never dropped
+            // from under its caller (which would make a second pool, and
+            // double the key's slots).
+            pools.retain(|_, sem| Arc::strong_count(sem) > 1);
         }
-        let size = match class {
-            Class::Quick => self.limits.quick,
-            Class::Long => self.limits.long,
-        };
+        let size = self.limits.of(class);
         Arc::clone(
             pools
                 .entry((key.clone(), class))
@@ -362,23 +465,25 @@ impl Gate {
     fn acquire(&self, scope: &Scope) -> Result<Slots, ErrorBody> {
         let mut held = Vec::with_capacity(scope.keys.len() + 1);
         for key in scope.keys.iter() {
-            let permit = self.pool(key, scope.class).try_acquire_owned().map_err(|_| {
-                ErrorBody::new(
+            let Ok(permit) = self.pool(key, scope.class).try_acquire_owned() else {
+                self.mounts.note_refusal();
+                return Err(ErrorBody::new(
                     ErrorCode::Timeout,
                     format!(
                         "too many operations are stuck on {} (an unresponsive network drive?); try again later",
-                        key.as_str()
+                        key.describe()
                     ),
-                )
-            })?;
+                ));
+            };
             held.push(permit);
         }
-        let ceiling = Arc::clone(&self.global).try_acquire_owned().map_err(|_| {
-            ErrorBody::new(
+        let Ok(ceiling) = Arc::clone(&self.global).try_acquire_owned() else {
+            self.mounts.note_refusal();
+            return Err(ErrorBody::new(
                 ErrorCode::Timeout,
                 "too many file operations are stuck on this machine (an unresponsive network drive?); try again later",
-            )
-        })?;
+            ));
+        };
         held.push(ceiling);
         Ok(Slots(held))
     }
@@ -391,7 +496,16 @@ impl Gate {
         scope: &Scope,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<JoinHandle<T>, ErrorBody> {
-        let slots = self.acquire(scope)?;
+        let slots = match self.acquire(scope) {
+            Ok(slots) => slots,
+            Err(refused) => {
+                // What `work` owns may do I/O when it is dropped (a journal
+                // entry, a file about to be closed), which must not happen
+                // here, on an async worker.
+                drop_off_worker(work);
+                return Err(refused);
+            }
+        };
         Ok(tokio::task::spawn_blocking(move || {
             let _slots = slots;
             work()
@@ -424,6 +538,18 @@ impl Gate {
     }
 }
 
+/// Drops `value` on the blocking pool (inline when there is no runtime to
+/// hand it to). Dropping is quick, so this is not gated, but it keeps whatever
+/// a drop does to the disk off the async workers.
+pub(crate) fn drop_off_worker<T: Send + 'static>(value: T) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn_blocking(move || drop(value));
+        }
+        Err(_) => drop(value),
+    }
+}
+
 /// The slots one blocking call holds; dropped when its thread returns.
 struct Slots(#[allow(dead_code)] Vec<OwnedSemaphorePermit>);
 
@@ -436,6 +562,7 @@ pub async fn blocking<T: Send + 'static>(
     Gate::system().run(&Scope::current(), what, work).await
 }
 
+pub mod file;
 #[cfg(test)]
 pub(crate) mod hang;
 #[cfg(test)]

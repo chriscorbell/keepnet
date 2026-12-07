@@ -15,6 +15,7 @@ use super::guard::{self, Checked};
 use super::partials::{LocalPartial, Owner, Shape};
 use super::{Work, WriteCtx, blocking};
 use crate::endpoint::HubEndpoints;
+use crate::ops::gate::file::GatedFile;
 use crate::ops::{fs as opfs, io_error};
 use futures_util::StreamExt;
 use keepnet_proto::agent::write::{FileBaseline, WriteResponse, valid_upload_id};
@@ -26,7 +27,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 /// How long the hub may stay silent while sending a chunk. The HTTP client
 /// has no overall timeout (a big chunk over a slow link is fine); this only
@@ -370,8 +370,8 @@ pub async fn chunk(
         return Ok(WriteResponse::UploadState { offset });
     }
     work.set_total(length);
-    let mut file = tokio::fs::File::from_std(file);
-    let (received, failure) = pull_into(pull, &url, &mut file, length, work, &shown, None).await;
+    let mut file = GatedFile::on_system(&shown, file);
+    let (received, failure) = pull_into(pull, &url, &mut file, length, work, None).await;
     if let Some(e) = failure {
         return Err(e);
     }
@@ -393,25 +393,19 @@ pub async fn chunk(
 pub(super) async fn pull_into(
     pull: &Puller<'_>,
     url: &reqwest::Url,
-    file: &mut tokio::fs::File,
+    file: &mut GatedFile,
     length: u64,
     work: &Work,
-    wire: &str,
     hasher: Option<&mut blake3::Hasher>,
 ) -> (u64, Option<ErrorBody>) {
     let mut received = 0u64;
-    let mut failure = stream_into(pull, url, file, length, work, wire, hasher, &mut received)
+    let mut failure = stream_into(pull, url, file, length, work, hasher, &mut received)
         .await
         .err();
-    let synced = async {
-        file.flush().await?;
-        file.sync_all().await
-    }
-    .await;
-    if let Err(e) = synced
+    if let Err(e) = file.sync_all().await
         && failure.is_none()
     {
-        failure = Some(io_error(&e, wire));
+        failure = Some(e);
     }
     (received, failure)
 }
@@ -420,10 +414,9 @@ pub(super) async fn pull_into(
 async fn stream_into(
     pull: &Puller<'_>,
     url: &reqwest::Url,
-    file: &mut tokio::fs::File,
+    file: &mut GatedFile,
     length: u64,
     work: &Work,
-    wire: &str,
     mut hasher: Option<&mut blake3::Hasher>,
     received: &mut u64,
 ) -> Result<(), ErrorBody> {
@@ -472,9 +465,7 @@ async fn stream_into(
         let Some(bytes) = next else { break };
         let bytes = bytes.map_err(io)?;
         let take = usize::try_from(length - *received).map_or(bytes.len(), |n| n.min(bytes.len()));
-        file.write_all(&bytes[..take])
-            .await
-            .map_err(|e| io_error(&e, wire))?;
+        file.write(bytes.slice(..take)).await?;
         if let Some(h) = hasher.as_deref_mut() {
             h.update(&bytes[..take]);
         }
@@ -718,12 +709,9 @@ async fn write_file_inner(
         armed: true,
     };
     work.set_total(length);
-    let mut file = tokio::fs::File::from_std(created);
-    file.seek(io::SeekFrom::Start(0))
-        .await
-        .map_err(|e| io_error(&e, &shown.wire))?;
-    let (received, failure) =
-        pull_into(pull, &url, &mut file, length, work, &shown.wire, None).await;
+    // A file that was just created is at its start already.
+    let mut file = GatedFile::on_system(&edit.wire, created).named(&shown.wire);
+    let (received, failure) = pull_into(pull, &url, &mut file, length, work, None).await;
     drop(file);
     if let Some(e) = failure {
         return Err(e);

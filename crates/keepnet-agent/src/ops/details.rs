@@ -29,40 +29,33 @@ pub const IMAGE_BUDGET: Duration = Duration::from_secs(1);
 /// How many entries are read between looks at the clock.
 const COUNT_CHECK_EVERY: u64 = 256;
 
-/// How many threads of the blocking pool each kind of optional Details work
-/// may hold at once.
+/// How many threads of the blocking pool the name lookups may hold at once.
 ///
-/// A read that hangs in the kernel (a dead network mount, a name service that
-/// doesn't answer) can't be interrupted: the request times out and is
-/// answered, but its thread stays stuck until the OS gives up. Every
-/// re-selection of the same folder would add another, and the pool is shared
-/// with every other request of the agent. So each kind of work has a fixed
-/// number of slots, and a slot is only given back when its thread actually
-/// returns. When none is free, the work is skipped (the count, the names and
-/// the image size are optional) instead of queueing. The stat that every
-/// answer needs has its slots per mount, in the shared [`Gate`].
+/// A name service that doesn't answer can't be interrupted: the request times
+/// out and is answered, but the lookup's thread stays stuck until the OS gives
+/// up, and every re-selection of the same file would add another. The lookup
+/// has a fixed number of slots, and a slot is only given back when its thread
+/// actually returns. When none is free, the names are skipped (the numeric ids
+/// stay) instead of queueing. Names don't belong to a path, so these slots are
+/// global.
+///
+/// The folder count and the image size do read the disk, so their slots are
+/// per mount, in the shared [`Gate`] (the optional class: a handful of slots
+/// per mount, skipped when none is free): stuck reads on one dead mount leave
+/// the counts and image sizes of every other mount alone. So does the stat
+/// that every answer needs, which has its own (quick) slots there.
 const NAME_SLOTS: usize = 4;
-const COUNT_SLOTS: usize = 4;
-const IMAGE_SLOTS: usize = 4;
 
-/// The slots of each kind of optional blocking work (see [`NAME_SLOTS`]).
+/// The slots of the name lookups (see [`NAME_SLOTS`]).
 #[derive(Clone)]
 struct Gates {
     names: Arc<Semaphore>,
-    count: Arc<Semaphore>,
-    image: Arc<Semaphore>,
 }
 
 impl Gates {
-    fn new(names: usize, count: usize) -> Gates {
-        Gates::with_images(names, count, IMAGE_SLOTS)
-    }
-
-    fn with_images(names: usize, count: usize, image: usize) -> Gates {
+    fn new(names: usize) -> Gates {
         Gates {
             names: Arc::new(Semaphore::new(names)),
-            count: Arc::new(Semaphore::new(count)),
-            image: Arc::new(Semaphore::new(image)),
         }
     }
 }
@@ -107,7 +100,7 @@ impl Probe {
 /// What a Details request uses: slots, budgets and the OS lookups.
 #[derive(Clone)]
 struct Env {
-    /// The slots of the stat, per mount.
+    /// The slots of the stat, the count and the image read, per mount.
     gate: Arc<Gate>,
     gates: Gates,
     probe: Probe,
@@ -118,7 +111,7 @@ struct Env {
 
 static SYSTEM: LazyLock<Env> = LazyLock::new(|| Env {
     gate: Gate::system_shared(),
-    gates: Gates::new(NAME_SLOTS, COUNT_SLOTS),
+    gates: Gates::new(NAME_SLOTS),
     probe: Probe::system(),
     count_budget: COUNT_BUDGET,
     name_budget: NAME_BUDGET,
@@ -136,6 +129,7 @@ async fn details_in(env: &Env, wire: String) -> Result<(FileEntry, EntryDetails)
     // slot of the mount the path is on. With every slot of that mount stuck
     // the request fails at once.
     let scope = Scope::paths_on(&env.gate, Class::Quick, &[&wire]);
+    let optional = Scope::paths_on(&env.gate, Class::Optional, &[&wire]);
     let stat = env.gate.spawn(&scope, move || {
         metadata_blocking(&paths::resolve_checked(&wire)?)
     })?;
@@ -156,10 +150,10 @@ async fn details_in(env: &Env, wire: String) -> Result<(FileEntry, EntryDetails)
         details.group = group.or(details.group);
     }
     if let Some(native) = count {
-        details.item_count = count_entries(env, native).await;
+        details.item_count = count_entries(env, &optional, native).await;
     }
     if let Some(native) = image
-        && let Some((width, height)) = image_size(env, native).await
+        && let Some((width, height)) = image_size(env, &optional, native).await
     {
         details.width = Some(width);
         details.height = Some(height);
@@ -281,12 +275,16 @@ fn names_blocking(uid: u32, gid: u32) -> (Option<String>, Option<String>) {
 /// How many entries `native` holds directly (hidden ones included, Keepnet's
 /// own names and names a listing would skip left out, so the count matches
 /// the listing). `None` when it can't be read, doesn't finish within the
-/// budget, or every slot for counting is held by a count that is still stuck.
-async fn count_entries(env: &Env, native: PathBuf) -> Option<u64> {
+/// budget, or every slot of its mount for optional work is held by a read that
+/// is still stuck.
+async fn count_entries(env: &Env, scope: &Scope, native: PathBuf) -> Option<u64> {
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&cancel);
     let (count, budget) = (Arc::clone(&env.probe.count), env.count_budget);
-    let work = spawn_gated(&env.gates.count, move || count(&native, budget, &stop))?;
+    let work = env
+        .gate
+        .spawn(scope, move || count(&native, budget, &stop))
+        .ok()?;
     match tokio::time::timeout(budget + Duration::from_millis(250), work).await {
         Ok(Ok(count)) => count,
         // A stalled read can't be interrupted; tell the loop to stop if it
@@ -301,11 +299,11 @@ async fn count_entries(env: &Env, native: PathBuf) -> Option<u64> {
 
 /// The width and height of the image at `native`, read from its header.
 /// `None` when the format isn't recognized, the header doesn't hold a size,
-/// the read doesn't finish within the image budget, or every slot for image
-/// reads is held by one that is still stuck.
-async fn image_size(env: &Env, native: PathBuf) -> Option<(u32, u32)> {
+/// the read doesn't finish within the image budget, or every slot of its mount
+/// for optional work is held by a read that is still stuck.
+async fn image_size(env: &Env, scope: &Scope, native: PathBuf) -> Option<(u32, u32)> {
     let probe = Arc::clone(&env.probe.image);
-    let work = spawn_gated(&env.gates.image, move || probe(&native))?;
+    let work = env.gate.spawn(scope, move || probe(&native)).ok()?;
     match tokio::time::timeout(env.image_budget, work).await {
         Ok(Ok(size)) => size,
         _ => None,
@@ -342,7 +340,7 @@ mod tests {
     fn env_with(count_budget: Duration) -> Env {
         Env {
             gate: Gate::system_shared(),
-            gates: Gates::new(NAME_SLOTS, COUNT_SLOTS),
+            gates: Gates::new(NAME_SLOTS),
             probe: Probe::system(),
             count_budget,
             name_budget: NAME_BUDGET,
@@ -565,11 +563,31 @@ mod tests {
         }
     }
 
+    /// A gate where everything is on one mount with `optional` slots for
+    /// counts and image sizes, so a test can fill them.
+    fn gate_with_optional(optional: usize) -> Arc<Gate> {
+        use super::super::gate::{Limits, Mounts};
+        Arc::new(Gate::new(
+            Mounts::fixed(crate::paths::Flavor::Unix, &["/"]),
+            Limits {
+                quick: 16,
+                long: 32,
+                optional,
+                global: 100,
+            },
+        ))
+    }
+
+    fn free_optional(env: &Env) -> usize {
+        env.gate
+            .free(&super::super::gate::MountKey::named("/"), Class::Optional)
+    }
+
     fn hung_counts(hang: &Hang, slots: usize) -> Env {
         let block = hang.block();
         Env {
-            gate: Gate::system_shared(),
-            gates: Gates::new(NAME_SLOTS, slots),
+            gate: gate_with_optional(slots),
+            gates: Gates::new(NAME_SLOTS),
             probe: Probe {
                 count: Arc::new(move |_: &Path, _, _: &AtomicBool| {
                     block();
@@ -605,11 +623,10 @@ mod tests {
         }
         // Only two counts ever got a thread; the other four were skipped.
         assert_eq!(hang.started(), 2);
-        assert_eq!(env.gates.count.available_permits(), 0);
+        assert_eq!(free_optional(&env), 0);
         // The slots come back when the stuck threads end, and counting works.
         hang.until_gone().await;
-        let freed = env.gates.count.clone();
-        while freed.available_permits() < 2 {
+        while free_optional(&env) < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // (The count function waits for the release again: a new call starts
@@ -630,7 +647,7 @@ mod tests {
         let hang = Hang::new();
         let env = hung_counts(&hang, 1);
         details_in(&env, wire.clone()).await.unwrap();
-        assert_eq!(env.gates.count.available_permits(), 0);
+        assert_eq!(free_optional(&env), 0);
         // A file (no count) and the names still work with the slot taken.
         let file = std::path::Path::new(&wire).join("a");
         let (_, d) = details_in(&env, w(&file)).await.unwrap();
@@ -645,7 +662,7 @@ mod tests {
         let block = hang.block();
         let env = Env {
             gate: Gate::system_shared(),
-            gates: Gates::new(1, COUNT_SLOTS),
+            gates: Gates::new(1),
             probe: Probe {
                 count: Arc::new(count_blocking),
                 names: Arc::new(move |_, _| {
@@ -694,6 +711,7 @@ mod tests {
             Limits {
                 quick,
                 long: 1,
+                optional: 1,
                 global: 100,
             },
         ))
@@ -844,7 +862,7 @@ mod tests {
         let hang = Hang::new();
         let block = hang.block();
         let env = Env {
-            gates: Gates::with_images(NAME_SLOTS, COUNT_SLOTS, 2),
+            gate: gate_with_optional(2),
             probe: Probe {
                 count: Arc::new(count_blocking),
                 names: Arc::new(names_blocking),
@@ -863,10 +881,9 @@ mod tests {
             assert!(d.mode.is_some());
         }
         assert_eq!(hang.started(), 2);
-        assert_eq!(env.gates.image.available_permits(), 0);
+        assert_eq!(free_optional(&env), 0);
         hang.until_gone().await;
-        let freed = env.gates.image.clone();
-        while freed.available_permits() < 2 {
+        while free_optional(&env) < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let env = Env {
@@ -875,6 +892,76 @@ mod tests {
         };
         let (_, d) = details_in(&env, w(&photo)).await.unwrap();
         assert_eq!((d.width, d.height), (Some(3), Some(4)));
+    }
+
+    #[tokio::test]
+    async fn stuck_image_reads_and_counts_on_one_mount_leave_every_other_mount_alone() {
+        use super::super::gate::{Limits, MountKey, Mounts};
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("mount-a"), dir.path().join("mount-b"));
+        for m in [&a, &b] {
+            std::fs::create_dir(m).unwrap();
+            std::fs::write(m.join("p.png"), tiny_png(30, 20)).unwrap();
+            std::fs::create_dir(m.join("folder")).unwrap();
+            std::fs::write(m.join("folder/x"), b"x").unwrap();
+        }
+        let (a, b) = (w(&a), w(&b));
+        let gate = Arc::new(Gate::new(
+            Mounts::fixed(crate::paths::Flavor::Unix, &["/", &a, &b]),
+            Limits {
+                quick: 16,
+                long: 32,
+                optional: 2,
+                global: 100,
+            },
+        ));
+        // Reads under the first mount hang, as on a dead network drive; the
+        // second mount answers.
+        let hang = Hang::new();
+        let (block_image, block_count) = (hang.block(), hang.block());
+        let (on_a_image, on_a_count) = (a.clone(), a.clone());
+        let env = Env {
+            gate: Arc::clone(&gate),
+            probe: Probe {
+                count: Arc::new(move |p: &Path, _, _: &AtomicBool| {
+                    if p.starts_with(&on_a_count) {
+                        block_count();
+                    }
+                    Some(1)
+                }),
+                names: Arc::new(names_blocking),
+                image: Arc::new(move |p| {
+                    if p.starts_with(&on_a_image) {
+                        block_image();
+                    }
+                    Some((30, 20))
+                }),
+            },
+            image_budget: Duration::from_millis(20),
+            ..env_with(Duration::from_millis(20))
+        };
+        // More lookups than the mount has optional slots: each answers without
+        // its size or count, and only the slots' worth ever got a thread.
+        for i in 0..6 {
+            let (_, d) = details_in(&env, format!("{a}/p.png")).await.unwrap();
+            assert_eq!((d.width, d.height), (None, None), "{i}");
+        }
+        for _ in 0..6 {
+            let (_, d) = details_in(&env, format!("{a}/folder")).await.unwrap();
+            assert_eq!(d.item_count, None);
+        }
+        assert_eq!(hang.started(), 2);
+        assert_eq!(gate.free(&MountKey::named(&a), Class::Optional), 0);
+        // The other mount still has its image size and its count.
+        let (_, d) = details_in(&env, format!("{b}/p.png")).await.unwrap();
+        assert_eq!((d.width, d.height), (Some(30), Some(20)));
+        let (_, d) = details_in(&env, format!("{b}/folder")).await.unwrap();
+        assert_eq!(d.item_count, Some(1));
+        assert_eq!(gate.free(&MountKey::named(&b), Class::Optional), 2);
+        // And the first mount's stat (quick slots) never stopped working.
+        let (entry, _) = details_in(&env, format!("{a}/p.png")).await.unwrap();
+        assert_eq!(entry.name, "p.png");
+        hang.until_gone().await;
     }
 
     #[tokio::test]

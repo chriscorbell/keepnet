@@ -18,6 +18,7 @@ use super::upload::{
     Puller, create_parents, invalid, open_partial, partial_error, pull_into, pull_url,
 };
 use super::{Work, WriteCtx, blocking};
+use crate::ops::gate::file::GatedFile;
 use crate::ops::hash::hash_prefix;
 use crate::ops::io_error;
 use keepnet_proto::agent::write::{WriteRequest, WriteResponse, valid_upload_id};
@@ -529,17 +530,9 @@ async fn chunk(
     let Some(url) = url else {
         return Ok(hashed(offset, &hasher));
     };
-    let mut file = tokio::fs::File::from_std(file);
-    let (received, failure) = pull_into(
-        pull,
-        &url,
-        &mut file,
-        length,
-        work,
-        &shown,
-        Some(&mut hasher),
-    )
-    .await;
+    let mut file = GatedFile::on_system(&shown, file);
+    let (received, failure) =
+        pull_into(pull, &url, &mut file, length, work, Some(&mut hasher)).await;
     if let Some(e) = failure {
         return Err(e);
     }

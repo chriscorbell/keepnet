@@ -534,6 +534,7 @@ mod tests {
             Limits {
                 quick: 2,
                 long: 1,
+                optional: 1,
                 global: 100,
             },
         ))

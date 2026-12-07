@@ -1310,3 +1310,84 @@ async fn a_quick_edit_of_a_file_with_other_hard_links_is_refused() {
     );
     assert_eq!(std::fs::read(&f).unwrap(), b"changed");
 }
+
+#[tokio::test]
+async fn pulling_into_an_open_file_on_a_mount_with_every_slot_stuck_fails_fast() {
+    use crate::ops::gate::{Class, Gate, Mounts, Scope, hang::Hang};
+    let env = Env::new().await;
+    env.hub.offer("t1", Offer::Bytes(vec![1u8; 5000]));
+    let path = env.root.join("f.bin");
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let wire = env.wire("f.bin");
+    // The file opened, then its mount hung: its long slot is taken by a call
+    // stuck in the kernel.
+    let gate = Arc::new(Gate::new(
+        Mounts::fixed(crate::paths::Flavor::Unix, &["/"]),
+        crate::ops::gate::Limits {
+            quick: 2,
+            long: 1,
+            optional: 1,
+            global: 10,
+        },
+    ));
+    let hang = Hang::new();
+    let stuck = gate
+        .spawn(&Scope::paths_on(&gate, Class::Long, &[&wire]), hang.work())
+        .unwrap();
+    hang.started(1).await;
+    let url = pull_url(&env.endpoints, "t1").unwrap();
+    let mut gated = GatedFile::new(Arc::clone(&gate), &wire, file);
+    let (received, failure) =
+        pull_into(&env.puller(), &url, &mut gated, 5000, &Work::new(), None).await;
+    // The bytes were refused at the file, not parked on a thread of their own.
+    assert_eq!(received, 0);
+    assert_eq!(failure.unwrap().code, ErrorCode::Timeout);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    assert_eq!(gate.free_global(), 9);
+    hang.release_all().await;
+    stuck.await.unwrap();
+    // With the slot back the same pull lands.
+    let (received, failure) =
+        pull_into(&env.puller(), &url, &mut gated, 5000, &Work::new(), None).await;
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(received, 5000);
+    assert_eq!(std::fs::read(&path).unwrap(), vec![1u8; 5000]);
+}
+
+#[tokio::test]
+async fn a_quick_edit_slot_refused_by_the_gate_still_forgets_its_journal_entry() {
+    use crate::ops::gate::{Class, Gate, Scope, hang::Hang};
+    let env = Env::new().await;
+    let entry = env
+        .ctx
+        .partials
+        .local(&env.root.join(".a-partial"), Shape::File);
+    assert_eq!(env.ctx.partials.len(), 1);
+    let mut slot = PartialSlot(Some(entry));
+    // Every long slot of a key of its own is stuck; releasing the entry goes
+    // through the gate and is refused.
+    let name = "partial-slot-test";
+    let hang = Hang::new();
+    let scope = Scope::named(Class::Long, name);
+    let stuck: Vec<_> = (0..crate::ops::gate::LONG_SLOTS)
+        .map(|_| Gate::system().spawn(&scope, hang.work()).unwrap())
+        .collect();
+    hang.started(stuck.len()).await;
+    scope.clone().run(slot.release()).await;
+    // The entry was still dropped (off the async worker), not leaked.
+    let forgotten = tokio::time::timeout(Duration::from_secs(5), async {
+        while !env.ctx.partials.is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await;
+    assert!(forgotten.is_ok(), "the journal entry was never forgotten");
+    hang.release_all().await;
+    for h in stuck {
+        h.await.unwrap();
+    }
+}
