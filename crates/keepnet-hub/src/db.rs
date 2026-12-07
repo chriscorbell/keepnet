@@ -9,19 +9,34 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
+/// One migration: its file name without `.sql`, and its statements.
+struct Migration {
+    name: &'static str,
+    sql: &'static str,
+}
+
+macro_rules! migration {
+    ($name:literal) => {
+        Migration {
+            name: $name,
+            sql: include_str!(concat!("../migrations/", $name, ".sql")),
+        }
+    };
+}
+
 /// Migrations in order. Index + 1 is the `user_version` after applying, so
 /// the list must match the files in `migrations/` in file-number order (a
 /// test checks it), and a new migration is only ever appended: inserting one
 /// before a migration that has already shipped would make upgraded
 /// databases skip it.
-const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/0001_init.sql"),
-    include_str!("../migrations/0002_index.sql"),
-    include_str!("../migrations/0003_previews.sql"),
-    include_str!("../migrations/0004_files.sql"),
-    include_str!("../migrations/0005_transfers.sql"),
-    include_str!("../migrations/0006_prefs_places.sql"),
-    include_str!("../migrations/0007_audit_dest.sql"),
+const MIGRATIONS: &[Migration] = &[
+    migration!("0001_init"),
+    migration!("0002_index"),
+    migration!("0003_previews"),
+    migration!("0004_files"),
+    migration!("0005_transfers"),
+    migration!("0006_prefs_places"),
+    migration!("0007_audit_dest"),
 ];
 
 const POOL_SIZE: usize = 4;
@@ -55,16 +70,61 @@ fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
+/// One migration [`migrate`] applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Applied {
+    /// `user_version` before and after.
+    from: usize,
+    to: usize,
+    name: &'static str,
+    ms: u64,
+}
+
+/// Brings the schema up to date, logging each migration it applies (from
+/// and to `user_version`, its name and how long it took) or, when there is
+/// nothing to do, one line saying the schema is current, so an upgrade can be
+/// checked in the log. Returns what it applied.
+fn migrate(conn: &mut Connection) -> rusqlite::Result<Vec<Applied>> {
     let current: usize =
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? as usize;
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+    if current > MIGRATIONS.len() {
+        tracing::warn!(
+            "the database schema is version {current}, newer than this hub knows ({}); \
+             was it opened by a newer release?",
+            MIGRATIONS.len()
+        );
+        return Ok(Vec::new());
+    }
+    if current == MIGRATIONS.len() {
+        tracing::info!("database schema is current (version {current})");
+        return Ok(Vec::new());
+    }
+    let mut applied = Vec::new();
+    for (i, m) in MIGRATIONS.iter().enumerate().skip(current) {
+        let started = std::time::Instant::now();
         let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
+        tx.execute_batch(m.sql)?;
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
+        let step = Applied {
+            from: i,
+            to: i + 1,
+            name: m.name,
+            ms: started.elapsed().as_millis() as u64,
+        };
+        tracing::info!(
+            from = step.from,
+            to = step.to,
+            name = step.name,
+            ms = step.ms,
+            "applied database migration {} (schema version {} -> {})",
+            step.name,
+            step.from,
+            step.to
+        );
+        applied.push(step);
     }
-    Ok(())
+    Ok(applied)
 }
 
 impl Db {
@@ -138,8 +198,8 @@ pub fn create_at_version(
     seed: impl FnOnce(&Connection) -> rusqlite::Result<()>,
 ) {
     let conn = open_connection(path).unwrap();
-    for sql in &MIGRATIONS[..version] {
-        conn.execute_batch(sql).unwrap();
+    for m in &MIGRATIONS[..version] {
+        conn.execute_batch(m.sql).unwrap();
     }
     conn.pragma_update(None, "user_version", version as i64)
         .unwrap();
@@ -172,10 +232,16 @@ mod tests {
             MIGRATIONS.len(),
             "every file in migrations/ is listed in MIGRATIONS"
         );
-        for (file, sql) in files.iter().zip(MIGRATIONS) {
+        for (file, m) in files.iter().zip(MIGRATIONS) {
             assert_eq!(
-                &std::fs::read_to_string(file).unwrap(),
-                sql,
+                file.file_stem().and_then(|s| s.to_str()),
+                Some(m.name),
+                "{} is in the wrong place in MIGRATIONS",
+                file.display()
+            );
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                m.sql,
                 "{} is in the wrong place in MIGRATIONS",
                 file.display()
             );
@@ -201,6 +267,33 @@ mod tests {
         drop(db);
         let db = Db::open(&dir.path().join("sub/k.db")).unwrap();
         assert_eq!(db.schema_version().await.unwrap(), MIGRATIONS.len());
+    }
+
+    // (What `migrate` logs isn't captured here: tracing's per-callsite cache is
+    // global, so a scoped subscriber misses lines when other tests open
+    // databases at the same time. The log lines are built from the same steps.)
+    #[test]
+    fn migrate_reports_each_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        let from = MIGRATIONS.len() - 2;
+        create_at_version(&path, from, |_| Ok(()));
+        let mut conn = open_connection(&path).unwrap();
+        let steps = migrate(&mut conn).unwrap();
+        let got: Vec<_> = steps.iter().map(|s| (s.from, s.to, s.name)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (from, from + 1, MIGRATIONS[from].name),
+                (from + 1, from + 2, MIGRATIONS[from + 1].name),
+            ]
+        );
+        // Nothing left to apply.
+        assert!(migrate(&mut conn).unwrap().is_empty());
+        // A database from a newer release is left alone.
+        conn.pragma_update(None, "user_version", (MIGRATIONS.len() + 1) as i64)
+            .unwrap();
+        assert!(migrate(&mut conn).unwrap().is_empty());
     }
 
     #[tokio::test]

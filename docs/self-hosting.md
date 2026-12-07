@@ -1018,7 +1018,10 @@ above) or `docker stop --time 40`.
 ### Upgrading
 
 - **The hub:** pull or build the new image and recreate the container, or replace
-  the binary and restart the service. The hub upgrades its database itself.
+  the binary and restart the service. The hub upgrades its database itself
+  and logs each change it makes at startup (`applied database migration
+  0007_audit_dest (schema version 6 -> 7)`, with how long it took), or one
+  line saying `database schema is current` when there is nothing to do.
 - **Agents:** download the new binary and run its `upgrade` command. It finds
   the existing install, puts itself in place of the installed binary and
   restarts the agent on it. (On Windows, which can't replace a running program,
