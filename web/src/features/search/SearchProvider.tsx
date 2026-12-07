@@ -1,5 +1,6 @@
 import { Search } from 'lucide-react'
 import { useLocationKey } from '../../app/location'
+import { searchShortcut } from '../browser/shortcuts'
 import { focusHeaderField } from './headerField'
 import { createContext, lazy, Suspense, use, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 
@@ -31,8 +32,7 @@ export function shortcutLabel(): string {
   return /Mac|iPhone|iPad/i.test(platform) ? '⌘K' : 'Ctrl K'
 }
 
-const isShortcut = (e: KeyboardEvent) =>
-  (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k'
+const isShortcut = (e: KeyboardEvent) => searchShortcut(e)
 
 /** Owns the Cmd/Ctrl+K shortcut and whether the palette is open. */
 export function SearchProvider({ children }: { children: ReactNode }) {

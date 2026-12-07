@@ -18,7 +18,9 @@ import { usePreviewCapabilities } from './capabilities'
 import { PreviewBody } from './PreviewBody'
 import { saveText } from './saveText'
 import type { ViewerProps } from './types'
+import { viewerShortcut } from '../browser/shortcuts'
 import { useInertBackground } from './useInertBackground'
+import { useSwipe } from './useSwipe'
 import { usePreviewInfo } from './usePreviewInfo'
 import { canOpenRaw } from './viewerChoice'
 import './preview.css'
@@ -161,7 +163,8 @@ export function QuickLook({
   }, [node, editingPath, editingName])
   const entryName = shown?.name ?? 'this file'
   const guard = useCallback(
-    async (action: () => void) => {
+    /** Runs `action` after asking to discard unsaved edits (if any); resolves false when that was refused. */
+    async (action: () => void): Promise<boolean> => {
       if (dirty) {
         const ok = await confirm({
           title: 'Discard unsaved changes?',
@@ -169,9 +172,10 @@ export function QuickLook({
           confirmLabel: 'Discard changes',
           danger: true,
         })
-        if (!ok) return
+        if (!ok) return false
       }
       action()
+      return true
     },
     [confirm, entryName, dirty],
   )
@@ -184,6 +188,9 @@ export function QuickLook({
   }, [guardRef, guard])
   const onClose = () => void guard(close)
   const onStep = (delta: -1 | 1) => void guard(() => step(delta))
+  // Swiping on a touch screen: the same steps and the same guard.
+  const card = useRef<HTMLDivElement>(null)
+  useSwipe({ root, card, canPrev, canNext, step: (delta) => guard(() => step(delta)), close: () => guard(close) })
 
   // The file left its list (trashed, moved away, renamed): nothing to show, unless it holds typing.
   const gone = useRef(onGone)
@@ -251,7 +258,8 @@ export function QuickLook({
       const inside = target !== null && el.contains(target)
       const lost = target === null || target === document.body || target === document.documentElement
       if (!inside && !lost) return
-      if (e.key === 'Escape') {
+      const action = viewerShortcut(e)
+      if (action === 'close' && e.key === 'Escape') {
         // A viewer that used Escape itself (closing its search box, say) has already prevented it.
         e.preventDefault()
         onClose()
@@ -274,13 +282,14 @@ export function QuickLook({
       }
       if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
       if (isEditable(target) || target?.closest(CONTENT_SELECTOR)) return
-      if (e.key === 'ArrowLeft') {
+      if (action === 'prev') {
         e.preventDefault()
         if (canPrev) onStep(-1)
-      } else if (e.key === 'ArrowRight') {
+      } else if (action === 'next') {
         e.preventDefault()
         if (canNext) onStep(1)
-      } else if (e.key === ' ' && !target?.closest('button, a[href], summary, [role="menuitem"]')) {
+      } else if (action === 'close' && !target?.closest('button, a[href], summary, [role="menuitem"]')) {
+        // Space.
         e.preventDefault()
         if (!e.repeat) onClose()
       }
@@ -422,7 +431,7 @@ export function QuickLook({
       </header>
       <div className="ql-main">
         <div className="ql-stage" data-backdrop="" onMouseDown={onStageMouseDown} onClick={onStageClick}>
-          <div className="ql-card">
+          <div className="ql-card" ref={card}>
             {shown ? (
               <PreviewBody
                 node={node}

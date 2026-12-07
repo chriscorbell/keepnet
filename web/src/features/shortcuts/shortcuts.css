@@ -1,0 +1,82 @@
+/* The keyboard shortcuts dialog. */
+.dialog:has(.shortcuts) {
+  width: min(760px, 100%);
+}
+.shortcuts {
+  column-count: 2;
+  column-gap: 32px;
+}
+.shortcuts-section {
+  break-inside: avoid;
+  margin-bottom: 22px;
+}
+.shortcuts-section h3 {
+  margin: 0 0 6px;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.shortcuts-section ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.shortcuts-section li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 32px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.shortcuts-section li:last-child {
+  border-bottom: 0;
+}
+.shortcuts-what {
+  min-width: 0;
+  color: var(--text);
+}
+.shortcuts-keys {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px 6px;
+  max-width: 55%;
+}
+.shortcuts-combo {
+  display: inline-flex;
+  gap: 3px;
+}
+.shortcuts-or {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+.shortcuts kbd {
+  min-width: 22px;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  text-align: center;
+  white-space: nowrap;
+}
+/* A phone gets the full-width sheet from the dialog itself; the sections stack. */
+@media (max-width: 767px) {
+  .shortcuts {
+    column-count: 1;
+  }
+  .shortcuts-keys {
+    max-width: 60%;
+  }
+}

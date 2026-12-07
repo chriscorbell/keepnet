@@ -308,7 +308,7 @@ describe('quick look keyboard', () => {
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
     fireEvent.click(screen.getByTestId('quicklook-menu'))
     const items = screen.getAllByRole('menuitem').map((i) => i.getAttribute('aria-label'))
-    expect(items).toEqual(['Download', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(items).toEqual(['Download', 'Star', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
     // Closing the menu keeps the keyboard inside the viewer.
     press('Escape', {}, screen.getAllByRole('menuitem')[0])
     expect(screen.queryByRole('menu')).toBeNull()
@@ -446,7 +446,7 @@ describe('phone layout', () => {
     expect(screen.queryByTestId('quicklook-download')).toBeNull()
     expect(screen.queryByTestId('viewer-details-toggle')).toBeNull()
     fireEvent.click(screen.getByTestId('quicklook-menu'))
-    expect(screen.getAllByRole('menuitem').map((i) => i.getAttribute('aria-label'))).toEqual(['Download', 'Details', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
+    expect(screen.getAllByRole('menuitem').map((i) => i.getAttribute('aria-label'))).toEqual(['Download', 'Details', 'Star', 'Rename', 'Copy to…', 'Move to…', 'Move to trash'])
     fireEvent.click(screen.getByTestId('action-details'))
     expect(await screen.findByTestId('details-sheet')).toBeTruthy()
   })
