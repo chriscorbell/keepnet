@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { describeError } from '../../api/client'
 import type { LargestFile } from '../../proto/generated'
-import { appendUnique, fetchLargest } from './largest'
+import { appendUnique, fetchLargestPage } from './largest'
 
 export interface LargestState {
   items: readonly LargestFile[]
@@ -53,7 +53,7 @@ export function useLargest(node: string | null, hideHidden: boolean): LargestSta
     busy.current = false
     filter.current = { node, hideHidden }
     cursorRef.current = null
-    fetchLargest({ node, hideHidden }, ac.signal).then(
+    fetchLargestPage({ node, hideHidden }, ac.signal).then(
       (res) => {
         if (ac.signal.aborted) return
         cursorRef.current = res.next_cursor ?? null
@@ -73,7 +73,7 @@ export function useLargest(node: string | null, hideHidden: boolean): LargestSta
     if (!ac || ac.signal.aborted || !cursor || busy.current) return
     busy.current = true
     setState((s) => ({ ...s, loadingMore: true, moreError: null }))
-    fetchLargest({ ...filter.current, cursor }, ac.signal).then(
+    fetchLargestPage({ ...filter.current, cursor }, ac.signal).then(
       (res) => {
         busy.current = false
         if (ac.signal.aborted) return

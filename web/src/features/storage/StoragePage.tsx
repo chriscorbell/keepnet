@@ -267,7 +267,7 @@ export default function StoragePage() {
                 Try again
               </Button>
             </EmptyState>
-          ) : rows.length === 0 ? (
+          ) : rows.length === 0 && !largest.hasMore ? (
             <EmptyState icon={HardDrive} title={activeFilter ? `Nothing indexed on ${activeFilter}` : 'No files indexed yet'} testId="storage-empty">
               <p>
                 {hideHidden ? 'Hidden files are left out. ' : ''}

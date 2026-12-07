@@ -31,6 +31,26 @@ export function fetchLargest(
   )
 }
 
+/** How many empty pages in a row `fetchLargestPage` follows before handing back what it has. */
+export const MAX_EMPTY_HOPS = 10
+
+/**
+ * One page with rows in it, if any are left. While hidden files are left out the hub may end a
+ * page early (its time budget ran out among hidden files) with no rows but a cursor to go on
+ * from: this follows such cursors, a bounded number of times, instead of showing an empty list.
+ */
+export async function fetchLargestPage(
+  filter: { node: string | null; hideHidden: boolean; cursor?: string },
+  signal?: AbortSignal,
+  fetchPage: typeof fetchLargest = fetchLargest,
+): Promise<LargestFilesResponse> {
+  let res = await fetchPage(filter, signal)
+  for (let hop = 0; hop < MAX_EMPTY_HOPS && res.items.length === 0 && res.next_cursor; hop++) {
+    res = await fetchPage({ ...filter, cursor: res.next_cursor }, signal)
+  }
+  return res
+}
+
 /** The key of a row: its machine and path. */
 export function rowKey(item: Pick<LargestFile, 'node'> & { entry: Pick<LargestFile['entry'], 'path'> }): string {
   return `${item.node}\n${item.entry.path}`

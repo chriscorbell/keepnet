@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { LargestFile } from '../../proto/generated'
-import { appendUnique, largestUrl, rowKey } from './largest'
+import type { LargestFile, LargestFilesResponse } from '../../proto/generated'
+import { appendUnique, fetchLargestPage, largestUrl, MAX_EMPTY_HOPS, rowKey } from './largest'
 
 const file = (node: string, path: string): LargestFile => ({
   node,
@@ -29,5 +29,34 @@ describe('appendUnique', () => {
     const b = file('node-a', '/b')
     const c = file('node-b', '/a')
     expect(appendUnique([a, b], [b, c]).map(rowKey)).toEqual([rowKey(a), rowKey(b), rowKey(c)])
+  })
+})
+
+describe('fetchLargestPage', () => {
+  const one = (path: string) => ({ node: 'node-a', online: true, entry: { path } }) as unknown as LargestFile
+  it('follows cursors past pages the hub ended early with no rows', async () => {
+    const pages: LargestFilesResponse[] = [
+      { items: [], next_cursor: 'c1' },
+      { items: [], next_cursor: 'c2' },
+      { items: [one('/a')], next_cursor: 'c3' },
+    ]
+    const seen: (string | undefined)[] = []
+    const res = await fetchLargestPage({ node: null, hideHidden: true }, undefined, async (f) => {
+      seen.push(f.cursor)
+      return pages.shift()!
+    })
+    expect(seen).toEqual([undefined, 'c1', 'c2'])
+    expect(res.items).toHaveLength(1)
+    expect(res.next_cursor).toBe('c3')
+  })
+
+  it('gives up after a bounded number of empty pages', async () => {
+    let calls = 0
+    const res = await fetchLargestPage({ node: null, hideHidden: true }, undefined, async () => {
+      calls++
+      return { items: [], next_cursor: 'again' }
+    })
+    expect(calls).toBe(MAX_EMPTY_HOPS + 1)
+    expect(res.next_cursor).toBe('again')
   })
 })
