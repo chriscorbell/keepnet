@@ -100,6 +100,8 @@ describe('Move to… from the viewer with unsaved edits', () => {
     expect(screen.queryByTestId('quicklook')).toBeNull()
     expect(currentUnsavedEdit()).toBeNull()
     expect(screen.queryByRole('dialog', { name: /move to/i })).toBeNull()
+    // The viewer and the picker are both gone: the keyboard is on the file list, not lost on the page.
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector('[data-focus-scope="files"]')))
   })
 
 

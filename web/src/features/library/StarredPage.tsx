@@ -314,7 +314,8 @@ export default function StarredPage() {
     )
   }
 
-  const starredNow = selectedFile ? pins.some((p) => p.id === selectedFile.id) : false
+  // By machine and path, not by id: the frozen row's id is stale once the item was unstarred and starred again.
+  const starredNow = selectedFile ? pins.some((p) => p.node === selectedFile.node && p.path === selectedFile.path) : false
   const viewerMenu: EntryMenuItem[] = [
     { action: 'showInFolder', label: 'Show in folder', reason: null },
     {

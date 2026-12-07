@@ -41,12 +41,17 @@ let failDelete = false
 let failCreate = false
 /** When set, the hub holds its answer to a create until this resolves. */
 let gate: Promise<void> | null = null
+/** The same for a delete. */
+let deleteGate: Promise<void> | null = null
+let nextId = 3
 
 beforeEach(() => {
   calls = []
   failDelete = false
   failCreate = false
   gate = null
+  deleteGate = null
+  nextId = 3
   notices.error.mockReset()
   resetPins()
   vi.stubGlobal(
@@ -59,9 +64,10 @@ beforeEach(() => {
       if (url === '/api/v1/pins' && method === 'POST') {
         if (gate) await gate
         if (failCreate) return json(500, { error: { code: 'internal', message: 'no' } })
-        return json(200, { ...pin(3, body.node, body.path), kind: body.kind ?? 'dir', category: body.kind === 'file' ? 'document' : 'folder' })
+        return json(200, { ...pin(nextId++, body.node, body.path), kind: body.kind ?? 'dir', category: body.kind === 'file' ? 'document' : 'folder' })
       }
       if (url.startsWith('/api/v1/pins/') && method === 'DELETE') {
+        if (deleteGate) await deleteGate
         return failDelete ? json(500, { error: { code: 'internal', message: 'no' } }) : new Response(null, { status: 204 })
       }
       return json(404, { error: { code: 'not_found', message: 'nope' } })
@@ -192,6 +198,65 @@ describe('usePins', () => {
     failDelete = true
     await act(() => api.unpin(1))
     expect(out()).toBe('ready:1,2')
+    expect(notices.error.mock.calls[0]![0]).toContain("Couldn't remove docs from Starred")
+  })
+
+  it('rapid presses on a fresh item reach the hub in order and leave the screen and the hub agreeing', async () => {
+    render(<Probe />)
+    await waitFor(() => expect(out()).toBe('ready:1,2'))
+    let release!: () => void
+    gate = new Promise<void>((resolve) => (release = resolve))
+    const done: Promise<void>[] = []
+    // Star, unstar, star again, each before the hub answered the one before.
+    for (let i = 0; i < 3; i++) {
+      act(() => {
+        done.push(api.toggle('node-b', '/x/report.pdf', 'file'))
+      })
+      // The first create is out (held by the gate) when the next press comes.
+      if (i === 0) await waitFor(() => expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1))
+    }
+    await waitFor(() => expect(out()).toMatch(/^ready:1,2,-\d+$/))
+    await act(async () => {
+      release()
+      await Promise.all(done)
+    })
+    const writes = calls.filter((c) => c.method !== 'GET').map((c) => `${c.method} ${c.url}`)
+    expect(writes).toEqual(['POST /api/v1/pins', 'DELETE /api/v1/pins/3', 'POST /api/v1/pins'])
+    // The second star is the one on screen, with the id the hub gave it.
+    expect(out()).toBe('ready:1,2,4')
+  })
+
+  it('a star taken back before its create was sent never reaches the hub', async () => {
+    render(<Probe />)
+    await waitFor(() => expect(out()).toBe('ready:1,2'))
+    await act(async () => {
+      const both = [api.toggle('node-b', '/x', 'dir'), api.toggle('node-b', '/x', 'dir')]
+      await Promise.all(both)
+    })
+    expect(calls.filter((c) => c.method !== 'GET')).toEqual([])
+    expect(out()).toBe('ready:1,2')
+  })
+
+  it('a failed removal does not put the star back twice when it was starred again meanwhile', async () => {
+    render(<Probe />)
+    await waitFor(() => expect(out()).toBe('ready:1,2'))
+    let release!: () => void
+    deleteGate = new Promise<void>((resolve) => (release = resolve))
+    failDelete = true
+    const done: Promise<void>[] = []
+    act(() => {
+      done.push(api.unpin(1))
+    })
+    await waitFor(() => expect(out()).toBe('ready:2'))
+    act(() => {
+      done.push(api.pin('node-a', '/docs'))
+    })
+    await act(async () => {
+      release()
+      await Promise.all(done)
+    })
+    expect(api.findPin('node-a', '/docs')).toBeDefined()
+    expect(out().split(':')[1]!.split(',')).toHaveLength(2)
     expect(notices.error.mock.calls[0]![0]).toContain("Couldn't remove docs from Starred")
   })
 })

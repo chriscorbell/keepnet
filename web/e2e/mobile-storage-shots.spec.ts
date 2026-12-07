@@ -28,6 +28,18 @@ for (const theme of ["dark", "light"] as const) {
       await page.getByTestId("storage-node-filter").selectOption("node-a");
       await row(page, RANDOM_BIN).getByRole("button", { name: /Actions for/ }).tap();
       await shot("menu");
+      await page.keyboard.press("Escape");
+      // A machine that is offline: the row says so.
+      await page.route("**/api/v1/nodes", async (route) => {
+        const res = await route.fetch();
+        const body = (await res.json()) as { nodes: { name: string; online: boolean }[] };
+        await route.fulfill({ response: res, json: { ...body, nodes: body.nodes.map((n) => (n.name === "node-a" ? { ...n, online: false } : n)) } });
+      });
+      await page.goto("/storage");
+      await page.getByTestId("storage-node-filter").selectOption("node-a");
+      await row(page, RANDOM_BIN).waitFor();
+      await row(page, RANDOM_BIN).scrollIntoViewIfNeeded();
+      await shot("offline");
     } finally {
       await resetPrefs(page.request);
     }

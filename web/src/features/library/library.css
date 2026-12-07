@@ -106,6 +106,10 @@
 }
 
 /* The Starred page: a row per starred folder or file. */
+.starred-list {
+  /* Which columns fit follows the list's own width (the sidebar takes 264 px from 768 px up), not the window's. */
+  container: starred-list / inline-size;
+}
 .starred-row {
   position: relative;
   gap: 12px;
@@ -218,8 +222,23 @@
   display: block;
 }
 
+/* A middling list: the folder column goes (Show in folder is in the menu and the machine and folder are still in the tooltip). */
+@container starred-list (max-width: 899px) {
+  .starred-folder {
+    display: none;
+  }
+}
+/* A narrow list (phones, and anything under 640 px of list): name over its location; the machine and folder columns fold into that line. */
+@container starred-list (max-width: 639px) {
+  .starred-node,
+  .starred-folder {
+    display: none;
+  }
+  .starred-sub {
+    display: block;
+  }
+}
 @media (max-width: 767px) {
-  /* Name over its location; the machine and folder columns fold into that line. */
   .starred-node,
   .starred-folder {
     display: none;

@@ -232,6 +232,8 @@
 
 /* The largest files */
 .st-table {
+  /* The row layout follows the table's own width (the sidebar takes 264 px from 768 px up), not the window's. */
+  container: st-table / inline-size;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--bg-elev);
@@ -336,7 +338,7 @@
 }
 .st-star {
   flex: none;
-  color: var(--warn);
+  color: var(--c-folder);
 }
 .st-machine {
   display: grid;
@@ -480,10 +482,25 @@
     flex: 1;
     min-width: 0;
   }
+}
+
+/* A middling table (a narrow window or tablet beside the sidebar): the folder column goes, "Show in folder" stays in the menu and the row's name link. */
+@container st-table (min-width: 640px) and (max-width: 899px) {
+  .st-head,
+  .st-row {
+    grid-template-columns: minmax(0, 2.3fr) minmax(110px, 0.8fr) 92px 96px 40px;
+  }
+  .st-h-folder,
+  .st-folder {
+    display: none;
+  }
+}
+
+/* A narrow table (phones, and anything under 640 px of table): a file takes a few lines: thumbnail and name, then size, machine and date, then its folder. */
+@container st-table (max-width: 639px) {
   .st-head {
     display: none;
   }
-  /* A file takes a few lines: thumbnail and name, then size, machine and date, then its folder. */
   .st-row {
     display: flex;
     flex-wrap: wrap;
@@ -554,8 +571,10 @@
     height: 6px;
     box-shadow: none;
   }
+  /* An offline machine says so here too: the dimming alone doesn't. */
   .st-reason {
-    display: none;
+    display: inline;
+    font-size: 12px;
   }
 }
 

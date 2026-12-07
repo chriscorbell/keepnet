@@ -119,11 +119,29 @@ test("the row menu stars a file and takes the star back", async ({ page }) => {
   await page.getByTestId("storage-node-filter").selectOption("node-a");
   const bin = row(page, RANDOM_BIN);
   await bin.getByRole("button", { name: "Actions for random-1mib.bin" }).click();
-  await page.getByRole("menuitem", { name: "Add to starred" }).click();
+  await page.getByRole("menuitem", { name: "Star" }).click();
   await expect(bin.getByTestId("star-badge")).toBeVisible();
   await bin.getByRole("button", { name: "Actions for random-1mib.bin" }).click();
-  await page.getByRole("menuitem", { name: "Remove from starred" }).click();
+  await page.getByRole("menuitem", { name: "Remove from Starred" }).click();
   await expect(bin.getByTestId("star-badge")).toHaveCount(0);
+});
+
+test("a right-click outside the open menu closes it for good, and Escape gives the keyboard back to the row", async ({ page }) => {
+  await page.goto("/storage");
+  await page.getByTestId("storage-node-filter").selectOption("node-a");
+  const bin = row(page, RANDOM_BIN);
+  await bin.click({ button: "right", position: { x: 200, y: 20 } });
+  await expect(page.getByRole("menu")).toBeVisible();
+  // Right-clicking the backdrop (over the same row) must not reopen it.
+  await page.locator(".entry-menu-backdrop").click({ button: "right", position: { x: 5, y: 5 } });
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(page.getByTestId("quicklook")).toHaveCount(0);
+
+  await bin.getByRole("button", { name: "Actions for random-1mib.bin" }).click();
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(bin.locator(".st-open")).toBeFocused();
 });
 
 test("the hidden-files preference hides a dotfile, and showing hidden files lists it", async ({ page }) => {

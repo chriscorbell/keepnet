@@ -121,6 +121,13 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
   /** The actions menu that is open, if any. */
   const [menu, setMenu] = useState<MenuState | null>(null)
   const [picker, setPicker] = useState<{ op: 'copy' | 'move'; entries: readonly FileEntry[] } | null>(null)
+  /** The viewer was closed under the open picker: where the picker would give the keyboard back is gone. */
+  const refocusAfterPicker = useRef(false)
+  useEffect(() => {
+    if (picker !== null || !refocusAfterPicker.current) return
+    refocusAfterPicker.current = false
+    focusFiles()
+  }, [picker])
   const [newFileOpen, setNewFileOpen] = useState(false)
   const [goToOpen, setGoToOpen] = useState(false)
   /** A file just made here: once it is listed it is selected and opened in quick look, its editor ready to type. */
@@ -427,6 +434,8 @@ export function FolderView({ node, path, summary, entries, disabled, cached = fa
       afterViewer.current = resolve
       closeQuickLook(false)
     })
+    // The picker's own focus return went with the viewer's menu: the list gets the keyboard when the picker closes.
+    refocusAfterPicker.current = true
     return true
   }
 

@@ -11,9 +11,14 @@ vi.mock('../fileops/useFileOps', () => ({ useFileOps: () => fileOps }))
 const pinsApi = {
   pins: [] as unknown[],
   status: 'ready',
-  pin: vi.fn(async () => undefined),
-  unpin: vi.fn(async () => undefined),
+  pin: vi.fn<(node: string, path: string, kind?: string) => Promise<void>>(async () => undefined),
+  unpin: vi.fn<(id: number) => Promise<void>>(async () => undefined),
   findPin: (node: string, path: string) => (starred.has(`${node}:${path}`) ? { id: 7, node, path } : undefined),
+  toggle: async (node: string, path: string, kind?: string) => {
+    const found = pinsApi.findPin(node, path)
+    if (found) await pinsApi.unpin(found.id)
+    else await pinsApi.pin(node, path, kind)
+  },
 }
 const starred = new Set<string>()
 vi.mock('../library/pins', () => ({ usePins: () => pinsApi }))
@@ -25,7 +30,7 @@ vi.mock('../preview/Thumb', () => ({
 vi.mock('../preview/QuickLook', () => ({
   QuickLook: (p: {
     node: string
-    entry: { name: string; size: number } | null
+    entry: { name: string; size: number; path: string } | null
     disabled: boolean
     canPrev: boolean
     canNext: boolean
@@ -56,7 +61,7 @@ vi.mock('../preview/QuickLook', () => ({
           key={m.action}
           type="button"
           aria-disabled={m.reason ? true : undefined}
-          onClick={() => p.entry && p.onMenuAction?.({ name: p.entry.name, path: `/${p.entry.name}` }, m.action)}
+          onClick={() => p.entry && p.onMenuAction?.({ name: p.entry.name, path: p.entry.path }, m.action)}
         >
           {`menu: ${m.label}`}
         </button>
@@ -378,7 +383,7 @@ describe('Row actions', () => {
     mount()
     await screen.findAllByTestId('storage-row')
     const items = within(menu('disk.img')).getAllByRole('menuitem').map((i) => i.getAttribute('aria-label'))
-    expect(items).toEqual(['Quick look', 'Show in folder', 'Add to starred', 'Download', 'Move to trash'])
+    expect(items).toEqual(['Quick look', 'Show in folder', 'Star', 'Download', 'Move to trash'])
   })
 
   it('Show in folder goes to the folder', async () => {
@@ -392,9 +397,9 @@ describe('Row actions', () => {
     starred.add('node-b:/srv/movie.mkv')
     mount()
     await screen.findAllByTestId('storage-row')
-    fireEvent.click(within(menu('disk.img')).getByRole('menuitem', { name: 'Add to starred' }))
+    fireEvent.click(within(menu('disk.img')).getByRole('menuitem', { name: 'Star' }))
     expect(pinsApi.pin).toHaveBeenCalledWith('node-a', '/data/disk.img', 'file')
-    fireEvent.click(within(menu('movie.mkv')).getByRole('menuitem', { name: 'Remove from starred' }))
+    fireEvent.click(within(menu('movie.mkv')).getByRole('menuitem', { name: 'Remove from Starred' }))
     expect(pinsApi.unpin).toHaveBeenCalledWith(7)
   })
 
@@ -444,5 +449,128 @@ describe('Row actions', () => {
     await screen.findAllByTestId('storage-row')
     fireEvent.keyDown(open('pic.png'), { key: 's' })
     expect(pinsApi.pin).toHaveBeenCalledWith('node-a', '/data/pic.png', 'file')
+  })
+  it('a click, a double-click or a right-click outside the open menu only closes it, not the row under it', async () => {
+    mount()
+    await screen.findAllByTestId('storage-row')
+    for (const gesture of [fireEvent.click, fireEvent.contextMenu]) {
+      menu('disk.img')
+      gesture(document.querySelector('.entry-menu-backdrop')!)
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(screen.queryByTestId('quicklook')).toBeNull()
+    }
+    // A double-click on the backdrop is not a double-click on the row behind it.
+    menu('disk.img')
+    fireEvent.doubleClick(document.querySelector('.entry-menu-backdrop')!)
+    expect(screen.queryByTestId('quicklook')).toBeNull()
+    fireEvent.click(document.querySelector('.entry-menu-backdrop')!)
+    // Nothing was selected by any of it.
+    expect(open('disk.img').getAttribute('aria-pressed')).toBe('false')
+  })
+
+  it('a right-click opens the menu at the pointer, and selects the row', async () => {
+    mount()
+    await screen.findAllByTestId('storage-row')
+    fireEvent.contextMenu(row('pic.png'), { clientX: 40, clientY: 60 })
+    expect(screen.getByRole('menu', { name: 'Actions for pic.png' })).toBeTruthy()
+    expect(open('pic.png').getAttribute('aria-pressed')).toBe('true')
+    // The same labels as the folder view.
+    expect(screen.getAllByRole('menuitem').map((i) => i.getAttribute('aria-label'))).toEqual(['Quick look', 'Show in folder', 'Star', 'Download', 'Move to trash'])
+  })
+
+  it('the menu closes with Escape and gives the keyboard back to its row', async () => {
+    mount()
+    await screen.findAllByTestId('storage-row')
+    menu('pic.png')
+    fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Quick look' }), { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(open('pic.png'))
+  })
+
+  it('a held S or Delete acts once', async () => {
+    mount()
+    await screen.findAllByTestId('storage-row')
+    fireEvent.keyDown(open('disk.img'), { key: 's' })
+    fireEvent.keyDown(open('disk.img'), { key: 's', repeat: true })
+    fireEvent.keyDown(open('disk.img'), { key: 's', repeat: true })
+    expect(pinsApi.pin).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(open('disk.img'), { key: 'Delete' })
+    fireEvent.keyDown(open('disk.img'), { key: 'Delete', repeat: true })
+    expect(fileOps.trash).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('The viewer', () => {
+  const statCalls = () => (fetch as unknown as { mock: { calls: [string][] } }).mock.calls.filter(([u]) => /\/stat\?/.test(u)).length
+
+  it('asks the machine about the file before showing it, and shows what the machine says', async () => {
+    mount()
+    await screen.findAllByTestId('storage-row')
+    fireEvent.doubleClick(row('disk.img'))
+    await waitFor(() => expect(screen.getByTestId('ql-entry').textContent).toBe('node-a:disk.img'))
+    expect(statCalls()).toBe(1)
+  })
+
+  it('does not ask an offline machine, and shows the index entry', async () => {
+    mount()
+    await screen.findAllByTestId('storage-row')
+    fireEvent.doubleClick(row('movie.mkv'))
+    expect(screen.getByTestId('ql-entry').textContent).toBe('node-b:movie.mkv')
+    expect(statCalls()).toBe(0)
+  })
+
+  it('a file the machine no longer has says so, closes the viewer and leaves the list', async () => {
+    missing.add('/data/disk.img')
+    mount()
+    await screen.findAllByTestId('storage-row')
+    fireEvent.doubleClick(row('disk.img'))
+    await waitFor(() => expect(notices.error).toHaveBeenCalledWith('disk.img is no longer on node-a.'))
+    await waitFor(() => expect(screen.queryByTestId('quicklook')).toBeNull())
+    expect(names()).not.toContain('disk.img')
+    // The keyboard lands on a row, not on the page.
+    await waitFor(() => expect(document.activeElement?.classList.contains('st-open')).toBe(true))
+  })
+
+  it('when the file it shows vanishes, closing it gives the keyboard back to the list', async () => {
+    mount()
+    await screen.findAllByTestId('storage-row')
+    fireEvent.doubleClick(row('pic.png'))
+    await waitFor(() => expect(screen.getByTestId('ql-entry').textContent).toBe('node-a:pic.png'))
+    missing.add('/data/pic.png')
+    act(() => notifyFolderChanged('node-a', '/data'))
+    await waitFor(() => expect(screen.getByTestId('ql-entry').textContent).toBe('none'))
+    fireEvent.click(screen.getByRole('button', { name: 'Gone' }))
+    expect(screen.queryByTestId('quicklook')).toBeNull()
+    // The viewer was near the end of the list, so the next page came in behind it: the row at its place takes the keyboard.
+    await waitFor(() => expect(document.activeElement).toBe(open('notes.txt')))
+  })
+
+  it('Next goes past the last loaded row when another page exists, waiting for it', async () => {
+    let release: (r: Response) => void = () => undefined
+    respond = (url) =>
+      url.searchParams.get('cursor') === 'next-1'
+        ? new Promise<Response>((r) => (release = r))
+        : json(200, { items: PAGE1, next_cursor: 'next-1' })
+    mount()
+    await screen.findAllByTestId('storage-row')
+    fireEvent.doubleClick(row('pic.png'))
+    await screen.findByTestId('quicklook')
+    const next = screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement
+    expect(next.disabled).toBe(false)
+    fireEvent.click(next)
+    await act(async () => release(json(200, { items: PAGE2 })))
+    await waitFor(() => expect(screen.getByTestId('ql-entry').textContent).toBe('node-b:notes.txt'))
+    // That was the last page and the last row.
+    expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it("its menu has Star, and Remove from Starred for a starred file", async () => {
+    starred.add('node-a:/data/disk.img')
+    mount()
+    await screen.findAllByTestId('storage-row')
+    fireEvent.doubleClick(row('disk.img'))
+    await waitFor(() => expect(screen.getByTestId('ql-entry').textContent).toBe('node-a:disk.img'))
+    fireEvent.click(screen.getByRole('button', { name: 'menu: Remove from Starred' }))
+    expect(pinsApi.unpin).toHaveBeenCalledWith(7)
   })
 })

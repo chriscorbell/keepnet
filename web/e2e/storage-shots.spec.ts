@@ -40,3 +40,27 @@ for (const theme of ["dark", "light"] as const) {
     }
   });
 }
+
+// Windows between the phone layout and a wide desktop (the sidebar takes 264 px from 768 px up):
+// the rows must keep room for the name.
+for (const theme of ["dark", "light"] as const) {
+  test(`storage rows at middling widths, ${theme}`, async ({ page }, testInfo) => {
+    test.setTimeout(120_000);
+    mkdirSync(SHOTS_DIR, { recursive: true });
+    await signedIn(page);
+    await waitForIndexed(page.request, "node-a", RANDOM_BIN);
+    await patchPrefs(page.request, { theme });
+    try {
+      for (const width of [800, 900, 1024]) {
+        await page.setViewportSize({ width, height: 800 });
+        await page.goto("/storage");
+        await page.getByTestId("storage-row").first().waitFor();
+        await page.getByTestId("storage-largest-section").scrollIntoViewIfNeeded();
+        await page.waitForTimeout(400);
+        await page.screenshot({ path: path.join(SHOTS_DIR, `${testInfo.project.name}-${theme}-storage-w${width}.png`) });
+      }
+    } finally {
+      await resetPrefs(page.request);
+    }
+  });
+}

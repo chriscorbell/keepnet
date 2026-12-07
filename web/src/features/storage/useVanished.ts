@@ -22,9 +22,12 @@ function touches(change: Change, item: LargestFile): boolean {
  * a moment after a trash, move or rename, so a refetch would still list the file: instead, when
  * a folder changes in this tab, the rows in it are asked about, the ones the machine says are gone
  * are hidden, and a file that came back (Undo) is shown again. `resetKey` forgets the answers (the
- * list was fetched anew).
+ * list was fetched anew). `markGone` hides a row the page itself found missing (opening it).
  */
-export function useVanished(items: readonly LargestFile[], resetKey: string): ReadonlySet<string> {
+export function useVanished(
+  items: readonly LargestFile[],
+  resetKey: string,
+): { gone: ReadonlySet<string>; markGone: (key: string) => void } {
   const [state, setState] = useState<{ key: string; gone: ReadonlySet<string> }>({ key: resetKey, gone: new Set() })
   const latest = useRef({ items, resetKey })
   useEffect(() => {
@@ -60,9 +63,17 @@ export function useVanished(items: readonly LargestFile[], resetKey: string): Re
     })
   }, [])
 
+  const markGone = useCallback((key: string) => {
+    const mine = latest.current.resetKey
+    setState((was) => {
+      const prev = was.key === mine ? was.gone : NONE
+      return prev.has(key) ? was : { key: mine, gone: new Set(prev).add(key) }
+    })
+  }, [])
+
   useChanges(
     (c) => c.kind !== 'trash',
     (c) => void check(c),
   )
-  return gone
+  return { gone, markGone }
 }

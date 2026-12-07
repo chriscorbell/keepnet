@@ -1,14 +1,14 @@
-import { FolderOpen, Star } from 'lucide-react'
+import { FolderOpen, MoreVertical, Star } from 'lucide-react'
 import { useRef, type KeyboardEvent, type MouseEvent } from 'react'
 import { browseHref } from '../../api/urls'
 import { formatDate, formatRelative, formatSize } from '../../app/format'
 import { baseName, parentPath } from '../../app/paths'
 import type { LargestFile, NodeSummary } from '../../proto/generated'
 import { Link } from '../../ui/Link'
+import type { MenuPoint } from '../browser/EntryMenu'
 import { CategoryIcon } from '../browser/icons'
 import { Thumb, wantsThumb } from '../preview/Thumb'
 import { rowKey } from './largest'
-import { RowMenu, type RowMenuItem } from './RowMenu'
 
 /** Why a row is dimmed, or null when its machine is online. */
 export function reasonOf(row: LargestFile, node: NodeSummary | undefined): string | null {
@@ -33,7 +33,10 @@ interface Props {
   /** A tap opens the file (a phone or touch screen); with a mouse a click only selects. */
   tapOpens: boolean
   isStarred: (row: LargestFile) => boolean
-  menuItems: (row: LargestFile) => RowMenuItem[]
+  /** The row whose actions menu is open (its "⋯" button shows as pressed). */
+  menuKey: string | null
+  /** Opens the actions menu of a row: under its "⋯" button (`anchor`) or at the pointer (`at`). The page renders the menu, outside the list. */
+  onMenu: (row: LargestFile, anchor: HTMLElement | null, at: MenuPoint | null) => void
   /** Select without opening: a click, an arrow key. */
   onSelect: (row: LargestFile) => void
   /** Open in quick look: double-click, Enter, a tap. */
@@ -51,18 +54,17 @@ interface RowProps extends Omit<Props, 'rows' | 'nodes' | 'selectedKey'> {
   share: number
 }
 
-function Row({ row, index, node, selected, share, now, thumbs, tapOpens, isStarred, menuItems, onSelect, onOpen, onToggleStar, onTrash }: RowProps) {
+function Row({ row, index, node, selected, share, now, thumbs, tapOpens, isStarred, menuKey, onMenu, onSelect, onOpen, onToggleStar, onTrash }: RowProps) {
   const root = useRef<HTMLLIElement>(null)
   const { entry } = row
   const dir = parentPath(entry.path)
   const reason = reasonOf(row, node)
   const starred = isStarred(row)
   const icon = <CategoryIcon category={entry.category} size={22} strokeWidth={1.5} />
-  const focusRow = () => root.current?.querySelector<HTMLElement>('.st-open')?.focus({ preventScroll: true })
 
   const onClick = (e: MouseEvent) => {
     // The folder link and the menu do their own thing.
-    if ((e.target as Element).closest('a, .st-menu, [role="menu"]')) return
+    if ((e.target as Element).closest('a, .st-menu')) return
     onSelect(row)
     if (tapOpens && !e.shiftKey && !e.ctrlKey && !e.metaKey) onOpen(row)
   }
@@ -72,21 +74,23 @@ function Row({ row, index, node, selected, share, now, thumbs, tapOpens, isStarr
       e.preventDefault()
       onSelect(row)
       onOpen(row)
-    } else if (e.key === 'Delete') {
+    } else if (e.key === 'Delete' || ((e.key === 's' || e.key === 'S') && !e.shiftKey)) {
       e.preventDefault()
+      // A held key must not trash or star again and again.
+      if (e.repeat) return
       onSelect(row)
-      onTrash(row)
-    } else if ((e.key === 's' || e.key === 'S') && !e.shiftKey) {
-      e.preventDefault()
-      onToggleStar(row)
+      if (e.key === 'Delete') onTrash(row)
+      else onToggleStar(row)
     }
   }
-  // A right-click opens the same menu as the "⋯" button.
+  // A right-click opens the same menu as the "⋯" button, at the pointer (the menu key: under the row).
   const onContextMenu = (e: MouseEvent) => {
     if (e.shiftKey) return // Shift+right-click keeps the browser's menu.
     e.preventDefault()
     onSelect(row)
-    root.current?.querySelector<HTMLButtonElement>('.st-menu-trigger')?.click()
+    const box = root.current?.getBoundingClientRect()
+    const keyboard = e.clientX === 0 && e.clientY === 0 && box
+    onMenu(row, null, keyboard ? { x: box.left + 24, y: box.bottom } : { x: e.clientX, y: e.clientY })
   }
 
   return (
@@ -148,7 +152,17 @@ function Row({ row, index, node, selected, share, now, thumbs, tapOpens, isStarr
         {entry.mtime_ms === undefined ? '—' : formatRelative(entry.mtime_ms, now)}
       </span>
       <span className="st-menu">
-        <RowMenu name={entry.name} items={menuItems(row)} restoreFocus={focusRow} />
+        <button
+          type="button"
+          className="menu-trigger st-menu-trigger"
+          aria-label={`Actions for ${entry.name}`}
+          aria-haspopup="menu"
+          aria-expanded={menuKey === rowKey(row)}
+          data-testid="storage-row-menu"
+          onClick={(e) => onMenu(row, e.currentTarget, null)}
+        >
+          <MoreVertical size={18} aria-hidden="true" />
+        </button>
       </span>
     </li>
   )
@@ -162,7 +176,6 @@ export function LargestList({ rows, nodes, selectedKey, ...rest }: Props) {
   const onKeyDown = (e: KeyboardEvent<HTMLUListElement>) => {
     if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return
     const target = e.target instanceof Element ? e.target : null
-    // The keys of the "⋯" menu stay with it.
     if (!target?.closest('.st-open')) return
     const at = Number(target.closest<HTMLElement>('.st-row')?.dataset.index ?? -1)
     if (at < 0) return

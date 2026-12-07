@@ -1,19 +1,21 @@
-import { Download, Eye, FolderOpen, HardDrive, Star, Trash2 } from 'lucide-react'
+import { HardDrive } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { browseHref, rawHref } from '../../api/urls'
 import { navigate } from '../../app/location'
 import { parentPath } from '../../app/paths'
 import { usePrefs } from '../../app/prefs'
 import { editWithin } from '../../app/unsaved'
-import type { FileEntry, LargestFile } from '../../proto/generated'
+import type { FileEntry, LargestFile, RecentItem } from '../../proto/generated'
 import { Button } from '../../ui/Button'
 import { EmptyState } from '../../ui/EmptyState'
 import { useDocumentTitle, useNow, useTapOpens } from '../../ui/hooks'
 import { Spinner } from '../../ui/Spinner'
 import { triggerDownload } from '../browser/download'
+import { EntryMenu, type MenuPoint } from '../browser/EntryMenu'
 import type { EntryAction, EntryMenuItem } from '../browser/entryMenu'
 import { useFileOps } from '../fileops/useFileOps'
 import { useNotices } from '../fileops/FileOpsProvider'
+import { useRecentEntries } from '../home/recentEntries'
 import { recordRecent } from '../library/api'
 import { usePins } from '../library/pins'
 import { useNodes } from '../nodes/nodes'
@@ -21,10 +23,10 @@ import { QuickLook } from '../preview/QuickLook'
 import { useThumbExtensions } from '../preview/Thumb'
 import { rowKey } from './largest'
 import { LargestList, reasonOf } from './LargestList'
-import type { RowMenuItem } from './RowMenu'
 import { useLargest } from './useLargest'
 import { useVanished } from './useVanished'
 import { VolumesSection } from './VolumesSection'
+import '../browser/browser.css'
 import './storage.css'
 
 /** The "Load more" button; it also loads the next page by itself when scrolled into view (where the browser can tell). */
@@ -53,6 +55,20 @@ function LoadMore({ onLoad, loading, failed }: { onLoad: () => void; loading: bo
   )
 }
 
+const NO_ITEMS: readonly RecentItem[] = []
+
+/** A listed file as a recent-list item, for the lookups that ask its machine about it. */
+function itemOf(row: LargestFile): RecentItem {
+  return { node: row.node, path: row.entry.path, name: row.entry.name, category: row.entry.category, at_ms: 0, action: 'opened' }
+}
+
+/** The open actions menu: a row's, from its "⋯" button (`anchor`) or a right-click (`at`). */
+interface MenuState {
+  row: LargestFile
+  anchor: HTMLElement | null
+  at: MenuPoint | null
+}
+
 /** The Storage page: how full every machine's disks are, and the biggest files on all of them. */
 export default function StoragePage() {
   useDocumentTitle('Storage — Keepnet')
@@ -70,22 +86,32 @@ export default function StoragePage() {
   const activeFilter = filter !== '' && nodes.some((n) => n.name === filter) ? filter : null
   const hideHidden = !prefs.show_hidden
   const largest = useLargest(activeFilter, hideHidden)
-  const vanished = useVanished(largest.items, `${activeFilter ?? ''}|${hideHidden}|${largest.status}`)
+  const { gone: vanished, markGone } = useVanished(largest.items, `${activeFilter ?? ''}|${hideHidden}|${largest.status}`)
   const rows = useMemo(() => largest.items.filter((r) => !vanished.has(rowKey(r))), [largest.items, vanished])
 
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const [quickLook, setQuickLook] = useState(false)
+  const [menu, setMenu] = useState<MenuState | null>(null)
+  /** A file whose machine didn't answer a stat: the viewer still shows it as the index has it. */
+  const [unknownKey, setUnknownKey] = useState<string | null>(null)
   const guardRef = useRef<((action: () => void) => void) | null>(null)
   const guarded = useCallback((action: () => void) => (guardRef.current ? guardRef.current(action) : action()), [])
   /** Work waiting for the viewer to be gone (trashing the file it holds unsaved edits of). */
   const afterViewer = useRef<(() => void) | null>(null)
 
+  const isOnlineNode = useCallback((name: string) => nodes.find((n) => n.name === name)?.online ?? false, [nodes])
   const isOnline = useCallback((row: LargestFile) => nodes.find((n) => n.name === row.node)?.online ?? row.online, [nodes])
+  const entries = useRecentEntries(NO_ITEMS, isOnlineNode)
   const selectedIndex = selectedKey === null ? -1 : rows.findIndex((r) => rowKey(r) === selectedKey)
   const selected = rows[selectedIndex] ?? null
   const selectedOnline = selected ? isOnline(selected) : false
   // The viewer needs the machine's name even after its row went away (it closes itself then).
   const [viewerNode, setViewerNode] = useState('')
+  // Where the keyboard goes when the viewer closes after its row vanished.
+  const lastIndex = useRef(0)
+  useEffect(() => {
+    if (selectedIndex >= 0) lastIndex.current = selectedIndex
+  }, [selectedIndex])
 
   const select = useCallback(
     (row: LargestFile) => {
@@ -106,9 +132,13 @@ export default function StoragePage() {
   )
   const closeQuickLook = useCallback(() => {
     setQuickLook(false)
-    // The arrow keys should land on the row again.
+    // The arrow keys should land on the row again, or (when it is gone) on the one that took its place.
     window.requestAnimationFrame(() => {
-      const button = document.querySelector<HTMLElement>('.st-row.is-selected .st-open')
+      const list = document.querySelector('[data-testid="storage-largest"]')
+      const at = list?.querySelectorAll('.st-row').length ?? 0
+      const button =
+        list?.querySelector<HTMLElement>('.st-row.is-selected .st-open') ??
+        list?.querySelector<HTMLElement>(`.st-row[data-index="${Math.min(lastIndex.current, at - 1)}"] .st-open`)
       button?.scrollIntoView?.({ block: 'nearest' })
       button?.focus({ preventScroll: true })
     })
@@ -125,15 +155,59 @@ export default function StoragePage() {
     if (quickLook && selectedKey) document.querySelector('.st-row.is-selected')?.scrollIntoView?.({ block: 'nearest' })
   }, [quickLook, selectedKey])
 
+  // The viewer needs the file as its machine has it now: ask when a file is opened or stepped to.
+  const latest = useRef({ selected, entries, notices, markGone, closeQuickLook })
+  useEffect(() => {
+    latest.current = { selected, entries, notices, markGone, closeQuickLook }
+  })
+  useEffect(() => {
+    const { selected: row, entries, notices, markGone, closeQuickLook } = latest.current
+    if (!quickLook || !row || !selectedOnline) return
+    const key = rowKey(row)
+    let live = true
+    void entries.resolve(itemOf(row)).then((found) => {
+      if (!live) return
+      if (found.status === 'gone') {
+        notices.error(`${row.entry.name} is no longer on ${row.node}.`)
+        markGone(key)
+        closeQuickLook()
+      } else if (found.status === 'unknown') setUnknownKey(key)
+    })
+    return () => {
+      live = false
+    }
+  }, [quickLook, selectedKey, selectedOnline])
+
+  const selectedKeyNow = useRef(selectedKey)
+  useEffect(() => {
+    selectedKeyNow.current = selectedKey
+  })
+  const { hasMore, loadingMore, moreError, loadMore } = largest
   const step = useCallback(
     (delta: -1 | 1) => {
       const next = rows[selectedIndex + delta]
-      if (!next) return
-      setSelectedKey(rowKey(next))
-      setViewerNode(next.node)
+      if (next) {
+        setSelectedKey(rowKey(next))
+        setViewerNode(next.node)
+      } else if (delta === 1 && selectedKey !== null && hasMore) {
+        // Past the last loaded row: load the next page, then step onto its first row (if the viewer is still where it was).
+        const from = selectedKey
+        void loadMore().then((added) => {
+          if (added === null) notices.error("Couldn't load more files.")
+          const first = added?.[0]
+          if (first && selectedKeyNow.current === from) {
+            setSelectedKey(rowKey(first))
+            setViewerNode(first.node)
+          }
+        })
+      }
     },
-    [rows, selectedIndex],
+    [rows, selectedIndex, selectedKey, hasMore, loadMore, notices],
   )
+  // Near the end of what is loaded, the viewer asks for the next page ahead of the arrow.
+  useEffect(() => {
+    if (quickLook && hasMore && !loadingMore && moreError === null && selectedIndex >= 0 && selectedIndex >= rows.length - 3) void loadMore()
+  }, [quickLook, hasMore, loadingMore, moreError, loadMore, selectedIndex, rows.length])
 
   const offlineReason = useCallback(
     (row: LargestFile) => reasonOf(row, nodes.find((n) => n.name === row.node)),
@@ -150,9 +224,7 @@ export default function StoragePage() {
   const showInFolder = useCallback((row: LargestFile) => navigate(browseHref(row.node, parentPath(row.entry.path))), [])
   const toggleStar = useCallback(
     (row: LargestFile) => {
-      const found = pins.findPin(row.node, row.entry.path)
-      if (found) void pins.unpin(found.id)
-      else void pins.pin(row.node, row.entry.path, 'file')
+      void pins.toggle(row.node, row.entry.path, 'file')
     },
     [pins],
   )
@@ -175,55 +247,57 @@ export default function StoragePage() {
     [fileOps, guarded, notices, offlineReason, quickLook],
   )
 
-  const menuItems = useCallback(
-    (row: LargestFile): RowMenuItem[] => {
-      const reason = offlineReason(row)
-      const starred = pins.findPin(row.node, row.entry.path) !== undefined
-      return [
-        { key: 'quickLook', label: 'Quick look', icon: <Eye size={18} aria-hidden="true" />, onSelect: () => open(row), testId: 'storage-action-quicklook' },
-        { key: 'showInFolder', label: 'Show in folder', icon: <FolderOpen size={18} aria-hidden="true" />, onSelect: () => showInFolder(row), testId: 'storage-action-folder' },
-        {
-          key: 'star',
-          label: starred ? 'Remove from starred' : 'Add to starred',
-          icon: <Star size={18} aria-hidden="true" fill={starred ? 'currentColor' : 'none'} />,
-          onSelect: () => toggleStar(row),
-          testId: 'storage-action-star',
-        },
-        {
-          key: 'download',
-          label: 'Download',
-          icon: <Download size={18} aria-hidden="true" />,
-          reason: reason ? 'Machine is offline' : null,
-          onSelect: () => download(row),
-          testId: 'storage-action-download',
-        },
-        {
-          key: 'trash',
-          label: 'Move to trash',
-          icon: <Trash2 size={18} aria-hidden="true" />,
-          reason: reason ? 'Machine is offline' : null,
-          danger: true,
-          onSelect: () => trash(row),
-          testId: 'storage-action-trash',
-        },
-      ]
-    },
-    [download, offlineReason, open, pins, showInFolder, toggleStar, trash],
-  )
+  const openMenu = useCallback((row: LargestFile, anchor: HTMLElement | null, at: MenuPoint | null) => setMenu({ row, anchor, at }), [])
+  // The menu of a row that went away (trashed, moved) goes with it.
+  if (menu && !rows.some((r) => rowKey(r) === rowKey(menu.row))) setMenu(null)
+
+  const menuItems = (row: LargestFile): EntryMenuItem[] => {
+    const reason = offlineReason(row) ? 'Machine is offline' : null
+    const starred = pins.findPin(row.node, row.entry.path) !== undefined
+    return [
+      { action: 'quickLook', label: 'Quick look', reason: null, testId: 'storage-action-quicklook' },
+      { action: 'showInFolder', label: 'Show in folder', reason: null, testId: 'storage-action-folder' },
+      { action: 'star', label: starred ? 'Remove from Starred' : 'Star', reason: null, testId: 'storage-action-star' },
+      { action: 'download', label: 'Download', reason, testId: 'storage-action-download' },
+      { action: 'trash', label: 'Move to trash', reason, danger: true, testId: 'storage-action-trash' },
+    ]
+  }
+  const onMenuAction = (row: LargestFile, action: EntryAction) => {
+    if (action === 'quickLook') open(row)
+    else if (action === 'showInFolder') showInFolder(row)
+    else if (action === 'star') toggleStar(row)
+    else if (action === 'download') download(row)
+    else if (action === 'trash') trash(row)
+  }
+  /** The keyboard goes back to the row whose menu closed. */
+  const focusMenuRow = (row: LargestFile) => {
+    const el = [...document.querySelectorAll<HTMLElement>('.st-row')].find((r) => r.dataset.node === row.node && r.dataset.path === row.entry.path)
+    el?.querySelector<HTMLElement>('.st-open')?.focus({ preventScroll: true })
+  }
 
   // The viewer's "⋯" menu: what the rows' own menu offers (Quick look being what is on screen).
   const viewerReason = selectedOnline ? null : `${selected?.node ?? 'This machine'} is offline.`
+  const viewerStarred = selected ? pins.findPin(selected.node, selected.entry.path) !== undefined : false
   const viewerMenu: EntryMenuItem[] = [
     { action: 'showInFolder', label: 'Show in folder', reason: null },
+    { action: 'star', label: viewerStarred ? 'Remove from Starred' : 'Star', reason: null, testId: 'action-star' },
     { action: 'download', label: 'Download', reason: viewerReason },
     { action: 'trash', label: 'Move to trash', reason: viewerReason, danger: true },
   ]
   const onViewerAction = (entry: FileEntry, action: EntryAction) => {
     if (!selected || entry.path !== selected.entry.path) return
     if (action === 'showInFolder') navigate(browseHref(selected.node, parentPath(entry.path)))
+    else if (action === 'star') toggleStar(selected)
     else if (action === 'download') download(selected)
     else if (action === 'trash') trash(selected)
   }
+  // What the viewer shows: the file as its machine has it now (none until it answers), or as the
+  // index has it when the machine is offline or doesn't answer.
+  const qlEntry = selected
+    ? selectedOnline
+      ? (entries.entryOf(itemOf(selected)) ?? (unknownKey === rowKey(selected) ? selected.entry : null))
+      : selected.entry
+    : null
 
   let body
   if (nodesStatus === 'loading' && nodes.length === 0) {
@@ -293,7 +367,8 @@ export default function StoragePage() {
                 thumbs={thumbs}
                 tapOpens={tapOpens}
                 isStarred={(r) => pins.findPin(r.node, r.entry.path) !== undefined}
-                menuItems={menuItems}
+                menuKey={menu ? rowKey(menu.row) : null}
+                onMenu={openMenu}
                 onSelect={select}
                 onOpen={open}
                 onToggleStar={toggleStar}
@@ -307,7 +382,7 @@ export default function StoragePage() {
                       Couldn't load more. {largest.moreError}
                     </p>
                   )}
-                  <LoadMore onLoad={largest.loadMore} loading={largest.loadingMore} failed={largest.moreError !== null} />
+                  <LoadMore onLoad={() => void largest.loadMore()} loading={largest.loadingMore} failed={largest.moreError !== null} />
                 </div>
               )}
             </>
@@ -335,16 +410,28 @@ export default function StoragePage() {
       {quickLook && viewerNode !== '' && (
         <QuickLook
           node={selected?.node ?? viewerNode}
-          entry={selected?.entry ?? null}
+          entry={qlEntry}
           disabled={!selectedOnline}
           canPrev={selectedIndex > 0}
-          canNext={selectedIndex >= 0 && selectedIndex < rows.length - 1}
+          canNext={selectedIndex >= 0 && (selectedIndex < rows.length - 1 || largest.hasMore)}
           onStep={step}
           onClose={closeQuickLook}
           guardRef={guardRef}
           menuItems={viewerMenu}
           onMenuAction={onViewerAction}
-          onGone={() => setQuickLook(false)}
+          // The file left the list (trashed, moved away); a null entry while the machine is still being asked is not that.
+          onGone={() => !selected && closeQuickLook()}
+        />
+      )}
+      {menu && (
+        <EntryMenu
+          name={menu.row.entry.name}
+          anchor={menu.anchor}
+          at={menu.at}
+          items={menuItems(menu.row)}
+          onSelect={(action) => onMenuAction(menu.row, action)}
+          onClose={() => setMenu(null)}
+          restoreFocus={() => focusMenuRow(menu.row)}
         />
       )}
     </div>

@@ -69,6 +69,31 @@ test("a tap opens a file in the viewer; the menu is a sheet that shows the file 
   await expect(page).toHaveURL(new RegExp(`${browseUrl("node-a", `${NODE_A_DIR}/docs`)}$`));
 });
 
+test("tapping outside the open sheet closes it and does not open the viewer behind it", async ({ page }) => {
+  await page.goto("/storage");
+  await page.getByTestId("storage-node-filter").selectOption("node-a");
+  const bin = row(page, RANDOM_BIN);
+  await bin.getByRole("button", { name: "Actions for random-1mib.bin" }).tap();
+  await expect(page.locator(".entry-menu.is-sheet")).toBeVisible();
+  // The backdrop is above the whole page, rows included: a tap at the top of the screen is "outside".
+  await page.locator(".entry-menu-backdrop").tap({ position: { x: 20, y: 20 } });
+  await expect(page.locator(".entry-menu")).toHaveCount(0);
+  await expect(page.getByTestId("quicklook")).toHaveCount(0);
+});
+
+test("a file on an offline machine says Offline in its row", async ({ page }) => {
+  await page.route("**/api/v1/nodes", async (route) => {
+    const res = await route.fetch();
+    const body = (await res.json()) as { nodes: { name: string; online: boolean }[] };
+    await route.fulfill({ response: res, json: { ...body, nodes: body.nodes.map((n) => (n.name === "node-a" ? { ...n, online: false } : n)) } });
+  });
+  await page.goto("/storage");
+  await page.getByTestId("storage-node-filter").selectOption("node-a");
+  await expect(row(page, RANDOM_BIN).getByTestId("storage-reason")).toBeVisible();
+  await expect(row(page, RANDOM_BIN).getByTestId("storage-reason")).toHaveText("Offline");
+  await noSidewaysScroll(page);
+});
+
 test("the machine filter works with a tap", async ({ page }) => {
   await page.goto("/storage");
   await expect(page.getByTestId("storage-row").first()).toBeVisible();

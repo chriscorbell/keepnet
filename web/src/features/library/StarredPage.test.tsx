@@ -90,6 +90,10 @@ beforeEach(() => {
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
       if (url === '/api/v1/pins' && (init?.method ?? 'GET') === 'GET') return loadFails ? json(500, { error: { code: 'internal', message: 'no' } }) : json(200, { pins })
+      if (url === '/api/v1/pins' && init?.method === 'POST') {
+        const body = JSON.parse(init.body as string) as { node: string; path: string; kind: 'dir' | 'file' }
+        return json(200, pinOf(100, body.node, body.path, body.kind))
+      }
       if (url.startsWith('/api/v1/pins/') && init?.method === 'DELETE') {
         deleted.push(url)
         return new Response(null, { status: 204 })
@@ -229,6 +233,18 @@ describe('the Starred page', () => {
     await waitFor(() => expect(screen.queryByText('report.txt')).toBeNull())
     expect(deleted).toEqual(['/api/v1/pins/2'])
     expect(notices.info).toHaveBeenCalledWith('Removed “report.txt” from Starred')
+  })
+
+  it("the viewer's menu follows the star through an unstar and a new star (a new id)", async () => {
+    render(<StarredPage />)
+    await screen.findAllByTestId('starred-row')
+    fireEvent.doubleClick(open('report.txt'))
+    await screen.findByTestId('quicklook')
+    fireEvent.click(await screen.findByRole('button', { name: 'menu: Remove from Starred' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'menu: Star' }))
+    // The new star has its own id (and, until the hub answers, a stand-in one): the item is starred all the same.
+    await waitFor(() => expect(screen.getByRole('button', { name: 'menu: Remove from Starred' })).toBeTruthy())
+    expect(screen.queryByRole('button', { name: 'menu: Star' })).toBeNull()
   })
 
   it('Show in folder goes to the folder that holds a file', async () => {
