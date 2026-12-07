@@ -410,6 +410,10 @@ pub struct Gate {
     limits: Limits,
     global: Arc<Semaphore>,
     pools: Mutex<HashMap<(MountKey, Class), Arc<Semaphore>>>,
+    /// How long a read or write of an open file waits for its slots
+    /// ([`file::SLOT_WAIT`]; short in tests, where the stuck-mount cases
+    /// would otherwise each wait it out).
+    file_wait: Duration,
 }
 
 static SYSTEM: LazyLock<Arc<Gate>> =
@@ -422,7 +426,24 @@ impl Gate {
             limits,
             global: Arc::new(Semaphore::new(limits.global)),
             pools: Mutex::default(),
+            file_wait: if cfg!(test) {
+                Duration::from_millis(50)
+            } else {
+                file::SLOT_WAIT
+            },
         }
+    }
+
+    /// How long a read or write of an open file waits for its slots.
+    pub fn file_wait(&self) -> Duration {
+        self.file_wait
+    }
+
+    /// The same gate with another [`Self::file_wait`] (for tests).
+    #[cfg(test)]
+    pub(crate) fn with_file_wait(mut self, wait: Duration) -> Gate {
+        self.file_wait = wait;
+        self
     }
 
     /// The gate of this process.
@@ -486,6 +507,70 @@ impl Gate {
         };
         held.push(ceiling);
         Ok(Slots(held))
+    }
+
+    /// [`Self::acquire`], but waiting up to `wait` for each slot instead of
+    /// failing at once. For the reads and writes of a file that is already
+    /// open ([`file::GatedFile`]): on a busy but healthy mount they queue for
+    /// a moment rather than cut a download or an upload short. Waiting holds
+    /// no thread, so a hung mount still can't pile any up; past `wait` the
+    /// slots count as stuck and the call fails like [`Self::acquire`].
+    ///
+    /// No deadlock with other waiters: a waiter's scope has one key, taken
+    /// before the ceiling, so whoever holds the ceiling is a running call that
+    /// gives it back when its thread returns.
+    async fn acquire_waiting(&self, scope: &Scope, wait: Duration) -> Result<Slots, ErrorBody> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut held = Vec::with_capacity(scope.keys.len() + 1);
+        for key in scope.keys.iter() {
+            let pool = self.pool(key, scope.class);
+            match tokio::time::timeout_at(deadline, pool.acquire_owned()).await {
+                Ok(Ok(permit)) => held.push(permit),
+                _ => {
+                    self.mounts.note_refusal();
+                    return Err(ErrorBody::new(
+                        ErrorCode::Timeout,
+                        format!(
+                            "too many operations are stuck on {} (an unresponsive network drive?); try again later",
+                            key.describe()
+                        ),
+                    ));
+                }
+            }
+        }
+        let global = Arc::clone(&self.global);
+        match tokio::time::timeout_at(deadline, global.acquire_owned()).await {
+            Ok(Ok(ceiling)) => held.push(ceiling),
+            _ => {
+                self.mounts.note_refusal();
+                return Err(ErrorBody::new(
+                    ErrorCode::Timeout,
+                    "too many file operations are stuck on this machine (an unresponsive network drive?); try again later",
+                ));
+            }
+        }
+        Ok(Slots(held))
+    }
+
+    /// [`Self::spawn`], waiting up to `wait` for the slots (see
+    /// [`Self::acquire_waiting`]).
+    pub async fn spawn_waiting<T: Send + 'static>(
+        &self,
+        scope: &Scope,
+        wait: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<JoinHandle<T>, ErrorBody> {
+        let slots = match self.acquire_waiting(scope, wait).await {
+            Ok(slots) => slots,
+            Err(refused) => {
+                drop_off_worker(work);
+                return Err(refused);
+            }
+        };
+        Ok(tokio::task::spawn_blocking(move || {
+            let _slots = slots;
+            work()
+        }))
     }
 
     /// Runs `work` on the blocking pool if `scope` has free slots. They move

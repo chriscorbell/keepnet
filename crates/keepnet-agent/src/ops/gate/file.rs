@@ -20,10 +20,18 @@ use keepnet_proto::{ErrorBody, ErrorCode};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::task::JoinHandle;
 
 /// The most one read asks for (the size of the chunks the transfers use).
 pub const READ_CHUNK: usize = 256 * 1024;
+
+/// How long a read, write or sync waits for a slot of its mount before it
+/// fails with `Timeout`. The file is already open, so the mount answered a
+/// moment ago: a full pool most likely means a busy mount (many transfers at
+/// once), and queueing briefly is better than cutting a download or upload
+/// short. Waiting holds no thread.
+pub const SLOT_WAIT: Duration = Duration::from_secs(10);
 
 /// The most one write call writes at once. Longer buffers are split.
 const WRITE_CHUNK: usize = 1024 * 1024;
@@ -95,12 +103,15 @@ impl GatedFile {
     pub async fn read(&mut self, max: usize) -> Result<Bytes, ErrorBody> {
         self.settle().await?;
         let file = self.file();
-        let task = self.gate.spawn(&self.scope, move || {
-            let mut buf = Vec::with_capacity(max);
-            let mut reader = (&*file).take(max as u64);
-            reader.read_to_end(&mut buf)?;
-            Ok::<_, io::Error>(buf)
-        })?;
+        let task = self
+            .gate
+            .spawn_waiting(&self.scope, self.gate.file_wait(), move || {
+                let mut buf = Vec::with_capacity(max);
+                let mut reader = (&*file).take(max as u64);
+                reader.read_to_end(&mut buf)?;
+                Ok::<_, io::Error>(buf)
+            })
+            .await?;
         match task.await {
             Ok(Ok(buf)) => Ok(Bytes::from(buf)),
             Ok(Err(e)) => Err(io_error(&e, &self.wire)),
@@ -119,12 +130,15 @@ impl GatedFile {
             return Ok(());
         }
         let file = self.file();
-        let task = self.gate.spawn(&self.scope, move || {
-            for part in bytes.chunks(WRITE_CHUNK) {
-                (&*file).write_all(part)?;
-            }
-            Ok(())
-        })?;
+        let task = self
+            .gate
+            .spawn_waiting(&self.scope, self.gate.file_wait(), move || {
+                for part in bytes.chunks(WRITE_CHUNK) {
+                    (&*file).write_all(part)?;
+                }
+                Ok(())
+            })
+            .await?;
         self.pending = Some(task);
         Ok(())
     }
@@ -133,7 +147,10 @@ impl GatedFile {
     pub async fn sync_all(&mut self) -> Result<(), ErrorBody> {
         self.settle().await?;
         let file = self.file();
-        let task = self.gate.spawn(&self.scope, move || file.sync_all())?;
+        let task = self
+            .gate
+            .spawn_waiting(&self.scope, self.gate.file_wait(), move || file.sync_all())
+            .await?;
         match task.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(io_error(&e, &self.wire)),

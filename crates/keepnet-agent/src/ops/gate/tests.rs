@@ -636,6 +636,33 @@ mod gated_file {
     }
 
     #[tokio::test]
+    async fn a_read_on_a_busy_mount_waits_for_a_slot_instead_of_failing() {
+        // Every long slot is busy with work that finishes (a healthy but
+        // busy mount): a read of an open file queues for a moment and then
+        // succeeds, so a download isn't cut short.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, [7u8; 4096]).unwrap();
+        let wire = path.to_str().unwrap().to_string();
+        let gate = Arc::new(gate(&["/"], 2, 1, 10).with_file_wait(Duration::from_secs(5)));
+        let mut reader = GatedFile::new(
+            Arc::clone(&gate),
+            &wire,
+            std::fs::File::open(&path).unwrap(),
+        );
+        let hang = Hang::new();
+        let long = scope(&gate, Class::Long, &[&wire]);
+        let busy = gate.spawn(&long, hang.work()).unwrap();
+        hang.started(1).await;
+        let read = tokio::spawn(async move { reader.read(1024).await.map(|b| b.len()) });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!read.is_finished(), "the read should wait for the slot");
+        hang.release_all().await;
+        busy.await.unwrap();
+        assert_eq!(read.await.unwrap().unwrap(), 1024);
+    }
+
+    #[tokio::test]
     async fn dropping_a_refused_file_gives_back_nothing_it_never_held() {
         // A write refused on a full mount took no slot, and dropping the file
         // must not free the stuck call's.
