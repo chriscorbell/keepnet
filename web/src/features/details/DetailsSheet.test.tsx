@@ -52,11 +52,11 @@ describe('DetailsSheet', () => {
     installHub()
     render(<Harness onClose={() => undefined} />)
     const dialog = screen.getByRole('dialog')
-    const close = screen.getByRole('button', { name: 'Close details' })
+    const star = screen.getByTestId('details-star')
     const focusable = [...dialog.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])')]
     const last = focusable[focusable.length - 1]!
     const first = focusable[0]!
-    expect(first).toBe(close)
+    expect(first).toBe(star)
     last.focus()
     fireEvent.keyDown(last, { key: 'Tab' })
     expect(document.activeElement).toBe(first)

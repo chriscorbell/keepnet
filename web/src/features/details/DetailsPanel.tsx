@@ -1,4 +1,4 @@
-import { Info, X } from 'lucide-react'
+import { Info, Star, X } from 'lucide-react'
 import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { browseHref } from '../../api/urls'
 import { formatDate, formatSize } from '../../app/format'
@@ -7,6 +7,7 @@ import type { EntryDetails, FileEntry, NodeSummary } from '../../proto/generated
 import { Spinner } from '../../ui/Spinner'
 import { Link } from '../../ui/Link'
 import { CategoryIcon } from '../browser/icons'
+import { usePins } from '../library/pins'
 import { usePreviewInfo } from '../preview/usePreviewInfo'
 import { Thumb, useThumbExtensions, wantsThumb } from '../preview/Thumb'
 import '../preview/preview.css'
@@ -64,6 +65,9 @@ export function buildRows(
   const rows: Row[] = [{ label: 'Type', value: typeLabel(entry) }]
   if (!isDir && entry.kind === 'file') rows.push({ label: 'Size', value: `${formatSize(entry.size)} (${entry.size.toLocaleString()} bytes)` })
   if (isDir && details?.item_count !== undefined) rows.push({ label: 'Items', value: itemCountLabel(details.item_count) })
+  // An image's size comes from the agent (read from its header); video's from the media probe.
+  const imageDims = media.some((r) => r.label === 'Dimensions') ? null : formatDimensions(details?.width, details?.height)
+  if (imageDims) rows.push({ label: 'Dimensions', value: imageDims, testId: 'details-dimensions' })
   rows.push(...media)
   if (entry.path !== '/') {
     rows.push({
@@ -214,6 +218,28 @@ function onTabKey(e: KeyboardEvent<HTMLDivElement>, tab: Tab, setTab: (t: Tab) =
   refs[id]?.focus()
 }
 
+/** Star or Remove from Starred for the item the panel describes. */
+function StarToggle({ node, entry }: { node: string; entry: FileEntry }) {
+  const { findPin, toggle } = usePins()
+  if (entry.kind !== 'dir' && entry.kind !== 'file') return null
+  if (entry.kind === 'file' && entry.path === '/') return null
+  const starred = findPin(node, entry.path) !== undefined
+  const label = starred ? `Remove ${entry.name || node} from Starred` : `Star ${entry.name || node}`
+  return (
+    <button
+      type="button"
+      className={`details-close details-star${starred ? ' is-starred' : ''}`}
+      aria-label={label}
+      aria-pressed={starred}
+      title={starred ? 'Remove from Starred' : 'Star'}
+      data-testid="details-star"
+      onClick={() => void toggle(node, entry.path, entry.kind === 'dir' ? 'dir' : 'file')}
+    >
+      <Star size={18} aria-hidden="true" fill={starred ? 'currentColor' : 'none'} />
+    </button>
+  )
+}
+
 /** Everything inside the Details pane and the phone sheet: header, thumbnail, tabs and their content. */
 export function DetailsPanel({ node, folder, selection, onClose, layout, revision = '' }: DetailsPanelProps) {
   const [tab, setTab] = useState<Tab>('details')
@@ -244,6 +270,7 @@ export function DetailsPanel({ node, folder, selection, onClose, layout, revisio
         <h2 className="details-title" title={title} data-testid="details-name">
           {title}
         </h2>
+        {subject && <StarToggle node={node.name} entry={subject} />}
         <button type="button" className="details-close" aria-label="Close details" data-testid="details-close" onClick={onClose}>
           <X size={18} aria-hidden="true" />
         </button>

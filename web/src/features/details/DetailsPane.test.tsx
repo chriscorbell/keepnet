@@ -87,6 +87,54 @@ describe('DetailsPane: one file', () => {
   })
 })
 
+describe('DetailsPane: images and starring', () => {
+  it("shows an image's width and height from the agent", async () => {
+    installHub({
+      details: (path) => ({
+        node: 'node-a',
+        entry: file('photo.jpg', { path, category: 'image' }),
+        details: { mode: 0o644, width: 4032, height: 3024 },
+        cached: false,
+      }),
+    })
+    mount([file('photo.jpg', { category: 'image' })])
+    expect(await screen.findByTestId('details-dimensions')).toHaveProperty('textContent', '4032 × 3024')
+  })
+
+  it('stars and unstars the selected file', async () => {
+    installHub()
+    const mocked = globalThis.fetch as unknown as (input: string, init?: RequestInit) => Promise<Response>
+    const posted: unknown[] = []
+    const deleted: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/v1/pins' && (init?.method ?? 'GET') === 'GET') return json(200, { pins: [] })
+        if (url === '/api/v1/pins' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as { node: string; path: string; kind: string }
+          posted.push(body)
+          return json(200, { id: 7, node: body.node, path: body.path, name: 'a.txt', kind: body.kind, category: 'document', created_at_ms: 1 })
+        }
+        if (url === '/api/v1/pins/7' && init?.method === 'DELETE') {
+          deleted.push(url)
+          return new Response(null, { status: 204 })
+        }
+        return mocked(input, init)
+      }),
+    )
+    mount([file('a.txt')])
+    const star = await screen.findByRole('button', { name: 'Star a.txt' })
+    expect(star.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(star)
+    await waitFor(() => expect(posted).toEqual([{ node: 'node-a', path: '/srv/data/a.txt', kind: 'file' }]))
+    const unstar = await screen.findByRole('button', { name: 'Remove a.txt from Starred' })
+    expect(unstar.getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(unstar)
+    await waitFor(() => expect(deleted).toEqual(['/api/v1/pins/7']))
+  })
+})
+
 describe('DetailsPane: one folder', () => {
   it('shows the item count and no size', async () => {
     installHub({
@@ -371,7 +419,7 @@ describe('DetailsPane: requests', () => {
       const hub = installHub()
       mount([file('a.txt')])
       vi.advanceTimersByTime(SETTLE_MS - 10)
-      expect(hub.urls).toEqual([])
+      expect(detailsUrls(hub)).toEqual([])
       vi.advanceTimersByTime(20)
       expect(detailsUrls(hub)).toHaveLength(1)
     } finally {
