@@ -64,14 +64,16 @@ phones, Macs and Windows machines. Working today:
 - File management: upload files or whole folders by dropping them anywhere on the
   window or with the Upload button (resumable, with a transfer panel showing
   progress, speed and time left); new folder, inline rename (F2), cut, copy and
-  paste (Cmd/Ctrl+C/X/V) and drag to move within a node; a conflict dialog
+  paste (Cmd/Ctrl+C/X/V) and drag to move within a node; drop files from the
+  desktop onto a folder, or a machine or place in the sidebar, to upload them
+  there; a conflict dialog
   (replace, keep both, skip) with apply-to-all; quick edits to text files with
   protection against overwriting a file that changed on disk
 - Trash on each node, on the item's own filesystem, so it survives losing the hub:
   a Trash page for every node with restore, delete forever and empty trash, and
   automatic purging after `trash_days`
 - Read-only paths enforced by the agent itself, an Activity page listing every
-  file change, and pinned folders and recent files in the sidebar
+  file change, and starred folders and files and recent files in the sidebar
 - Hub container images (`standard` and `full`) with the preview tools included, see
   [deploy/README.md](deploy/README.md)
 - Packaging and self-hosting (M6a): `keepnet-agent install` and `uninstall` for
@@ -105,7 +107,7 @@ phones, Macs and Windows machines. Working today:
   folder lists in about 20 ms through the hub, the UI is ready in about 100 ms on a
   cold load with 128 KiB of gzipped JavaScript, and the agent idles at about 11 MB
 - A Drive-like Home: recent files from every machine (a click selects, a
-  double-click opens quick look, Show in folder jumps to it), pinned folders, and
+  double-click opens quick look, Show in folder jumps to it), starred items, and
   a card per machine with its status, last-seen time, disk use and a link to its
   start folder
 - Start folders and places: each machine opens at the folder you set with **Set
@@ -134,7 +136,19 @@ phones, Macs and Windows machines. Working today:
   created times, owner and permissions, a folder's item count, and an Activity tab
   with the audit log for that item. Several selected items show their count and
   total size; with nothing selected it describes the folder. On a phone, Details
-  is in the actions menu
+  is in the actions menu. Images show their width and height, read by the agent
+  from the file's header
+- Starred, as in Drive: star folders and files from the actions menu, the Details
+  pane, the folder toolbar or with S; starred items have a small star in the list
+  and are on Home, in the sidebar and on the Starred page, where files open in the
+  viewer and folders open
+- A Storage page: every machine's disks with used and free space (last known for
+  offline machines), and the largest files across all machines from the index,
+  filterable by machine, with the same row actions as anywhere else
+- A keyboard shortcuts help (? or Cmd/Ctrl+/, or the account menu), and on phones
+  swipe left and right in the viewer to step through files and down to close it
+- Agents cap the work each mount may hold at once, so a network share that stops
+  answering fails fast instead of piling up threads and slowing other folders
 
 ## Known limits
 
