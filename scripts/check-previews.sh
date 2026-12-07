@@ -24,8 +24,11 @@
 # per checkout (keepnet-hub-tools-test:<key>, see scripts/lib/checkout.sh),
 # and each checkout gets its own cargo build directory in the volume
 # (/cache/targets/<key>; the downloaded crates in /cache/cargo are shared).
-# A second run from the same checkout waits for the first. Build directories
-# unused for 7 days are deleted, and so are tags of checkouts that are gone.
+# A second run from the same checkout waits for the first. Each build
+# directory has its checkout's path recorded beside it (/cache/targets/<key>.path,
+# with this machine's name); a run deletes the build directories of checkouts
+# that are gone from this machine, and any build directory unused for 7 days.
+# Image tags and image build caches of checkouts that are gone are deleted too.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -75,22 +78,58 @@ if ! docker build -f deploy/hub/Dockerfile --target tools-test "${label[@]}" -t 
   exit 1
 fi
 
-# As root, before the tests: delete build directories no run has used for 7
-# days (skipping any a run holds the lock of) and the single shared target
-# directory older versions of this script used, once nothing has touched it
-# for 7 days; then make sure the cache belongs to the user the tests run as (an
-# older run as root, or one from another checkout, may have left files behind).
-docker run --rm --user root -v "$volume":/cache --entrypoint sh "$image" -c '
+# The build directories whose checkout is gone: their recorded path is no
+# longer there (checkout_gone) on this machine. Anything unclear (no record, a
+# record from another machine or that doesn't match its key, a path that may
+# just be unreadable) keeps the directory; the 7-day rule below still applies.
+here=$(uname -n)
+gone=()
+while IFS=$'\t' read -r rec_key rec_path rec_host; do
+  case "$rec_key" in *[!0-9a-f]*|'') continue ;; esac
+  [ ${#rec_key} = 12 ] && [ "$rec_key" != "$key" ] && [ "$rec_host" = "$here" ] || continue
+  [ "$(checkout_key_of "$rec_path")" = "$rec_key" ] || continue
+  if checkout_gone "$rec_path"; then
+    gone+=("$rec_key")
+    checkout_prune_build_cache "$rec_key"
+  fi
+done < <(docker run --rm --user root -v "$volume":/cache --entrypoint sh "$image" -c '
+  for rec in /cache/targets/*.path; do
+    [ -f "$rec" ] || continue
+    k=${rec##*/}
+    printf "%s\t%s\t%s\n" "${k%.path}" "$(sed -n 1p "$rec")" "$(sed -n 2p "$rec")"
+  done
+' || true)
+
+# As root, before the tests: delete the build directories of checkouts that
+# are gone and those no run has used for 7 days (skipping any a run holds the
+# lock of), and the single shared target directory older versions of this
+# script used, once nothing has touched it for 7 days; record this checkout's
+# path beside its build directory; then make sure the cache belongs to the user
+# the tests run as (an older run as root, or one from another checkout, may
+# have left files behind).
+docker run --rm --user root -v "$volume":/cache \
+  -e GONE="${gone[*]+"${gone[*]}"}" -e SELF="$key" -e SELF_PATH="$(pwd -P)" -e HERE="$here" \
+  --entrypoint sh "$image" -c '
   set -e
   mkdir -p /cache/targets
+  for k in $GONE; do
+    dir=/cache/targets/$k
+    exec 8>"$dir.lock"
+    if flock -n 8; then
+      echo "check-previews: deleting the build directory of a checkout that is gone ($k)" >&2
+      rm -rf "$dir" "$dir.used" "$dir.path" "$dir.lock"
+    fi
+    exec 8>&-
+  done
   for used in /cache/targets/*.used; do
     [ -e "$used" ] || continue
     dir=${used%.used}
     [ -n "$(find "$used" -mtime +7)" ] || continue
     exec 8>"$dir.lock"
-    if flock -n 8; then rm -rf "$dir" "$used"; fi
+    if flock -n 8; then rm -rf "$dir" "$used" "$dir.path"; fi
     exec 8>&-
   done
+  printf "%s\n%s\n" "$SELF_PATH" "$HERE" > "/cache/targets/$SELF.path"
   # (busybox find: -mtime, not -newermt; if find fails for any reason the
   # directory is kept)
   if [ -d /cache/target ]; then
