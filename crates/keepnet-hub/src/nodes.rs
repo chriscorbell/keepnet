@@ -58,9 +58,19 @@ fn clean_path(raw: &str) -> Option<String> {
 }
 
 impl StoredPlaces {
+    /// What the hello says, checked for storing.
     pub fn from_hello(h: &keepnet_proto::agent::Hello) -> StoredPlaces {
+        StoredPlaces::clean(h.home_path.as_deref(), h.start_path.as_deref(), &h.places)
+    }
+
+    /// Checks the places fields of a hello or of an `AgentEvent::Places`.
+    pub fn clean(
+        home_path: Option<&str>,
+        start_path: Option<&str>,
+        raw_places: &[Place],
+    ) -> StoredPlaces {
         let mut places: Vec<Place> = Vec::new();
-        for p in &h.places {
+        for p in raw_places {
             if places.len() >= MAX_PLACES {
                 break;
             }
@@ -81,10 +91,15 @@ impl StoredPlaces {
             });
         }
         StoredPlaces {
-            home_path: h.home_path.as_deref().and_then(clean_path),
-            start_path: h.start_path.as_deref().and_then(clean_path),
+            home_path: home_path.and_then(clean_path),
+            start_path: start_path.and_then(clean_path),
             places,
         }
+    }
+
+    /// The `places_json` column's text.
+    pub fn places_json(&self) -> String {
+        serde_json::to_string(&self.places).unwrap_or_else(|_| "[]".into())
     }
 }
 
@@ -167,6 +182,24 @@ pub fn set_volumes(conn: &Connection, id: &str, volumes: &[Volume]) -> rusqlite:
         rusqlite::params![id, json],
     )?;
     Ok(())
+}
+
+/// Stores the places an agent reported after its hello (`AgentEvent::Places`):
+/// the home and start paths and the sidebar shortcuts, replacing what was
+/// there. Touches no other column, and matches nothing for a revoked node.
+/// Returns whether a row was updated.
+pub fn set_places(conn: &Connection, id: &str, places: &StoredPlaces) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE nodes SET home_path = ?2, start_path = ?3, places_json = ?4 \
+         WHERE id = ?1 AND revoked_at IS NULL",
+        params![
+            id,
+            places.home_path,
+            places.start_path,
+            places.places_json()
+        ],
+    )?;
+    Ok(n > 0)
 }
 
 pub fn touch_last_seen(conn: &Connection, id: &str, now: i64) -> rusqlite::Result<()> {
@@ -283,6 +316,102 @@ pub async fn create_join_token(
 mod tests {
     use super::*;
     use crate::db::Db;
+
+    fn place(name: &str, path: &str, kind: keepnet_proto::PlaceKind) -> Place {
+        Place {
+            name: name.into(),
+            path: path.into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn clean_normalizes_and_drops_bad_places() {
+        use keepnet_proto::PlaceKind;
+        let raw = [
+            place(" Docs ", "/home/alice//Documents/", PlaceKind::Documents),
+            place("", "/srv/data", PlaceKind::Custom),
+            place("Relative", "srv/data", PlaceKind::Custom),
+            place("Bell\u{7}\n", "/srv/media", PlaceKind::Custom),
+        ];
+        let p = StoredPlaces::clean(Some("/home/alice/"), Some("not/absolute"), &raw);
+        assert_eq!(p.home_path.as_deref(), Some("/home/alice"));
+        assert_eq!(p.start_path, None);
+        assert_eq!(
+            p.places,
+            [
+                place("Docs", "/home/alice/Documents", PlaceKind::Documents),
+                place("Bell", "/srv/media", PlaceKind::Custom),
+            ]
+        );
+        let many: Vec<Place> = (0..MAX_PLACES + 5)
+            .map(|i| place(&format!("p{i}"), &format!("/p{i}"), PlaceKind::Custom))
+            .collect();
+        assert_eq!(
+            StoredPlaces::clean(None, None, &many).places.len(),
+            MAX_PLACES
+        );
+    }
+
+    #[tokio::test]
+    async fn set_places_replaces_only_the_places_columns() {
+        use keepnet_proto::PlaceKind;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("k.db")).unwrap();
+        db.call(|c| {
+            c.execute(
+                "INSERT INTO nodes(id, name, credential_hash, os, arch, hostname, agent_version, enrolled_at, \
+                 volumes_json, home_path, start_path, places_json) \
+                 VALUES ('n1', 'node-a', 'h', 'linux', 'x86_64', 'host', '1', 1, '[]', '/old', '/old', '[]')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let before = db.call(|c| by_id(c, "n1")).await.unwrap().unwrap();
+        let stored = StoredPlaces::clean(
+            Some("/home/alice"),
+            None,
+            &[place("Home", "/home/alice", PlaceKind::Home)],
+        );
+        let s = stored.clone();
+        assert!(db.call(move |c| set_places(c, "n1", &s)).await.unwrap());
+        let after = db.call(|c| by_id(c, "n1")).await.unwrap().unwrap();
+        assert_eq!(after.home_path.as_deref(), Some("/home/alice"));
+        assert_eq!(after.start_path, None, "an absent field clears the old one");
+        assert_eq!(after.places_json, stored.places_json());
+        let summary = after.summary(true, 0);
+        assert_eq!(summary.places, stored.places);
+        // Nothing else moved.
+        assert_eq!(
+            (
+                &after.os,
+                &after.arch,
+                &after.hostname,
+                &after.agent_version
+            ),
+            (
+                &before.os,
+                &before.arch,
+                &before.hostname,
+                &before.agent_version
+            )
+        );
+        assert_eq!(after.volumes_json, before.volumes_json);
+        assert_eq!(after.last_seen_at, before.last_seen_at);
+        assert_eq!(after.enrolled_at, before.enrolled_at);
+
+        // An unknown or revoked node matches nothing.
+        let s = stored.clone();
+        assert!(!db.call(move |c| set_places(c, "nope", &s)).await.unwrap());
+        db.call(|c| c.execute("UPDATE nodes SET revoked_at = 5", []))
+            .await
+            .unwrap();
+        let empty = StoredPlaces::default();
+        assert!(!db.call(move |c| set_places(c, "n1", &empty)).await.unwrap());
+        let still = db.call(|c| by_id(c, "n1")).await.unwrap().unwrap();
+        assert_eq!(still.home_path.as_deref(), Some("/home/alice"));
+    }
 
     async fn audit_rows(db: &Db) -> Vec<(String, String, String)> {
         db.call(|c| audit::list(c, 50, None))

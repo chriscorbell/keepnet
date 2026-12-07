@@ -19,8 +19,10 @@
 //! `/Volumes`, ...) are left out without even that `stat`: the agent refuses
 //! to open them until the grant is there, so a shortcut would only lead to an
 //! error. A `start_path` inside one is dropped too (the UI then opens the home
-//! folder). The report is built once per connection, so a grant given later
-//! shows the places from the next connection on.
+//! folder). The report goes out in the hello, and again as an
+//! `AgentEvent::Places` while connected whenever it would come out different:
+//! see [`Sent`] and the connection's volume watcher, which looks at Full Disk
+//! Access and at the mounted volumes.
 
 use crate::config::AgentConfig;
 use crate::paths::{Flavor, native_to_wire};
@@ -40,6 +42,71 @@ pub struct PlacesReport {
     pub home_path: Option<String>,
     pub start_path: Option<String>,
     pub places: Vec<Place>,
+}
+
+impl PlacesReport {
+    /// The report as the event that replaces the hub's copy of it.
+    pub fn into_event(self) -> keepnet_proto::agent::AgentEvent {
+        keepnet_proto::agent::AgentEvent::Places {
+            home_path: self.home_path,
+            start_path: self.start_path,
+            places: self.places,
+        }
+    }
+}
+
+/// What this connection last told the hub about the places, and what could
+/// have changed them since: the decision of when to send a new report, kept
+/// apart from the I/O so it can be tested.
+///
+/// The report depends on whether macOS Full Disk Access is granted (the
+/// protected folders are left out until it is) and on what is mounted (a home
+/// or folder on a volume that arrives later). The hello counts as the first
+/// report; after that a fresh one is worth building when the grant differs from
+/// what the last report assumed, or when the volumes changed, and worth
+/// sending only when it differs from the last one sent.
+#[derive(Debug)]
+pub struct Sent {
+    report: PlacesReport,
+    /// Whether Full Disk Access counted as granted when `report` was built.
+    granted: bool,
+    /// The volumes changed (or the report was incomplete) and no complete
+    /// report has been built since.
+    stale: bool,
+}
+
+impl Sent {
+    /// `report` is what the hello carried, built while `granted` held;
+    /// `complete` is false when the hello had to go without the folder checks
+    /// (they timed out), so the first chance should build it again.
+    pub fn new(report: PlacesReport, granted: bool, complete: bool) -> Self {
+        Self {
+            report,
+            granted,
+            stale: !complete,
+        }
+    }
+
+    /// Whether to build a report now: the grant is `granted` and the volumes
+    /// did (`volumes_changed`) or didn't change since the last check. A change
+    /// is remembered until a report has been built, so a build that was
+    /// skipped or timed out is tried again on the next check.
+    pub fn due(&mut self, granted: bool, volumes_changed: bool) -> bool {
+        self.stale |= volumes_changed;
+        self.stale || granted != self.granted
+    }
+
+    /// Records a freshly built report (built while `granted` held). Returns
+    /// it when it differs from the one last sent, which is the one to send.
+    pub fn record(&mut self, fresh: PlacesReport, granted: bool) -> Option<PlacesReport> {
+        self.granted = granted;
+        self.stale = false;
+        if fresh == self.report {
+            return None;
+        }
+        self.report = fresh.clone();
+        Some(fresh)
+    }
 }
 
 /// The OS user's home and well-known folders, as the OS says they are (not
@@ -720,5 +787,85 @@ mod tests {
         let mut c = config();
         c.start_path = Some("relative".into());
         assert!(c.validate().is_err());
+    }
+
+    fn report_with(home: Option<&str>, names: &[&str]) -> PlacesReport {
+        PlacesReport {
+            home_path: home.map(str::to_string),
+            start_path: None,
+            places: names
+                .iter()
+                .map(|n| Place {
+                    name: (*n).into(),
+                    path: format!("/home/alice/{n}"),
+                    kind: PlaceKind::Custom,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn sent_is_due_when_the_grant_or_the_volumes_change() {
+        let mut sent = Sent::new(report_with(Some("/home/alice"), &["Media"]), false, true);
+        assert!(!sent.due(false, false), "nothing moved");
+        assert!(sent.due(true, false), "the grant appeared");
+        assert!(
+            sent.due(true, false),
+            "still due until a report is recorded"
+        );
+        let fresh = report_with(Some("/home/alice"), &["Documents", "Media"]);
+        assert_eq!(sent.record(fresh.clone(), true), Some(fresh));
+        assert!(!sent.due(true, false), "the report now assumes the grant");
+        assert!(sent.due(false, false), "the grant went away");
+        assert!(sent.due(true, true), "a volume change counts");
+    }
+
+    #[test]
+    fn sent_sends_only_a_report_that_differs() {
+        let first = report_with(Some("/home/alice"), &["Media"]);
+        let mut sent = Sent::new(first.clone(), true, true);
+        assert!(sent.due(true, true));
+        assert_eq!(sent.record(first.clone(), true), None, "same report");
+        assert!(!sent.due(true, false), "the volume change was dealt with");
+        let changed = report_with(None, &["Media"]);
+        assert_eq!(sent.record(changed.clone(), true), Some(changed.clone()));
+        assert_eq!(sent.record(changed, true), None, "not sent twice");
+        // Back to the first one: that is a change from the last one sent.
+        assert_eq!(sent.record(first.clone(), true), Some(first));
+    }
+
+    #[test]
+    fn sent_remembers_a_volume_change_until_a_report_is_built() {
+        let mut sent = Sent::new(report_with(None, &[]), false, true);
+        assert!(sent.due(false, true));
+        // The build timed out or was skipped: nothing recorded.
+        assert!(sent.due(false, false), "tried again on the next check");
+        sent.record(report_with(None, &[]), false);
+        assert!(!sent.due(false, false));
+    }
+
+    #[test]
+    fn an_incomplete_hello_report_is_built_again_at_once() {
+        let mut sent = Sent::new(report_with(None, &[]), false, false);
+        assert!(sent.due(false, false));
+        let fresh = report_with(Some("/home/alice"), &[]);
+        assert_eq!(sent.record(fresh.clone(), false), Some(fresh));
+        assert!(!sent.due(false, false));
+    }
+
+    #[test]
+    fn the_report_becomes_the_places_event() {
+        let r = report_with(Some("/home/alice"), &["Media"]);
+        let keepnet_proto::agent::AgentEvent::Places {
+            home_path,
+            start_path,
+            places,
+        } = r.clone().into_event()
+        else {
+            panic!("not a places event");
+        };
+        assert_eq!(home_path, r.home_path);
+        assert_eq!(start_path, r.start_path);
+        assert_eq!(places, r.places);
     }
 }

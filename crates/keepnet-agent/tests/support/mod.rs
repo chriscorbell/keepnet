@@ -445,6 +445,26 @@ impl AgentConn {
         }
     }
 
+    /// The next `places` event within `d` (other events are skipped), as
+    /// `(home_path, start_path, places)`.
+    pub async fn next_places_within(
+        &mut self,
+        d: Duration,
+    ) -> Option<(Option<String>, Option<String>, Vec<keepnet_proto::Place>)> {
+        let deadline = tokio::time::Instant::now() + d;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self.next_event_within(left).await? {
+                AgentMessage::Event(AgentEvent::Places {
+                    home_path,
+                    start_path,
+                    places,
+                }) => return Some((home_path, start_path, places)),
+                _ => continue,
+            }
+        }
+    }
+
     /// The next message of any kind: stashed events first, then the socket.
     async fn pump(&mut self, d: Duration) -> Option<AgentMessage> {
         if !self.events.is_empty() {

@@ -38,7 +38,8 @@ message.
 5. Hub may cancel: `{"type":"cancel","id":1}`. Before closing deliberately it sends
    `{"type":"goodbye", ...}` (close codes: 4001 revoked, 4002 incompatible
    version, 4003 replaced by a newer connection).
-6. Agent events: `{"type":"event","event":"volumes","volumes":[...]}`.
+6. Agent events: `{"type":"event","event":"volumes","volumes":[...]}`, and
+   `{"type":"event","event":"places", ...}` ([below](#places-event)).
 
 The hub pings every 20 s; 60 s of silence means the connection is dead.
 
@@ -64,6 +65,34 @@ bad `home_path` or `start_path` is forgotten, a place with a bad path or a blank
 name is left out. Names are trimmed and cut to 100 characters, and only the first 64
 places are kept. Each hello replaces what the node had stored, so an agent that
 sends none clears the old values. They are kept while the node is offline.
+
+### Places event
+
+The hello is built once, so the agent sends the same three fields again in a
+`places` event when they change while it is connected:
+
+```json
+{"type":"event","event":"places","home_path":"/home/alice","places":[{"name":"Home","path":"/home/alice","kind":"home"}]}
+```
+
+`home_path`, `start_path` and `places` mean what they do in the hello, and each
+is optional (left out means none). The event carries the complete set: it
+replaces what the hello, or an earlier `places` event, said, so a field it
+leaves out clears the stored value. The hub checks and cuts it exactly like a
+hello's places and stores it for `GET /api/v1/nodes`; no other field of the node
+changes.
+
+The agent sends one when a fresh look at its places differs from the last it
+sent on this connection (the hello counts as the first), and never otherwise.
+It looks again when macOS Full Disk Access is granted or taken away (the agent
+leaves Desktop, Documents, Downloads and other protected folders out until
+then) and when the set of mounted volumes changes; both are noticed within a
+minute or two. A look that takes longer than 2 s is skipped and tried again at
+the next check.
+
+There is no protocol version bump. A hub from before this event ignores it as
+an event it doesn't understand (the node keeps the places from its hello until
+the agent reconnects), and an agent from before it never sends one.
 
 ## File bytes
 

@@ -790,3 +790,99 @@ async fn volume_events_are_pushed_when_things_change() {
     assert!(conn.stat("/").await.is_ok());
     agent.stop().await;
 }
+
+/// The places the agent reports follow Full Disk Access while it stays
+/// connected: protected folders are left out until the grant, then sent in a
+/// `places` event, and again when the grant goes away. (The rules are macOS's;
+/// the test forces them on any OS with a home folder of its own.)
+#[tokio::test]
+async fn places_are_sent_again_when_full_disk_access_changes() {
+    let hub = FakeHub::start().await;
+    let sb = Sandbox::new();
+    enroll(&hub, &sb).await;
+    let home = std::fs::canonicalize(sb.data()).unwrap().join("home");
+    let docs = home.join("Documents");
+    let media = sb.data().join("media");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::create_dir_all(&media).unwrap();
+    let wire = |p: &Path| {
+        keepnet_agent::paths::native_to_wire(keepnet_agent::paths::Flavor::CURRENT, s(p)).unwrap()
+    };
+    let mut cfg = AgentConfig::load(&sb.config_path()).unwrap();
+    cfg.index.enabled = false;
+    cfg.default_places = false;
+    cfg.start_path = Some(s(&docs).to_string());
+    cfg.places = vec![
+        keepnet_agent::config::PlaceConfig {
+            name: "Docs".into(),
+            path: s(&docs).to_string(),
+        },
+        keepnet_agent::config::PlaceConfig {
+            name: "Media".into(),
+            path: s(&media).to_string(),
+        },
+    ];
+    cfg.save(&sb.config_path()).unwrap();
+
+    let guard = keepnet_agent::tcc::force_policy_for_tests(&home, false);
+    let mut t = fast_timings();
+    t.volumes_interval = Duration::from_millis(100);
+    let agent = spawn_agent(&sb, Some(t));
+    let mut conn = hub.accept().await;
+
+    // The hello leaves the protected folder out.
+    assert_eq!(conn.hello.start_path, None);
+    let names: Vec<_> = conn.hello.places.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Media"]);
+
+    // Nothing changed: nothing is sent, however often the watcher looks.
+    assert!(
+        conn.next_places_within(Duration::from_millis(500))
+            .await
+            .is_none()
+    );
+
+    // The grant appears.
+    guard.set_granted(true);
+    let (home_path, start_path, places) = conn
+        .next_places_within(Duration::from_secs(5))
+        .await
+        .expect("no places event after the grant");
+    assert_eq!(
+        home_path, conn.hello.home_path,
+        "the home folder is unchanged"
+    );
+    assert_eq!(start_path, Some(wire(&docs)));
+    let got: Vec<_> = places
+        .iter()
+        .map(|p| (p.name.as_str(), p.path.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Docs", wire(&docs).as_str()),
+            ("Media", wire(&media).as_str())
+        ]
+    );
+    assert!(
+        conn.next_places_within(Duration::from_millis(500))
+            .await
+            .is_none(),
+        "the same places are not sent twice"
+    );
+
+    // The grant is taken away: back to what the hello said.
+    guard.set_granted(false);
+    let (_, start_path, places) = conn
+        .next_places_within(Duration::from_secs(5))
+        .await
+        .expect("no places event after the grant went away");
+    assert_eq!(start_path, None);
+    let names: Vec<_> = places.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Media"]);
+
+    // The connection kept serving the whole time.
+    assert!(conn.stat("/").await.is_ok());
+    agent.stop().await;
+    drop(guard);
+}

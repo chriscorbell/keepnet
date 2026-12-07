@@ -533,6 +533,89 @@ async fn hello_stores_places_and_an_older_agent_clears_them() {
 }
 
 #[tokio::test]
+async fn a_places_event_replaces_the_places_without_reconnecting() {
+    use keepnet_proto::PlaceKind;
+    let hub = Hub::start().await;
+    let cookie = hub.setup_owner().await;
+    let a = hub.enroll(&cookie, Some("node-a")).await;
+    let root = tempfile::tempdir().unwrap();
+    let opts = FakeOpts {
+        hostname: "real-host".into(),
+        volumes: vec![volume("/")],
+        home_path: Some("/home/alice".into()),
+        start_path: Some("/srv/data".into()),
+        places: vec![place("Home", "/home/alice", PlaceKind::Home)],
+        ..FakeOpts::default()
+    };
+    let agent = FakeAgent::connect(&hub, &a.credential, root.path(), opts).await;
+    // Each wait below fails the test after 10 s instead of hanging it.
+    let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    // The hub stores the volumes a moment after the handshake.
+    let until = deadline();
+    let before = loop {
+        let n = nodes(&hub, &cookie).await.remove(0);
+        if n.volumes.len() == 1 {
+            break n;
+        }
+        assert!(tokio::time::Instant::now() < until, "timed out: {n:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(before.places.len(), 1);
+
+    // The grant arrives: the protected folders appear, a bad entry is dropped
+    // the way it would be from a hello, and the start folder is gone.
+    agent.push_places(
+        Some("/home//alice/"),
+        None,
+        vec![
+            place("Home", "/home/alice", PlaceKind::Home),
+            place(
+                " Documents ",
+                "/home/alice/Documents/",
+                PlaceKind::Documents,
+            ),
+            place("Relative", "home/alice", PlaceKind::Custom),
+        ],
+    );
+    let until = deadline();
+    let n = loop {
+        let n = nodes(&hub, &cookie).await.remove(0);
+        if n.places.len() == 2 {
+            break n;
+        }
+        assert!(tokio::time::Instant::now() < until, "timed out: {n:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert!(n.online, "no reconnect was needed");
+    assert_eq!(n.home_path.as_deref(), Some("/home/alice"));
+    assert_eq!(n.start_path, None, "the event replaces the hello's value");
+    assert_eq!(
+        n.places,
+        [
+            place("Home", "/home/alice", PlaceKind::Home),
+            place("Documents", "/home/alice/Documents", PlaceKind::Documents),
+        ]
+    );
+    // Other columns are untouched.
+    assert_eq!(n.hostname, before.hostname);
+    assert_eq!(n.agent_version, before.agent_version);
+    assert_eq!(n.volumes.len(), 1);
+
+    // A later event with nothing in it empties them.
+    agent.push_places(None, None, vec![]);
+    let until = deadline();
+    loop {
+        let n = nodes(&hub, &cookie).await.remove(0);
+        if n.places.is_empty() && n.home_path.is_none() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < until, "timed out: {n:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    hub.shutdown().await;
+}
+
+#[tokio::test]
 async fn hello_places_are_capped_and_bad_paths_dropped() {
     use keepnet_proto::PlaceKind;
     let hub = Hub::start().await;

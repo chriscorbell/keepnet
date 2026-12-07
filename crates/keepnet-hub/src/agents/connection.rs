@@ -87,7 +87,7 @@ pub async fn run(state: Shared, node: NodeAuth, socket: WebSocket) {
     // that sends none clears what an earlier version of it sent.
     let (id, h) = (node.id.clone(), hello.clone());
     let places = nodes::StoredPlaces::from_hello(&h);
-    let places_json = serde_json::to_string(&places.places).unwrap_or_else(|_| "[]".into());
+    let places_json = places.places_json();
     let known = state
         .db
         .call(move |c| {
@@ -314,6 +314,15 @@ async fn send_revoked(sink: &mut SplitSink<WebSocket, Message>) {
         .await;
 }
 
+/// Whether `handle` is still the node's registered connection (not one a
+/// newer connection of the same agent replaced).
+fn is_current(state: &Shared, handle: &AgentHandle) -> bool {
+    state
+        .agents
+        .get(&handle.node_id)
+        .is_some_and(|h| h.conn_id == handle.conn_id)
+}
+
 fn on_text(
     state: &Shared,
     handle: &Arc<AgentHandle>,
@@ -328,6 +337,29 @@ fn on_text(
                 let _ = state
                     .db
                     .call(move |c| nodes::set_volumes(c, &id, &volumes))
+                    .await;
+            });
+        }
+        Ok(AgentMessage::Event(AgentEvent::Places {
+            home_path,
+            start_path,
+            places,
+        })) => {
+            // Cleaned like the hello's; replaces what it (or an earlier event)
+            // said. Only the places columns change.
+            let stored =
+                nodes::StoredPlaces::clean(home_path.as_deref(), start_path.as_deref(), &places);
+            let (state, handle) = (state.clone(), handle.clone());
+            tokio::spawn(async move {
+                // A connection the agent already replaced must not overwrite
+                // what the new one's hello stored.
+                if !is_current(&state, &handle) {
+                    return;
+                }
+                let id = handle.node_id.clone();
+                let _ = state
+                    .db
+                    .call(move |c| nodes::set_places(c, &id, &stored))
                     .await;
             });
         }

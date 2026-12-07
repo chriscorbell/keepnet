@@ -185,6 +185,17 @@ pub enum AgentEvent {
     IndexBatch(index::IndexBatch),
     /// The indexer's state changed (`index` capability).
     IndexStatus { status: index::AgentIndexStatus },
+    /// The node's places changed since the hello (Full Disk Access granted or
+    /// taken away, a volume mounted or unmounted). Same fields and meaning as
+    /// in [`Hello`]; replaces what the hello (or an earlier `Places`) said.
+    Places {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        home_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        places: Vec<crate::fs::Place>,
+    },
 }
 
 /// Peeks at a raw frame's `type` and `id` so a peer can answer or skip a
@@ -266,6 +277,44 @@ mod tests {
             result: ResponseResult::Err(ErrorBody::new(ErrorCode::NotFound, "gone")),
         }));
         round_trip_agent(AgentMessage::Event(AgentEvent::Volumes { volumes: vec![] }));
+        round_trip_agent(AgentMessage::Event(AgentEvent::Places {
+            home_path: Some("/home/alice".into()),
+            start_path: None,
+            places: vec![crate::fs::Place {
+                name: "Home".into(),
+                path: "/home/alice".into(),
+                kind: crate::fs::PlaceKind::Home,
+            }],
+        }));
+        round_trip_agent(AgentMessage::Event(AgentEvent::Places {
+            home_path: None,
+            start_path: None,
+            places: vec![],
+        }));
+    }
+
+    #[test]
+    fn places_event_wire_shape() {
+        let m = AgentMessage::Event(AgentEvent::Places {
+            home_path: Some("/home/alice".into()),
+            start_path: None,
+            places: vec![],
+        });
+        assert_eq!(
+            serde_json::to_string(&m).unwrap(),
+            r#"{"type":"event","event":"places","home_path":"/home/alice"}"#
+        );
+        // Every field is optional on the way in.
+        let bare: AgentMessage =
+            serde_json::from_str(r#"{"type":"event","event":"places"}"#).unwrap();
+        assert_eq!(
+            bare,
+            AgentMessage::Event(AgentEvent::Places {
+                home_path: None,
+                start_path: None,
+                places: vec![],
+            })
+        );
     }
 
     #[test]

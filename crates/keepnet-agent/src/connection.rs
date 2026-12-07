@@ -21,6 +21,7 @@ use keepnet_proto::agent::{
 use keepnet_proto::{ErrorBody, ErrorCode, PROTOCOL_VERSION};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -160,6 +161,10 @@ pub async fn run_with_timings(
     // served while one of the user's items is still hidden under a partial
     // name.
     sweep_inherited_partials(&partials, &config).await;
+    // Set while a places build runs on the blocking pool. It outlives each
+    // connection, so a build stuck on a dead share isn't joined by another one
+    // every time the agent reconnects.
+    let places_building = Arc::new(AtomicBool::new(false));
     let mut backoff = Backoff::new(timings.backoff_min, timings.backoff_max);
     let mut first = true;
     loop {
@@ -188,8 +193,16 @@ pub async fn run_with_timings(
         first = false;
 
         reporter.set_hub_url(&config.hub_url);
-        let outcome =
-            run_session(&config, &shutdown, &timings, &indexer, &reporter, &partials).await;
+        let outcome = run_session(
+            &config,
+            &shutdown,
+            &timings,
+            &indexer,
+            &reporter,
+            &partials,
+            &places_building,
+        )
+        .await;
         if outcome.up_for.is_some_and(|d| d >= timings.stable_after) {
             backoff.reset();
         }
@@ -312,6 +325,7 @@ async fn run_session(
     indexer: &Indexer,
     reporter: &StatusReporter,
     partials: &Arc<ops::write::partials::PartialJournal>,
+    places_building: &Arc<AtomicBool>,
 ) -> Outcome {
     let mut up_since = None;
     let end = match session(
@@ -321,6 +335,7 @@ async fn run_session(
         indexer,
         reporter,
         partials,
+        places_building,
         &mut up_since,
     )
     .await
@@ -337,6 +352,7 @@ async fn run_session(
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+#[allow(clippy::too_many_arguments)]
 async fn session(
     config: &AgentConfig,
     shutdown: &CancellationToken,
@@ -344,6 +360,7 @@ async fn session(
     indexer: &Indexer,
     reporter: &StatusReporter,
     partials: &Arc<ops::write::partials::PartialJournal>,
+    places_building: &Arc<AtomicBool>,
     up_since: &mut Option<Instant>,
 ) -> Result<End> {
     let endpoints = config.endpoints()?;
@@ -381,7 +398,11 @@ async fn session(
     };
 
     // Handshake: Hello -> Welcome.
-    let places = places_report(config).await;
+    // The grant is read before the report is built: if it changes while the
+    // report is being built, the watcher notices the difference.
+    let granted = full_disk_access_granted();
+    let (places, complete) = places_report(config, places_building).await;
+    let sent = crate::places::Sent::new(places.clone(), granted, complete);
     ws.send(dispatch::frame(&AgentMessage::Hello(hello(config, places))))
         .await
         .context("cannot send the hello")?;
@@ -415,6 +436,7 @@ async fn session(
         }),
         shutdown,
         t,
+        PlacesWatch::new(config.clone(), sent, places_building.clone()),
     )
     .await
 }
@@ -422,18 +444,101 @@ async fn session(
 /// The places for the hello, found off the async runtime: the folder checks
 /// are `stat` calls, and a home on a network share that doesn't answer could
 /// block for its timeout. After 2 s the hello goes without the home and the
-/// well-known folders (the configured ones need no disk access).
-async fn places_report(config: &AgentConfig) -> crate::places::PlacesReport {
-    let owned = config.clone();
-    let found = tokio::task::spawn_blocking(move || crate::places::report(&owned));
-    match tokio::time::timeout(Duration::from_secs(2), found).await {
-        Ok(Ok(report)) => report,
-        _ => {
+/// well-known folders (the configured ones need no disk access); so it does
+/// when an earlier build is still stuck (`building`). The flag says whether
+/// the report is the complete one; the watcher builds it again when it isn't.
+async fn places_report(
+    config: &AgentConfig,
+    building: &Arc<AtomicBool>,
+) -> (crate::places::PlacesReport, bool) {
+    match build_places(config, Some(building)).await {
+        Some(report) => (report, true),
+        None => {
             tracing::warn!(
                 "finding the home and user folders took too long; reporting only the configured places"
             );
-            crate::places::report_from_config(config)
+            (crate::places::report_from_config(config), false)
         }
+    }
+}
+
+/// How long finding the places may take before the answer is given up on.
+const PLACES_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The complete places report, found on the blocking pool; `None` when it
+/// took longer than [`PLACES_TIMEOUT`]. With `running` given, a build that is
+/// still going from an earlier call (a folder check stuck on a dead share)
+/// makes this one give up at once instead of piling another blocked thread on
+/// top.
+async fn build_places(
+    config: &AgentConfig,
+    running: Option<&Arc<AtomicBool>>,
+) -> Option<crate::places::PlacesReport> {
+    let busy = match running {
+        Some(flag) if flag.swap(true, Ordering::AcqRel) => return None,
+        Some(flag) => Some(ClearOnDrop(flag.clone())),
+        None => None,
+    };
+    let owned = config.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        // Cleared when the build is over, not when the wait for it is.
+        let _busy = busy;
+        crate::places::report(&owned)
+    });
+    match tokio::time::timeout(PLACES_TIMEOUT, found).await {
+        Ok(Ok(report)) => Some(report),
+        _ => None,
+    }
+}
+
+/// Clears a flag when dropped.
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Whether macOS Full Disk Access counts as granted right now (always false
+/// elsewhere): the one outside fact, besides the mounts, that changes which
+/// places are reported.
+fn full_disk_access_granted() -> bool {
+    crate::tcc::Policy::current().granted
+}
+
+/// Tells the hub when the places change while the connection is up. Checked on
+/// each tick of the volume watcher; see [`crate::places::Sent`].
+struct PlacesWatch {
+    config: AgentConfig,
+    sent: crate::places::Sent,
+    /// A build is still running on the blocking pool (shared with the hello's
+    /// and with later connections').
+    running: Arc<AtomicBool>,
+}
+
+impl PlacesWatch {
+    fn new(config: AgentConfig, sent: crate::places::Sent, running: Arc<AtomicBool>) -> Self {
+        Self {
+            config,
+            sent,
+            running,
+        }
+    }
+
+    /// The report to send now, if the places changed since the last one sent.
+    /// A build that times out (or finds the previous one still running) sends
+    /// nothing and is tried again on the next check.
+    async fn changed(&mut self, volumes_changed: bool) -> Option<crate::places::PlacesReport> {
+        let granted = full_disk_access_granted();
+        if !self.sent.due(granted, volumes_changed) {
+            return None;
+        }
+        let Some(fresh) = build_places(&self.config, Some(&self.running)).await else {
+            tracing::debug!("finding the places took too long; trying again at the next check");
+            return None;
+        };
+        self.sent.record(fresh, granted)
     }
 }
 
@@ -502,7 +607,13 @@ fn end_from_goodbye(body: &ErrorBody) -> End {
 }
 
 /// The established connection: read hub messages, serve requests, watch volumes.
-async fn serve(ws: Ws, ctx: Arc<Ctx>, shutdown: &CancellationToken, t: &Timings) -> Result<End> {
+async fn serve(
+    ws: Ws,
+    ctx: Arc<Ctx>,
+    shutdown: &CancellationToken,
+    t: &Timings,
+    places: PlacesWatch,
+) -> Result<End> {
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::channel::<Message>(64);
     let writer = tokio::spawn(async move {
@@ -515,7 +626,7 @@ async fn serve(ws: Ws, ctx: Arc<Ctx>, shutdown: &CancellationToken, t: &Timings)
     });
 
     let inflight = Inflight::default();
-    let volumes = tokio::spawn(watch_volumes(tx.clone(), t.volumes_interval));
+    let volumes = tokio::spawn(watch_volumes(tx.clone(), t.volumes_interval, places));
     let stop_volumes = AbortOnDrop(volumes.abort_handle());
     // Batches and status events of the indexer, while connected.
     let ctx_forward = ctx.clone();
@@ -673,35 +784,52 @@ fn reject_duplicate(tx: &Out, id: u64) {
     tokio::spawn(dispatch::respond_error(tx.clone(), id, err));
 }
 
-/// Pushes `AgentEvent::Volumes` when mounts change or free space moves 1 %.
+/// Pushes `AgentEvent::Volumes` when mounts change or free space moves 1 %,
+/// and `AgentEvent::Places` when that (or a change of the Full Disk Access
+/// grant) leaves the node with different places.
 ///
 /// A scan can hang on a dead network mount. Scans never stack: a tick that
 /// finds the previous scan still running is skipped, and each scan is waited
-/// for at most [`dispatch::OP_TIMEOUT`].
-async fn watch_volumes(tx: Out, every: Duration) {
+/// for at most [`dispatch::OP_TIMEOUT`]. The same goes for the places.
+async fn watch_volumes(tx: Out, every: Duration, mut places: PlacesWatch) {
     let mut last = scan_volumes().await.unwrap_or_default();
     let mut tick = tokio::time::interval_at(Instant::now() + every, every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        let mut mounts_changed = false;
         if ops::volumes::scan_in_progress() {
             tracing::debug!("the previous volume scan is still running; skipping this check");
-            continue;
-        }
-        let Some(now) = scan_volumes().await else {
+        } else if let Some(now) = scan_volumes().await {
+            if ops::volumes::volumes_changed(&last, &now) {
+                let event = AgentMessage::Event(AgentEvent::Volumes {
+                    volumes: now.clone(),
+                });
+                if tx.send(dispatch::frame(&event)).await.is_err() {
+                    return;
+                }
+                mounts_changed = !same_mounts(&last, &now);
+                last = now;
+            }
+        } else {
             tracing::warn!("scanning the volumes is taking too long (an unresponsive mount?)");
-            continue;
-        };
-        if ops::volumes::volumes_changed(&last, &now) {
-            let event = AgentMessage::Event(AgentEvent::Volumes {
-                volumes: now.clone(),
-            });
+        }
+        if let Some(report) = places.changed(mounts_changed).await {
+            let event = AgentMessage::Event(report.into_event());
             if tx.send(dispatch::frame(&event)).await.is_err() {
                 return;
             }
-            last = now;
         }
     }
+}
+
+/// Whether both lists mount the same places. Free space moving, which also
+/// makes a volumes event, changes no place.
+fn same_mounts(a: &[keepnet_proto::Volume], b: &[keepnet_proto::Volume]) -> bool {
+    fn mounts(v: &[keepnet_proto::Volume]) -> std::collections::BTreeSet<&str> {
+        v.iter().map(|v| v.mount_point.as_str()).collect()
+    }
+    mounts(a) == mounts(b)
 }
 
 async fn scan_volumes() -> Option<Vec<keepnet_proto::Volume>> {
@@ -751,6 +879,62 @@ mod tests {
         config.places.clear();
         let h = hello(&config, crate::places::report(&config));
         assert!(h.start_path.is_none() && h.places.is_empty());
+    }
+
+    #[test]
+    fn only_the_set_of_mounts_counts_for_the_places() {
+        let vol = |mount: &str, free: u64| keepnet_proto::Volume {
+            mount_point: mount.into(),
+            label: mount.into(),
+            fs_type: "ext4".into(),
+            total_bytes: 1000,
+            free_bytes: free,
+            used_bytes: 1000 - free,
+            removable: false,
+            read_only: false,
+        };
+        let (a, b) = (vol("/", 400), vol("/mnt/usb", 100));
+        assert!(same_mounts(
+            &[a.clone(), b.clone()],
+            &[b.clone(), a.clone()]
+        ));
+        assert!(same_mounts(std::slice::from_ref(&a), &[vol("/", 100)]));
+        assert!(!same_mounts(
+            std::slice::from_ref(&a),
+            &[a.clone(), b.clone()]
+        ));
+        assert!(!same_mounts(&[a], &[b]));
+    }
+
+    #[tokio::test]
+    async fn a_stuck_build_is_not_stacked() {
+        let config: AgentConfig = toml::from_str(
+            r#"
+            hub_url = "https://hub.example.lan"
+            node_id = "id"
+            node_name = "node-a"
+            credential = "kac_id.s"
+            default_places = false
+            "#,
+        )
+        .unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        assert!(build_places(&config, Some(&running)).await.is_none());
+        assert!(
+            running.load(Ordering::SeqCst),
+            "the other build's flag stays"
+        );
+        running.store(false, Ordering::SeqCst);
+        assert!(build_places(&config, Some(&running)).await.is_some());
+        // The flag is cleared by the build itself, which may finish a moment
+        // after the wait for it does.
+        for _ in 0..100 {
+            if !running.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!running.load(Ordering::SeqCst));
     }
 
     #[test]

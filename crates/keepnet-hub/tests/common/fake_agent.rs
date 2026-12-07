@@ -353,6 +353,24 @@ impl FakeAgent {
             .send(Message::text(serde_json::to_string(&m).unwrap()));
     }
 
+    /// Sends a places event to the hub: the node's places changed since the
+    /// hello.
+    pub fn push_places(
+        &self,
+        home_path: Option<&str>,
+        start_path: Option<&str>,
+        places: Vec<Place>,
+    ) {
+        let m = AgentMessage::Event(AgentEvent::Places {
+            home_path: home_path.map(str::to_string),
+            start_path: start_path.map(str::to_string),
+            places,
+        });
+        let _ = self
+            .out
+            .send(Message::text(serde_json::to_string(&m).unwrap()));
+    }
+
     /// Drops the connection abruptly (no close frame).
     pub fn kill(&self) {
         self.task.abort();
