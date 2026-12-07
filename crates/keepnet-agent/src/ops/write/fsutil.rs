@@ -291,9 +291,10 @@ pub fn mtime_of(meta: &Metadata) -> Option<i64> {
     mtime_ms(meta)
 }
 
-/// True when both paths name the same file or folder (same device and inode
-/// / file id). Used for case-only renames on case-insensitive filesystems.
-/// Neither path is followed if it is a symlink.
+/// True when both paths name the same file or folder (same device and inode,
+/// or on Windows the same volume and file index). Used for case-only renames
+/// on case-insensitive filesystems and to refuse copying a folder into
+/// itself. Neither path is followed if it is a symlink.
 pub fn same_entry(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -304,15 +305,46 @@ pub fn same_entry(a: &Path, b: &Path) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Resolved paths come out in the case the filesystem stores, so a
-        // case-only difference between two names of one entry disappears.
+        match (file_id(a), file_id(b)) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
         match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
             (Ok(x), Ok(y)) => x == y,
             _ => false,
         }
     }
+}
+
+/// The volume serial number and file index of `p` (Windows' device and
+/// inode). A symlink or junction is opened itself, never followed.
+#[cfg(windows)]
+fn file_id(p: &Path) -> io::Result<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+    };
+    // Backup semantics opens folders too; reading attributes is all it needs.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(p)?;
+    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the duration of the call and `info` is
+    // a valid, writable BY_HANDLE_FILE_INFORMATION.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber, index))
 }
 
 /// A fresh partial name: `.keepnet-partial-<random>`.
@@ -533,8 +565,6 @@ mod tests {
         assert_eq!(err.code, keepnet_proto::ErrorCode::NotFound);
     }
 
-    // Unix-only: needs inodes (Windows judges identity by resolved path).
-    #[cfg(unix)]
     #[test]
     fn same_entry_compares_identity() {
         let d = tmp();
@@ -549,7 +579,16 @@ mod tests {
         // A symlink is its own entry.
         symlink(&a, d.path().join("l")).unwrap();
         assert!(!same_entry(&a, &d.path().join("l")));
-        let _ = std::fs::metadata(&a).unwrap().ino();
+        // A link to a folder is its own entry too, and a folder is itself.
+        symlink(d.path(), d.path().join("dl")).unwrap();
+        assert!(same_entry(d.path(), d.path()));
+        assert!(!same_entry(d.path(), &d.path().join("dl")));
+        // Another spelling of a name on a case-insensitive filesystem is the
+        // same entry.
+        let upper = d.path().join("A");
+        if upper.exists() {
+            assert!(same_entry(&a, &upper));
+        }
     }
 
     #[test]
